@@ -79,9 +79,11 @@ static void demo_spinner(void* arg) {
 
 constexpr u64 CLOCK_TEST_MS = 50;
 constexpr u64 CLOCK_TEST_SPINS = 300000000ull;
+constexpr u64 CLOCK_TEST_LAG_MS = 2 * clock::TICK_MS;
 
 static void demo_clock(void*) {
     u64 start = clock::uptime_ms();
+    const u64 ticked = clock::ticked_ms();
     u64 prev = start;
     bool monotonic = true;
     u64 spins = 0;
@@ -92,9 +94,10 @@ static void demo_clock(void*) {
         ++spins;
     }
     u64 advanced = clock::uptime_ms() - start;
-    bool ok = monotonic && advanced >= CLOCK_TEST_MS;
-    serial::printf("[clock] BSP tick counter advanced %lu ms in the test window, %s\n",
-                    advanced, monotonic ? "monotonic" : "went backwards");
+    const u64 ticks = clock::ticked_ms() - ticked;
+    bool ok = monotonic && advanced >= CLOCK_TEST_MS && ticks + CLOCK_TEST_LAG_MS >= CLOCK_TEST_MS;
+    serial::printf("[clock] the clock advanced %lu ms in the test window, %s, and the BSP tick counter %lu ms\n",
+                    advanced, monotonic ? "monotonic" : "went backwards", ticks);
     serial::printf("[selftest] clock ticks: %s\n", ok ? "ok" : "MISMATCH");
     orbital::exit_current();
 }

@@ -41,6 +41,7 @@ inline void measure_state() {
     c = 0;
     asm volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
     g_extended = Extended{ true, b, ((static_cast<u64>(high) << 32) | low) & ~MEMORY_KEYS };
+    g_has_upper = (g_extended.features & UPPER_FEATURE) != 0;
 }
 
 inline u64 state_bytes() { return g_extended.on ? g_extended.bytes + sizeof(u32) : FLOATING_BYTES; }

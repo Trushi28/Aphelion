@@ -17,6 +17,9 @@ LIMINE_REPO   := https://github.com/limine-bootloader/limine.git
 LIMINE_BRANCH := v9.x-binary
 
 OPT ?= -O2
+PROCESSOR := -march=x86-64 -mtune=generic
+
+.DELETE_ON_ERROR:
 
 QEMU_EXIT ?=
 
@@ -59,7 +62,7 @@ interface_branding: Aphelion
     cmdline: $(TEST_CMDLINE)
 endef
 
-CXXFLAGS := -std=c++20 $(OPT) -Wall -Wextra \
+CXXFLAGS := -std=c++20 $(OPT) $(PROCESSOR) -Wall -Wextra \
             -fno-strict-aliasing -fno-tree-loop-distribute-patterns \
             -ffreestanding -fno-stack-protector -fno-stack-check \
             -fno-lto -fno-pic -fno-pie -fno-exceptions -fno-rtti \
@@ -92,7 +95,7 @@ BUILD_ASM_DEPS := $(BUILD)/$(KDIR)/src/console/fontblob.o
 USER_DIR := $(BUILD)/userland
 USER_PROGRAMS := hello echo pehost elfhost sysfuzz
 USER_CXX ?= g++
-USER_FLAGS := -std=c++20 -O2 -Wall -Wextra -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie \
+USER_FLAGS := -std=c++20 -O2 $(PROCESSOR) -ffp-contract=off -Wall -Wextra -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie \
               -fno-threadsafe-statics -nostdlib -static -no-pie -Wl,-z,max-page-size=0x1000 -Wl,-z,norelro -Wl,--build-id=none \
               -I$(KDIR)/include -Iuserland/include
 USER_TABLES := -fno-asynchronous-unwind-tables -fno-unwind-tables
@@ -112,22 +115,25 @@ define USER_PROGRAM
 $(USER_DIR)/$(1).elf: $(USER_CRT) $(wildcard userland/$(1)/*.cpp) $(wildcard userland/$(1)/*.hpp) $(wildcard userland/include/*.hpp) $(wildcard $(KDIR)/include/cosmos/*.hpp) $(USER_LD) $(KDIR)/include/cosmos/userabi.hpp
 	@mkdir -p $$(dir $$@)
 	$(USER_CXX) $(USER_FLAGS) $(or $(USER_TABLES_$(1)),$(USER_TABLES)) $(USER_PLACE_$(1)) -T $(USER_LD) -o $$@ $(USER_CRT) $(wildcard userland/$(1)/*.cpp)
+	@sh tools/baseline.sh $$@
 endef
 $(foreach p,$(USER_PROGRAMS),$(eval $(call USER_PROGRAM,$(p))))
 
-MACH_FLAGS := -std=c++20 -O2 -Wall -Wextra -Wno-psabi -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-tree-loop-distribute-patterns -fno-threadsafe-statics \
+MACH_FLAGS := -std=c++20 -O2 $(PROCESSOR) -ffp-contract=off -Wall -Wextra -Wno-psabi -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-tree-loop-distribute-patterns -fno-threadsafe-statics \
               -fno-asynchronous-unwind-tables -fcf-protection=none -fvisibility=hidden -fpie -I$(KDIR)/include -Iuserland
 MACH_SOURCES := $(wildcard userland/machhost/*) userland/pehost/precise.hpp $(wildcard $(KDIR)/include/cosmos/*.hpp)
 $(USER_DIR)/machhost.elf: $(MACH_SOURCES)
 	@mkdir -p $(dir $@)
-	$(USER_CXX) $(MACH_FLAGS) -static-pie -nostdlib -s -Wl,--build-id=none -Wl,-z,noexecstack -Wl,--no-dynamic-linker -o $@ userland/machhost/main.cpp -lgcc
+	$(USER_CXX) $(MACH_FLAGS) -c userland/machhost/main.cpp -o $(USER_DIR)/machhost.o
+	@sh tools/baseline.sh $(USER_DIR)/machhost.o
+	$(USER_CXX) $(MACH_FLAGS) -static-pie -nostdlib -s -Wl,--build-id=none -Wl,-z,noexecstack -Wl,--no-dynamic-linker -o $@ $(USER_DIR)/machhost.o -lgcc
 	@if readelf -SW $@ | grep -q init_array; then echo "machhost has start-up constructors, which nothing runs"; rm -f $@; exit 1; fi
 $(USER_DIR)/elfhost.elf: $(USER_DIR)/machhost.elf
 
 $(USER_DIR)/%.apx: $(USER_DIR)/%.elf $(APXPACK)
 	$(APXPACK) $< $@
 
-ELF_FLAGS := -std=c++20 -O2 -Wall -Wextra -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-asynchronous-unwind-tables -nostdlib -Wl,--build-id=none
+ELF_FLAGS := -std=c++20 -O2 $(PROCESSOR) -Wall -Wextra -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-asynchronous-unwind-tables -nostdlib -Wl,--build-id=none
 ELF_SAMPLES := $(USER_DIR)/linux.elf $(USER_DIR)/linuxpie.elf
 $(USER_DIR)/linux.elf: tools/elf-samples/linux.cpp
 	@mkdir -p $(dir $@)

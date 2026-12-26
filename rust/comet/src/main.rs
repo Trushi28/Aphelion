@@ -709,7 +709,8 @@ impl Comet {
 }
 
 fn draw() -> Option<u64> {
-    let known = core::arch::x86_64::__cpuid(1);
+    #[allow(unused_unsafe)]
+    let known = unsafe { core::arch::x86_64::__cpuid(1) };
     if known.ecx >> 30 & 1 == 0 {
         return None;
     }

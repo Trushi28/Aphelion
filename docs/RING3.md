@@ -198,7 +198,7 @@ APX v1 is a 64-byte header followed by a code section and an optional initial-da
 Limits and things that are deliberately not done:
 - The checksum detects accidents, not tampering. There is no signature, so Execute on a file is the only gate on what can run.
 - File syscalls hold the caller's handle-table lock while the filesystem works, so a slow disk stalls the process's other handle operations (not other processes).
-- `clock` reports the TSC as usable only when the frequency was measured against a timer (not assumed) and CPUID reports an invariant TSC; and the counters of all cores were compared at start-up without one reading behind another. `uptime_ms` is the 10 ms tick count; `clock_ns` is the fine clock.
+- `clock` reports the TSC as usable only when the frequency was measured against a timer (not assumed) and CPUID reports an invariant TSC; and the counters of all cores were compared at start-up without one reading behind another. `uptime_ms` is the same clock as `clock_ns` in milliseconds when the TSC is usable, and otherwise moves in steps of 10 ms.
 - `dir_entry` on a directory handle lists the whole directory on every call and picks the entry at `index`, so a full walk is quadratic and entries added or removed meanwhile can be skipped or repeated. `dir_list` takes the listing once and `dir_entry` on its handle has neither problem. All listings in the system together hold at most 131,072 entries; past that `dir_list` reports -4.
 - Opening a file for writing still loads all of it into kernel memory, so the 32 MiB file limit is a memory limit, not one of the format.
 - A pipe read copies out of the pipe before it copies into the caller's buffer; the buffer is probed first, but if another thread unmaps it in between those bytes are lost.

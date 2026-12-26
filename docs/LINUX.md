@@ -69,6 +69,10 @@ One case remains, and it is bash's own: if Ctrl+C reaches bash after Enter but b
 
 A thread that only computes is interrupted by the kernel every 20 ms while the host has something for it, so Ctrl+C, `alarm` and `setitimer` reach it.
 
+### Vector registers
+
+Linux keeps every register of a program across a system call, and compilers count on it. The host saves the lower half of the vector registers and never touches the upper half, so it must not contain AVX code. The build checks that (`tools/baseline.sh`). A child of `fork` or `vfork` and a new thread start with the whole registers of the one that made them, and a signal handler can change them without harm. AVX-512 is not switched on.
+
 ### Sound
 
 `/dev/dsp` is a voice of Chorus (see [SOUND.md](SOUND.md)). Up to eight can be open in a program, and other programs play at the same time. Samples are unsigned 8-bit or signed 16-bit little-endian, 1 to 8 channels, 4,000 to 192,000 a second; other wishes are answered with the nearest that works, as OSS says. `SNDCTL_DSP_SETFRAGMENT` chooses how much may wait, and `poll` tells when there is room. Closing it, or ending normally, waits until all has been heard. A signal that kills the program cuts the sound off.

@@ -17,6 +17,7 @@ constexpr u8 REG_YEAR = 0x09;
 constexpr u8 REG_STATUS_A = 0x0A;
 constexpr u8 REG_STATUS_B = 0x0B;
 constexpr u8 REG_STATUS_D = 0x0D;
+constexpr u64 NS_PER_MS = 1000000;
 
 static u32 g_bsp_id = 0;
 static bool g_wall_valid = false;
@@ -88,21 +89,29 @@ void init(u32 bsp_apic_id) {
 void sync() {
     civil::Date d;
     if (!read_rtc(&d)) return;
-    u64 ticks = __atomic_load_n(&g_ticks, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_base_ms, civil::to_unix(d) * 1000ull - ticks * TICK_MS, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_base_ms, civil::to_unix(d) * 1000ull - uptime_ms(), __ATOMIC_RELAXED);
     if (!g_wall_valid) g_boot_wall_ms = civil::to_unix(d) * 1000ull;
     __atomic_store_n(&g_wall_valid, true, __ATOMIC_RELAXED);
 }
 
 void tick(u32 apic_id) {
     if (apic_id != g_bsp_id) return;
-    __atomic_fetch_add(&g_ticks, 1, __ATOMIC_RELAXED);
     nsclock::poll();
+    const u64 ticks = __atomic_load_n(&g_ticks, __ATOMIC_RELAXED);
+    const u64 passed = nsclock::has_counter() ? nsclock::now() / NS_PER_MS / TICK_MS : ticks + 1;
+    if (passed > ticks) __atomic_store_n(&g_ticks, passed, __ATOMIC_RELAXED);
 }
 
 bool wall_valid() { return __atomic_load_n(&g_wall_valid, __ATOMIC_RELAXED); }
 
-u64 uptime_ms() { return __atomic_load_n(&g_ticks, __ATOMIC_RELAXED) * TICK_MS; }
+u64 uptime_ms() {
+    if (nsclock::uses_tsc()) return nsclock::now() / NS_PER_MS;
+    return __atomic_load_n(&g_ticks, __ATOMIC_RELAXED) * TICK_MS;
+}
+
+u64 ticked_ms() { return __atomic_load_n(&g_ticks, __ATOMIC_RELAXED) * TICK_MS; }
+
+u32 grain_ms() { return nsclock::uses_tsc() ? 1 : TICK_MS; }
 
 u64 now_ms() {
     if (!wall_valid()) return 0;

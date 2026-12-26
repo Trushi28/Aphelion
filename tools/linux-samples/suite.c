@@ -842,8 +842,13 @@ static void children(void) {
     CHECK(waitpid(pid, &s, 0) == pid && WIFEXITED(s) && WEXITSTATUS(s) == 42);
     set(SIGCHLD, simple, SA_RESTART);
     g_got = 0;
+    sigset_t block, old;
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &block, &old);
     pid = start("exit", NULL);
-    while (g_got != SIGCHLD) pause();
+    while (g_got != SIGCHLD) sigsuspend(&old);
+    sigprocmask(SIG_SETMASK, &old, NULL);
     siginfo_t info;
     memset(&info, 0, sizeof(info));
     CHECK(waitid(P_PID, (id_t)pid, &info, WEXITED) == 0 && info.si_code == CLD_EXITED && info.si_status == 42 && info.si_pid == pid);
@@ -894,6 +899,31 @@ struct Meeting {
     pthread_mutex_t mutex;
     long total;
 };
+
+static long born_wide(unsigned long flags, void* stack, const unsigned char* in, unsigned char* mine) {
+    long pid;
+    asm volatile("vmovdqu (%[in]), %%ymm6\n vmovdqu (%[in]), %%ymm15\n xorl %%edx, %%edx\n xorl %%r10d, %%r10d\n xorl %%r8d, %%r8d\n syscall\n"
+                 "testq %%rax, %%rax\n jnz 2f\n"
+                 "vptest %%ymm6, %%ymm6\n vpcmpeqb (%[in]), %%ymm6, %%ymm6\n vpcmpeqb (%[in]), %%ymm15, %%ymm7\n vpand %%ymm6, %%ymm7, %%ymm7\n vpmovmskb %%ymm7, %%edi\n"
+                 "notl %%edi\n testl %%edi, %%edi\n setnz %%dil\n movzbl %%dil, %%edi\n vpxor %%ymm6, %%ymm6, %%ymm6\n vpxor %%ymm15, %%ymm15, %%ymm15\n movl $60, %%eax\n syscall\n ud2\n"
+                 "2: vmovdqu %%ymm6, (%[mine])\n vmovdqu %%ymm15, 32(%[mine])\n vzeroupper"
+                 : "=a"(pid), "+D"(flags), "+S"(stack) : "0"(56L), [in] "r"(in), [mine] "r"(mine)
+                 : "rcx", "r11", "rdx", "r10", "r8", "xmm6", "xmm7", "xmm15", "memory", "cc");
+    return pid;
+}
+
+static void wide_children(void) {
+    if (!__builtin_cpu_supports("avx2")) return;
+    unsigned char in[32], mine[64];
+    for (int i = 0; i < 32; ++i) in[i] = (unsigned char)(i * 13 + 5);
+    static const unsigned long ways[] = { SIGCHLD, SIGCHLD | CLONE_VM | CLONE_VFORK };
+    for (int way = 0; way < 2; ++way) {
+        memset(mine, 0, sizeof mine);
+        const long pid = born_wide(ways[way], NULL, in, mine);
+        CHECK(pid > 0 && ended_with((pid_t)pid, 0));
+        CHECK(!memcmp(mine, in, 32) && !memcmp(mine + 32, in, 32));
+    }
+}
 
 static void forked_memory(void) {
     static int word = 1;
@@ -1128,13 +1158,15 @@ static void forked_signals(void) {
     CHECK(g_got == SIGUSR1 && ended_with(pid, 0));
     int p[2];
     pipe(p);
+    sigprocmask(SIG_BLOCK, &block, &old);
     pid = fork();
     if (pid == 0) {
         g_got = 0;
         write(p[1], "r", 1);
-        while (g_got != SIGUSR1) pause();
+        while (g_got != SIGUSR1) sigsuspend(&old);
         _exit(12);
     }
+    sigprocmask(SIG_SETMASK, &old, NULL);
     char c;
     CHECK(read(p[0], &c, 1) == 1 && kill(pid, SIGUSR1) == 0 && ended_with(pid, 12));
     pid = fork();
@@ -1256,6 +1288,7 @@ static void forks(void) {
     CHECK(right == 120);
     close(p[0]);
     close(p[1]);
+    wide_children();
     forked_memory();
     forked_sharing();
     forked_files();

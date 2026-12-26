@@ -54,6 +54,7 @@ void start(bool invariant);
 void refine();
 void poll();
 bool uses_tsc();
+bool has_counter();
 u64 now();
 bool selftest();
 

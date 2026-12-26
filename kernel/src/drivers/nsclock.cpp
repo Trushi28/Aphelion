@@ -110,6 +110,8 @@ void refine() {
 
 bool uses_tsc() { return __atomic_load_n(&g_tsc, __ATOMIC_ACQUIRE); }
 
+bool has_counter() { return uses_tsc() || __atomic_load_n(&g_shared, __ATOMIC_ACQUIRE); }
+
 u64 now() {
     if (uses_tsc()) return read_scaled();
     if (__atomic_load_n(&g_shared, __ATOMIC_ACQUIRE)) return at(g_shared_rate, timesrc::shared_ticks());

@@ -12,6 +12,8 @@ void tick(u32 apic_id);
 bool wall_valid();
 u64 now_ms();
 u64 uptime_ms();
+u64 ticked_ms();
+u32 grain_ms();
 u64 boot_wall_ms();
 
 }

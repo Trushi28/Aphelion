@@ -305,7 +305,8 @@ and writes correctly to a file or the serial line.
 ## Tested on
 
 - QEMU q35 with a BIOS boot, using virtio-blk, AHCI and NVMe disks, on 1 to 4 cores. CI boots the
-  disks and core counts that a change can affect, and the whole matrix when the kernel core changes.
+  disks and core counts that a change can affect, and the whole matrix when the kernel core changes. It runs on Ubuntu
+  26.04, whose compiler makes code for newer processors unless told not to; Aphelion is always built for plain x86-64.
 - The same images under KVM on an AMD Ryzen 5 7530U, with NVMe on 1 and 4 cores, the shell and the USB stack. This is
   still a virtual machine: the kernel has not been booted directly on that laptop.
 - The USB stack is covered by host tests, by `tools/ci-usb.sh` (QEMU xHCI with a decoy stick) and by `tools/ci-usbkeys.sh` (keyboards and hubs on two

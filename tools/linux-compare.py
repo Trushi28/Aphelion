@@ -149,8 +149,9 @@ SHELL = rb"\xe2\x96\xb8 \x1b\[0m"
 if not until(SHELL, 0, 60 if accel == "kvm" else 240):
     stop("FAIL no shell prompt", 1)
 for name in copies:
-    if not command("twin disk:/p/%s ram:/apps/%s" % (name, name), rb".*?" + SHELL, 60)[1]:
-        stop("FAIL copying " + name, 1)
+    m = command("twin disk:/p/%s ram:/apps/%s" % (name, name), rb"(.*?)" + SHELL, 60)[1]
+    if not m or b"cannot" in m[1]:
+        stop("FAIL copying " + name + (": " + re.sub(r"\x1b\[[0-9;]*[mK]", "", m[1].decode("utf-8", "replace")).strip() if m else ""), 1)
 command("go disk:/w", rb".*?" + SHELL, 20)
 
 NOISE = re.compile(r"^\[(orbital|clock|user \d+|universe|timer|nebula|stellar)\][^\n]*\n", re.M)

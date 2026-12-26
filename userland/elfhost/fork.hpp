@@ -264,6 +264,7 @@ inline void copy_thread(const Copied& copied, const Thread& t, u32 pid) {
     now.process = &task::g_process;
     now.waiter = Waiter{};
     __builtin_memcpy(now.start_floating, t.floating, FLOATING_BYTES);
+    keep_upper(now.start_upper);
     wipe(copied(task::g_thread));
     __builtin_memcpy(static_cast<void*>(&copied(task::g_thread[0])), &now, sizeof(now));
 }
@@ -561,6 +562,7 @@ inline i64 arrive(u64 channel, const Note& note, const u64* first, bool (*attach
         if (t.gs) os::set_gs(t.gs);
         (void)os::channel_send(channel, &ready, sizeof(ready), nullptr, 0);
     }
+    wear_upper(t.start_upper);
     os::enter(&t.record, t.start_floating);
 }
 

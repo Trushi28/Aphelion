@@ -875,7 +875,7 @@ void sleep_ms(u32 ms) {
     ++cur->epoch;
     cur->waiting_on = nullptr;
     cur->has_deadline = true;
-    cur->wake_at = clock::uptime_ms() + ms + clock::TICK_MS;
+    cur->wake_at = clock::uptime_ms() + ms + clock::grain_ms();
     cur->state = State::Sleeping;
     sleep_insert_locked(cur);
     park_current(&g_sleep_lock);

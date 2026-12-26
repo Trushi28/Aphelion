@@ -480,7 +480,7 @@ bool selftest() {
         const u32* ahead = reinterpret_cast<const u32*>(g_hhdm + memobj::frame(d->samples, RING_PAGES - 1));
         for (u32 i = 0; i < words; ++i) wiped += ahead[i] == 0;
         const bool kept = position(&at) && (wiped == 0 || at.frames - from.frames > RING_BYTES / FRAME_BYTES - words);
-        while (position(&at) && at.frames - from.frames < WANTED && clock::uptime_ms() - started < PATIENCE_MS) {
+        while (position(&at) && (at.frames - from.frames < WANTED || !woke) && clock::uptime_ms() - started < PATIENCE_MS) {
             orbital::sleep_ms(5);
             woke = d->ready().has(lens::Ready::Readable) || woke;
         }

@@ -447,6 +447,7 @@ inline i64 begin_program(Process& p, Thread& t, Plan* plan, const char** why) {
     const u16 x87 = 0x37F;
     const u32 sse = 0x1F80;
     __builtin_memset(t.start_floating, 0, sizeof(t.start_floating));
+    __builtin_memset(t.start_upper, 0, sizeof(t.start_upper));
     __builtin_memcpy(t.start_floating, &x87, sizeof(x87));
     __builtin_memcpy(t.start_floating + 24, &sse, sizeof(sse));
     return 0;
@@ -481,6 +482,7 @@ inline void replace(Thread& t, Plan* plan) {
         task::leave_process(SIGNAL_STATUS + SIGKILL);
     }
     __builtin_memcpy(t.floating, t.start_floating, FLOATING_BYTES);
+    wear_upper(t.start_upper);
 }
 
 }

@@ -31,9 +31,10 @@ for made in suite-static suite-dynamic suite-pie cxx-dynamic cxx-static; do
 done
 for name in stty sleep $(awk '/^terminal / { print $2; next } !/^[#\t]/ { print $1 }' "$CASES" | sort -u); do
     [ -e "$DIR/bin/$name" ] && continue
-    path="$(command -v "$name" || true)"
+    path="$(command -v "gnu$name" || command -v "$name" || true)"
     case "$path" in /*) cp -L "$path" "$DIR/bin/$name" ;; esac
 done
+for path in /usr/lib/cargo/bin/coreutils/coreutils; do [ ! -e "$path" ] || cp -L "$path" "$DIR/bin/coreutils"; done
 python3 -I "$SAMPLES/data.py" "$DIR/data"
 
 python3 -I tools/linux-compare.py "$ISO" "$STELLARFS" "$DIR/work" "$LOG_DIR/linux-$ACCEL-$CORES.log" "$CORES" "$ACCEL" "$DIR/bin" "$CASES" "$DIR"/data/*

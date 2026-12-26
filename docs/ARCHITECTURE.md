@@ -262,15 +262,15 @@ longer hang the boot (the old PIT-only loop could). In test mode all references 
 ### Clock
 
 `clock` (`drivers/clock.cpp`) gives the filesystem its `mtime`. It reads the CMOS RTC once after ACPI is up and
-again just before the scheduler starts (the filesystem self-tests run for seconds first), then adds a tick counter
-that only the boot core's APIC timer advances, 10 ms per tick. `now_ms()` is Unix milliseconds, or 0 if the RTC is
+again just before the scheduler starts (the filesystem self-tests run for seconds first), then adds the time since
+start, `uptime_ms()`. `now_ms()` is Unix milliseconds, or 0 if the RTC is
 unreadable or reports an invalid time, so a missing clock looks the same as before. The RTC is assumed to be UTC and
 in 2000 to 2099. Date math lives in `civil.hpp` so the host suite tests it.
 
-Resolution is one second until the scheduler starts and 10 ms after. Ticks are lost while interrupts are masked
-(the drivers do this in polled mode), so the clock can run slow, never fast; every boot re-reads the RTC, which
-bounds the error. A TSC-based clock would not lose ticks, but APs do not necessarily start with synchronised
-counters and Satellites migrate between cores, so it is not used.
+`uptime_ms()` is the nanosecond clock in milliseconds when the TSC is invariant, was measured, and agreed on every core
+at start-up. Otherwise it is a tick counter that the boot core's APIC timer advances every 10 ms, and each tick puts
+it right from the HPET or the ACPI timer. Only a machine that has none of these loses time while interrupts
+are masked. Threads still wake on the 10 ms tick, whichever clock tells the time.
 
 ### Console (Cornea)
 

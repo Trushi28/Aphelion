@@ -10,6 +10,34 @@ constexpr u32 LAST_CHILD = 0x3FFFFF;
 constexpr u32 PIDS_EACH = 64;
 constexpr u64 HOST_STACK = 64 * 1024;
 constexpr u32 FLOATING_BYTES = 512;
+constexpr u32 UPPER_BYTES = 256;
+constexpr u32 UPPER_AT = 576;
+constexpr u32 UPPER_FEATURE = 4;
+
+struct UpperState {
+    alignas(64) u8 bytes[UPPER_AT + UPPER_BYTES];
+};
+
+inline bool g_has_upper;
+
+inline void keep_upper(u8* to) {
+    if (!g_has_upper) return;
+    UpperState s;
+    __builtin_memset(&s, 0, sizeof(s));
+    asm volatile("xsave64 (%0)" : : "r"(s.bytes), "a"(UPPER_FEATURE), "d"(0) : "memory");
+    __builtin_memcpy(to, s.bytes + UPPER_AT, UPPER_BYTES);
+}
+
+inline void wear_upper(const u8* from) {
+    if (!g_has_upper) return;
+    UpperState s;
+    __builtin_memset(&s, 0, sizeof(s));
+    const u32 modes = 0x1F80;
+    __builtin_memcpy(s.bytes + 24, &modes, sizeof(modes));
+    s.bytes[FLOATING_BYTES] = UPPER_FEATURE;
+    __builtin_memcpy(s.bytes + UPPER_AT, from, UPPER_BYTES);
+    asm volatile("xrstor64 (%0)" : : "r"(s.bytes), "a"(UPPER_FEATURE), "d"(0) : "memory");
+}
 constexpr u64 MS = 1000000;
 constexpr u64 NEVER = ~0ull;
 constexpr i64 SIGNAL_STATUS = 256;
@@ -35,6 +63,7 @@ enum class Asleep : u32 { No, OnHandles, OnFutex };
 struct Thread {
     alignas(16) trapabi::Record record;
     alignas(16) u8 start_floating[FLOATING_BYTES];
+    u8 start_upper[UPPER_BYTES];
     u8* floating;
     volatile u32 life;
     volatile u32 started;
@@ -542,6 +571,7 @@ inline void thread_begin(u64 argument) {
     if (t.gs) os::set_gs(t.gs);
     __atomic_store_n(&t.started, 1u, __ATOMIC_RELEASE);
     os::futex_wake(&t.started);
+    wear_upper(t.start_upper);
     os::enter(&t.record, t.start_floating);
 }
 
@@ -570,6 +600,7 @@ inline i64 new_thread(Thread& parent, const CloneArgs& c) {
         t->record.rax = 0;
         t->record.rsp = c.stack + c.stack_bytes;
         __builtin_memcpy(t->start_floating, parent.floating, FLOATING_BYTES);
+        keep_upper(t->start_upper);
         t->mask = parent.mask;
         t->process = &g_process;
         t->fs = (c.flags & CLONE_SETTLS) ? c.tls : parent.fs;
@@ -598,6 +629,7 @@ struct Borrowed {
     Process process;
     trapabi::Record record;
     u8 floating[FLOATING_BYTES];
+    u8 upper[UPPER_BYTES];
     u64 mask;
     u64 fs;
     AltStack alternate;
@@ -641,6 +673,7 @@ inline i64 borrow(Thread& t, const CloneArgs& c) {
     b.thread = &t;
     b.record = t.record;
     __builtin_memcpy(b.floating, t.floating, FLOATING_BYTES);
+    keep_upper(b.upper);
     b.mask = t.mask;
     b.fs = t.fs;
     b.alternate = t.alternate;
@@ -687,6 +720,7 @@ inline void give_back(Thread& t, u64 handle, u64 wire, i64 status) {
     t.record = b.record;
     t.record.rax = b.pid;
     __builtin_memcpy(t.floating, b.floating, FLOATING_BYTES);
+    wear_upper(b.upper);
     t.mask = b.mask;
     t.alternate = b.alternate;
     if (t.fs != b.fs && os::set_fs(b.fs) == 0) t.fs = b.fs;

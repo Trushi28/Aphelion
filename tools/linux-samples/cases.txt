@@ -19,6 +19,14 @@ tac words.txt
 factor 1234567890 9999999967 18446744073709551615
 ls
 ls -a missing
+coreutils sort words.txt
+coreutils sort -rn nums.txt
+coreutils md5sum words.txt
+coreutils wc big.txt words.txt
+coreutils ls -a
+coreutils seq -f %05.2f 1 0.5 4
+coreutils factor 1234567890 9999999967 18446744073709551615
+coreutils uniq -c words.txt
 grep -n an words.txt
 grep -P "(?<=b)an" words.txt
 grep -c zzz words.txt
@@ -65,8 +73,8 @@ lua -i
 	print(#x + 1)\r	[\r\n]1\r\n
 	\x04	
 sqlite3 -init /dev/null
-		-> 
-	select 40+2;\r	42.*-> 
+		> 
+	select 40+2;\r	42.*> 
 	.quit\r	
 cat
 	abx\x7fc\r	abc\r\n
