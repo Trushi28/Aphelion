@@ -1,4 +1,5 @@
 #include <limine.h>
+#include <cosmos/moons.hpp>
 #include <cosmos/types.hpp>
 #include <cosmos/serial.hpp>
 #include <cosmos/framebuffer.hpp>
@@ -21,6 +22,7 @@
 #include <cosmos/input.hpp>
 #include <cosmos/power.hpp>
 #include <cosmos/helm.hpp>
+#include <cosmos/desk.hpp>
 #include <cosmos/nebula_realms.hpp>
 #include <cosmos/lens_text.hpp>
 #include <cosmos/console_stream.hpp>
@@ -33,7 +35,12 @@
 #include <cosmos/stellar.hpp>
 #include <cosmos/xhci.hpp>
 #include <cosmos/usbstor.hpp>
+#include <cosmos/hda.hpp>
+#include <cosmos/netcard.hpp>
+#include <cosmos/chorus.hpp>
+#include <cosmos/comet.hpp>
 #include <cosmos/clock.hpp>
+#include <cosmos/nsclock.hpp>
 #include <cosmos/civil.hpp>
 #include <cosmos/boot_tests.hpp>
 #include <cosmos/userland.hpp>
@@ -136,18 +143,27 @@ static bool boot_disk_guid(u8* out) {
     return any;
 }
 
-static void start_usb_storage() {
+static bool start_usb(bool for_storage) {
+    if (!bootcfg::get().usb) {
+        serial::writeln("[usb] switched off by the boot configuration");
+        return false;
+    }
+    if (!xhci::on_this_machine()) return false;
     if (timesrc::tsc_khz() == 0) timesrc::calibrate(10, 4, false);
     if (timesrc::tsc_khz() == 0) {
-        serial::writeln("[storage] storage=usb requested but no time source could be measured, so USB timeouts cannot be trusted");
-        fb::printf(0xE0D080, "[--] USB storage: no usable time source for USB timeouts\n");
-        return;
+        serial::writeln("[usb] no time source could be measured, so USB timeouts cannot be trusted: USB stays off");
+        return false;
     }
-    if (!xhci::init(g_hhdm_offset)) {
+    return xhci::init(g_hhdm_offset, for_storage);
+}
+
+static void start_usb_storage() {
+    if (!start_usb(true)) {
         serial::writeln("[storage] storage=usb requested but no xHCI controller started");
         fb::printf(0xE0D080, "[--] USB storage: no xHCI controller could be started\n");
         return;
     }
+    xhci::settle();
     u8 guid[16];
     bool have_guid = boot_disk_guid(guid);
     char volume_id[24];
@@ -173,6 +189,7 @@ extern "C" void ap_entry(limine_smp_info* info) {
     bring_up_core(false);
     tlb::init_core();
     orbital::init_core();
+    nsclock::check_core(info->lapic_id);
 
     u64 n = __atomic_add_fetch(&g_cpus_online, 1, __ATOMIC_SEQ_CST);
     serial::printf("[smp] Sun %lu online (lapic id %u), %s mode\n", n, info->lapic_id,
@@ -196,6 +213,7 @@ static NORETURN void panic_no_framebuffer() {
 
 static void reclaim_task(void*) {
     constexpr u64 PATIENCE_MS = 20000;
+    constexpr u32 REFINE_AFTER_MS = 1500;
     u64 start = clock::uptime_ms();
     while (orbital::cores_on_kernel_stacks() < g_expected_cores) {
         if (clock::uptime_ms() - start > PATIENCE_MS) {
@@ -206,6 +224,8 @@ static void reclaim_task(void*) {
         orbital::sleep_ms(2);
     }
     universe::reclaim_bootloader_regions(g_entries, g_n_entries);
+    orbital::sleep_ms(REFINE_AFTER_MS);
+    nsclock::refine();
     orbital::exit_current();
 }
 
@@ -440,6 +460,9 @@ static void boot_storage_drivers(const BootState& s) {
         serial::writeln("[storage] disabled by the boot configuration: no disk driver is started and no disk is touched");
         fb::printf(0xE0D080, "[--] Storage disabled by the boot configuration: no disk is initialised or touched\n");
     }
+    if (!s.usb_mode) (void)start_usb(false);
+    (void)hda::init(g_hhdm_offset);
+    (void)netcard::init(g_hhdm_offset);
     nebula::register_builtin_realms();
     if (!lens::mint_boot_roots().ok()) serial::writeln("[lens] FATAL: could not mint the boot root lenses");
     if (!lens::mint_boot_console(lens::console_stream()).ok()) serial::writeln("[lens] FATAL: could not mint the console lens");
@@ -576,7 +599,11 @@ static void boot_wake_cores() {
         }
         fb::printf(0xC0FFC0, "[ok] SMP: waking %lu additional core(s)...\n", woken);
 
-        for (u64 i = 0; i < 300000000ull && g_cpus_online < total; ++i) asm volatile("pause" ::: "memory");
+        constexpr u64 WAKE_PATIENCE_MS = 10000;
+        constexpr u64 WAKE_PATIENCE_TSC = 40000000000ull;
+        u64 patience = timesrc::tsc_khz() ? timesrc::tsc_khz() * WAKE_PATIENCE_MS : WAKE_PATIENCE_TSC;
+        u64 waking = cpu::rdtsc();
+        while (g_cpus_online < total && cpu::rdtsc() - waking < patience) nsclock::watch_boot_core();
         fb::printf(0xC0FFC0, "[ok] SMP: %lu Sun(s) online in total\n", g_cpus_online);
     } else {
         fb::printf(0xB0B0C0, "[--] SMP: single core reported, nothing else to wake\n");
@@ -585,6 +612,7 @@ static void boot_wake_cores() {
 
 static void boot_core_selftests(const BootState& s) {
     fpu::report();
+    serial::printf("[selftest] nanosecond clock: %s\n", nsclock::selftest() && nsclock::all_compared() ? "ok" : "MISMATCH");
     bool tlb_ok = constellation::smp_selftest() && tlb::online_count() >= g_cpus_online;
     serial::printf("[tlb] %u core(s) take TLB shootdowns\n", tlb::online_count());
     serial::printf("[selftest] tlb shootdown: %s\n", tlb_ok ? "ok" : "MISMATCH");
@@ -627,7 +655,11 @@ static void boot_start_shell(const BootState& s) {
     helm::set_facts(facts);
     nebula::sys_set_facts(facts.storage, facts.suns);
     (void)userland::apps::install();
-    if (!helm::spawn()) serial::writeln("[boot] FATAL: could not start the Helm shell");
+    if (!comet::spawn()) serial::writeln("[comet] out of memory");
+    if (!chorus::spawn()) serial::writeln("[chorus] out of memory");
+    if (!moons::spawn()) serial::writeln("[moons] out of memory");
+    const bool line = bootcfg::get().face == bootcfg::Face::Line;
+    if (!(line ? helm::spawn() : desk::spawn())) serial::writeln("[boot] FATAL: could not start the shell");
 }
 
 extern "C" NORETURN void kernel_main() {
@@ -656,13 +688,16 @@ extern "C" NORETURN void kernel_main() {
     else fb::printf(0xB0B0C0, "[--] No block device found\n");
     boot_orbital_init();
     boot_wake_cores();
+    nsclock::start(cpu::invariant_tsc());
     boot_core_selftests(s);
     boot_start_scheduler(s);
     serial::writeln("[boot] === Aphelion is up. Handing off to the Orbital scheduler. ===");
     if (s.test_mode) boottest::spawn_mm_stress();
     else boot_start_shell(s);
     orbital::spawn("reclaim", &reclaim_task, nullptr);
-    if (s.test_mode) orbital::spawn_selftest();
+    if (!netcard::spawn()) serial::writeln("[net] out of memory");
+    if (xhci::controller_count() && !xhci::spawn()) serial::writeln("[usb] out of memory");
+    if (s.test_mode) orbital::spawn_selftest([]() { return boottest::stress_done() && userland::selftest_done(); });
     if (s.test_mode) userland::spawn_selftest();
     orbital::start_core();
 }

@@ -13,6 +13,7 @@
 #include <cosmos/startup.hpp>
 #include <stdio.h>
 #include <pthread.h>
+#include <cosmos/trapabi.hpp>
 #include <sched.h>
 
 static int g_failures = 0;
@@ -114,10 +115,10 @@ static void copy_tests() {
 }
 
 static void abi_tests() {
-    static_assert(userabi::SYS_COUNT == 39, "the native table has thirty-nine entries in this series");
+    static_assert(userabi::SYS_COUNT == 48, "the native table has forty-eight entries in this series");
     static_assert(userabi::SYS_THREAD_CREATE == 8 && userabi::SYS_THREAD_EXIT == 9 && userabi::SYS_THREAD_JOIN == 10, "the thread calls follow the FS ones");
     static_assert(!userabi::is_fault_status(userabi::STATUS_KILLED), "a kill is not mistaken for a fault");
-    static_assert(userabi::MAX_LIVE_THREADS <= userabi::MAX_THREADS_TOTAL && userabi::MAX_THREADS_TOTAL < procgroup::LIVE_MAX, "the thread limits fit the group word");
+    static_assert(userabi::MAX_LIVE_THREADS <= userabi::MAX_THREAD_SLOTS && userabi::MAX_THREAD_SLOTS < procgroup::LIVE_MAX, "the thread limits fit the group word");
     static_assert(userabi::SYS_SET_GS_BASE == 4 && userabi::SYS_GET_GS_BASE == 5, "the GS base calls keep their numbers");
     static_assert(userabi::SYS_SET_FS_BASE == 6 && userabi::SYS_GET_FS_BASE == 7, "the FS base calls follow the GS ones");
     static_assert(usergs::MSR_FS_BASE == 0xC0000100 && usergs::MSR_KERNEL_GS_BASE == 0xC0000102, "the two base MSRs are the architectural ones");
@@ -139,6 +140,10 @@ static void abi_tests() {
            "sysret never carries IF, TF, NT, AC or IOPL back from user-controlled r11");
     expect(userabi::SELECTOR_USER_DATA == 0x1B && userabi::SELECTOR_USER_CODE == 0x23,
            "user selectors match the GDT order used by SYSRET");
+    expect(userabi::sysret_stack_selector(userabi::STAR_VALUE) == userabi::SELECTOR_USER_DATA && userabi::sysret_code_selector(userabi::STAR_VALUE) == userabi::SELECTOR_USER_CODE,
+           "STAR gives ring 3 its stack selector on a CPU that adds no privilege bits");
+    expect(userabi::sysret_stack_selector((0x10ull << 48) | (0x08ull << 32)) != userabi::SELECTOR_USER_DATA,
+           "the check rejects a STAR base without privilege bits, which only Intel tolerates");
 }
 
 struct FakeMsr {
@@ -800,13 +805,24 @@ static void vmregion_basic_tests() {
     expect(check_prot(PROT_READ | PROT_EXEC, PROT_ALL) == Status::Ok, "vmregion: read-execute is valid");
     expect(check_prot(PROT_READ | PROT_WRITE | PROT_EXEC, PROT_ALL) == Status::Denied, "vmregion: write plus execute is denied");
     expect(check_prot(PROT_WRITE, PROT_ALL) == Status::Invalid, "vmregion: write without read is invalid");
-    expect(check_prot(0, PROT_ALL) == Status::Invalid, "vmregion: no access is invalid");
+    expect(check_prot(PROT_NONE, PROT_ALL) == Status::Ok && check_prot(PROT_NONE, PROT_READ) == Status::Ok, "vmregion: no access is a valid protection whatever the handle allows");
     expect(check_prot(PROT_READ | 8, PROT_ALL) == Status::Invalid, "vmregion: unknown bits are invalid");
     expect(check_prot(PROT_READ | PROT_WRITE, PROT_READ) == Status::Denied, "vmregion: beyond the handle's maximum is denied");
     expect(check_prot(PROT_READ, PROT_READ) == Status::Ok, "vmregion: equal to the maximum is fine");
 
     expect(range_ok(WINDOW_BASE, 1), "vmregion: the first window page is valid");
     expect(!range_ok(WINDOW_BASE - PAGE, 1), "vmregion: below the window is refused");
+    {
+        Map<8> low;
+        int object = 0;
+        u64 at = 0;
+        const Region under{ 0x400000, 4, 0, PROT_READ, PROT_ALL, &object };
+        expect(low.check_free(0x400000, 1) == Status::Invalid && low.insert(under) == Status::Invalid, "vmregion: a map refuses low addresses");
+        low.open_low();
+        expect(low.check_free(LOW_BASE - PAGE, 1) == Status::Invalid && low.check_free(0, 1) == Status::Invalid && low.check_free(LOW_BASE, 1) == Status::Ok, "vmregion: until they are opened, and the lowest 64 KiB stay closed");
+        expect(low.insert(under) == Status::Ok && low.check_free(0x403000, 1) == Status::Exists && low.covered(0x400000, 4) && low.consistent(), "vmregion: an open map takes a low region like any other");
+        expect(low.find_gap(1, &at) == Status::Ok && at == WINDOW_BASE, "vmregion: an address the kernel chooses is never a low one");
+    }
     expect(!range_ok(WINDOW_END, 1), "vmregion: at the window end is refused");
     expect(range_ok(WINDOW_END - PAGE, 1), "vmregion: the last window page is valid");
     expect(!range_ok(WINDOW_END - PAGE, 2), "vmregion: running past the window end is refused");
@@ -864,8 +880,8 @@ static void vmregion_model_run(u32 seed_index, u32 steps, u32 span, u32 max_len)
         if (op < 4) {
             int obj = 1 + static_cast<int>(rng_next(rng) % 5);
             u32 max = PROT_READ | ((rng_next(rng) & 1) ? PROT_WRITE : 0) | ((rng_next(rng) & 1) ? PROT_EXEC : 0);
-            u32 choices[3] = { PROT_READ, PROT_READ | PROT_WRITE, PROT_READ | PROT_EXEC };
-            u32 prot = choices[rng_next(rng) % 3];
+            u32 choices[4] = { PROT_READ, PROT_READ | PROT_WRITE, PROT_READ | PROT_EXEC, PROT_NONE };
+            u32 prot = choices[rng_next(rng) % 4];
             u32 offset = rng_next(rng) % 40;
             bool fixed = rng_next(rng) & 1;
             if (!fixed) {
@@ -913,8 +929,8 @@ static void vmregion_model_run(u32 seed_index, u32 steps, u32 span, u32 max_len)
             }
             ++done[1];
         } else if (op < 9) {
-            u32 choices[5] = { PROT_READ, PROT_READ | PROT_WRITE, PROT_READ | PROT_EXEC, PROT_READ | PROT_WRITE | PROT_EXEC, PROT_WRITE };
-            u32 prot = choices[rng_next(rng) % 5];
+            u32 choices[6] = { PROT_READ, PROT_READ | PROT_WRITE, PROT_READ | PROT_EXEC, PROT_READ | PROT_WRITE | PROT_EXEC, PROT_WRITE, PROT_NONE };
+            u32 prot = choices[rng_next(rng) % 6];
             bool whole = true;
             bool allowed = true;
             for (u32 k = 0; k < pages; ++k) {
@@ -1080,7 +1096,7 @@ static void handle_abi_tests() {
 static void vm_abi_tests() {
     using vmregion::Status;
     expect(userabi::SYS_VMO_CREATE == 18 && userabi::SYS_VM_MAP == 19 && userabi::SYS_VM_UNMAP == 20 && userabi::SYS_VM_PROTECT == 21 &&
-           userabi::SYS_VMO_SIZE == 22 && userabi::SYS_COUNT == 39, "vm abi: syscall numbers 18 to 22");
+           userabi::SYS_VMO_SIZE == 22 && userabi::SYS_COUNT == 48, "vm abi: syscall numbers 18 to 22");
     expect(handleabi::ERR_EXISTS == -12 && handleabi::ERR_NOTMAPPED == -13, "vm abi: new error codes continue the series");
     expect(handleabi::vm_error(Status::Ok) == 0 && handleabi::vm_error(Status::Invalid) == userabi::ERR_INVAL &&
            handleabi::vm_error(Status::Denied) == handleabi::ERR_DENIED && handleabi::vm_error(Status::Exists) == handleabi::ERR_EXISTS &&
@@ -1092,6 +1108,7 @@ static void vm_abi_tests() {
     expect(handleabi::info_pack(0x103, 3) == 0x30103, "vm abi: the subtype defaults to none and the old packing is unchanged");
 
     expect(vmregion::pte_flags(vmregion::PROT_READ) == vmregion::PTE_NO_EXECUTE, "vm abi: read maps NX");
+    expect(vmregion::pte_flags(vmregion::PROT_NONE) == (vmregion::PTE_NO_EXECUTE | vmregion::PTE_NO_ACCESS), "vm abi: no access maps NX and closed to ring 3");
     expect(vmregion::pte_flags(vmregion::PROT_READ | vmregion::PROT_WRITE) == (vmregion::PTE_NO_EXECUTE | vmregion::PTE_WRITABLE), "vm abi: read-write maps NX and writable");
     expect(vmregion::pte_flags(vmregion::PROT_READ | vmregion::PROT_EXEC) == 0, "vm abi: read-execute maps executable and read-only");
     bool wx = false;
@@ -1119,14 +1136,14 @@ static bool apx_oracle(const u8* b, u64 n) {
     if ((b[6] | (b[7] << 8)) != 64) return false;
     for (int i = 44; i < 64; ++i) if (b[i]) return false;
     u64 flags = r32(8), coff = r32(12), cbytes = r32(16), entry = r32(20), dpages = r32(24), doff = r32(28), dbytes = r32(32), fbytes = r32(36), sum = r32(40);
-    if (flags) return false;
-    if (cbytes == 0 || cbytes > 64ull * 4096) return false;
-    if (dpages > 64) return false;
+    if (flags > 1) return false;
+    if (cbytes == 0 || cbytes > 512ull * 4096) return false;
+    if (dpages > 512) return false;
     if (dbytes > dpages * 4096) return false;
     if (entry >= cbytes) return false;
     if (coff % 16 || doff % 16) return false;
     if (coff < 64) return false;
-    if (n > 64 + 2ull * 64 * 4096) return false;
+    if (n > 64 + 2ull * 512 * 4096) return false;
     if (fbytes != n) return false;
     if (coff + cbytes > n) return false;
     u64 end = coff + cbytes;
@@ -1146,6 +1163,10 @@ static bool apx_oracle(const u8* b, u64 n) {
     }
     return static_cast<u64>(~c) == sum;
 }
+
+static_assert(apx::code_base(0) == userabi::CODE_BASE && apx::code_base(apx::FLAG_HIGH) == userabi::HIGH_CODE_BASE);
+static_assert(userabi::HIGH_CODE_BASE >= vmregion::WINDOW_END && userabi::HIGH_DATA_BASE + apx::MAX_DATA_BYTES <= userabi::STACK_TOP - userabi::STACK_PAGES * apx::PAGE, "a high image lies between the window and the stack");
+static_assert(userabi::DATA_DISTANCE >= apx::MAX_CODE_BYTES, "the data of an image starts behind the largest code");
 
 static usize apx_build(u8* out, usize cap, u32 code_bytes, u32 entry, u32 dpages, u32 dbytes, u8 seed) {
     static u8 code[apx::MAX_CODE_BYTES + 16];
@@ -1177,7 +1198,7 @@ static void apx_tests() {
     struct Shape { u32 code, entry, dpages, dbytes; };
     const Shape shapes[] = {
         { 1, 0, 0, 0 }, { 4096, 4095, 0, 0 }, { 100, 50, 1, 0 }, { 100, 99, 1, 1 }, { 4097, 4096, 2, 4096 },
-        { 17, 3, 8, 8 * 4096 }, { 64 * 4096, 64 * 4096 - 1, 64, 64 * 4096 }, { 64 * 4096, 0, 0, 0 }, { 33, 32, 64, 4095 },
+        { 17, 3, 8, 8 * 4096 }, { 512 * 4096, 512 * 4096 - 1, 512, 512 * 4096 }, { 512 * 4096, 0, 0, 0 }, { 33, 32, 64, 4095 },
     };
     bool all_round = true;
     for (const Shape& sh : shapes) {
@@ -1191,7 +1212,7 @@ static void apx_tests() {
     }
     expect(all_round, "apx: packed images of every shape parse and match the oracle");
 
-    expect(apx_build(buf, sizeof(buf), 64 * 4096 + 1, 0, 0, 0, 1) != 0 ? apx::parse(buf, apx::pack_size(64 * 4096 + 1, 0)).status == apx::Status::CodeTooLarge : true,
+    expect(apx_build(buf, sizeof(buf), 512 * 4096 + 1, 0, 0, 0, 1) != 0 ? apx::parse(buf, apx::pack_size(512 * 4096 + 1, 0)).status == apx::Status::CodeTooLarge : true,
            "apx: code above the limit is refused");
 
     usize n = apx_build(buf, sizeof(buf), 300, 17, 2, 120, 5);
@@ -1282,8 +1303,8 @@ static void apx_tests() {
 
     u64 big_miss = 0;
     for (int round = 0; round < 250; ++round) {
-        u32 cb = 1 + static_cast<u32>(xs() % (64 * 4096));
-        u32 dp = static_cast<u32>(xs() % 65);
+        u32 cb = 1 + static_cast<u32>(xs() % (512 * 4096));
+        u32 dp = static_cast<u32>(xs() % 513);
         u32 db = dp ? static_cast<u32>(xs() % (dp * 4096ull + 1)) : 0;
         u32 en = static_cast<u32>(xs() % cb);
         usize w = apx_build(buf, sizeof(buf), cb, en, dp, db, static_cast<u8>(round));
@@ -1323,7 +1344,7 @@ static usize apx_forge(u8* out, usize cap, u32 code_off, u32 code_bytes, u32 ent
 }
 
 static void apx_layout_tests() {
-    static u8 big[0x100200];
+    static u8 big[0x500200];
     auto st = [&](u32 co, u32 cb, u32 en, u32 dp, u32 doff, u32 db, usize total) {
         usize n = apx_forge(big, sizeof(big), co, cb, en, dp, doff, db, total);
         return apx::parse(big, n).status;
@@ -1333,7 +1354,7 @@ static void apx_layout_tests() {
     expect(st(65, 100, 0, 1, 0, 0, 165) == apx::Status::Misaligned, "apx layout: an unaligned code section is refused");
     expect(st(64, 100, 0, 1, 16, 16, 164) == apx::Status::BadDataRange, "apx layout: data inside the header is refused");
     expect(st(128, 100, 0, 0, 0, 0, 228) == apx::Status::Ok, "apx layout: padding between the header and the code is accepted");
-    expect(st(0x100000, 16, 0, 0, 0, 0, 0x100010) == apx::Status::SizeMismatch, "apx layout: a padded file above the size cap is refused");
+    expect(st(0x500000, 16, 0, 0, 0, 0, 0x500010) == apx::Status::SizeMismatch, "apx layout: a padded file above the size cap is refused");
     expect(st(64 + 4096, 16, 0, 1, 64, 16, 64 + 4096 + 16) == apx::Status::Ok, "apx layout: data placed before the code is accepted");
     expect(st(64, 100, 0, 1, 80, 16, 164) == apx::Status::Overlap, "apx layout: data inside the code is refused");
     expect(st(64, 100, 100, 1, 176, 16, 192) == apx::Status::BadEntry, "apx layout: an entry one past the code is refused");
@@ -1355,8 +1376,8 @@ static void file_abi_tests() {
     expect(fileabi::path_text_ok("a/b", 3) && !fileabi::path_text_ok("a\0b", 3) && !fileabi::path_text_ok("a", 0), "file abi: embedded NULs are refused");
     expect(fileabi::rights_ok(0x3FF) && fileabi::rights_ok(0) && !fileabi::rights_ok(0x400) && !fileabi::rights_ok(0x10000) && !fileabi::rights_ok(1ull << 40),
            "file abi: only the ten defined rights are accepted");
-    expect(fileabi::clamp_io(0) == 0 && fileabi::clamp_io(1) == 1 && fileabi::clamp_io(1024) == 1024 && fileabi::clamp_io(1025) == 1024 && fileabi::clamp_io(~0ull) == 1024,
-           "file abi: a transfer is clamped to 1024 bytes");
+    expect(fileabi::clamp_io(0) == 0 && fileabi::clamp_io(1) == 1 && fileabi::clamp_io(65536) == 65536 && fileabi::clamp_io(65537) == 65536 && fileabi::clamp_io(~0ull) == 65536,
+           "file abi: a transfer is clamped to 64 KiB");
     expect(fileabi::error_of(Status::NotFound) == fileabi::ERR_NOTFOUND && fileabi::error_of(Status::Exists) == handleabi::ERR_EXISTS &&
                fileabi::error_of(Status::NotADirectory) == fileabi::ERR_WRONGTYPE && fileabi::error_of(Status::IsADirectory) == fileabi::ERR_WRONGTYPE &&
                fileabi::error_of(Status::NotAFile) == fileabi::ERR_WRONGTYPE,
@@ -1369,7 +1390,7 @@ static void file_abi_tests() {
            "file abi: a directory that is not empty, a busy file and a full disk have their own codes");
     expect(fileabi::ERR_NOTEMPTY == -17 && fileabi::ERR_BUSY == -18 && fileabi::ERR_NOSPACE == -19 && fileabi::ERR_NOTEMPTY != fileabi::ERR_WRONGTYPE,
            "file abi: the new error numbers");
-    expect(userabi::SYS_FILE_UNLINK == 36 && userabi::SYS_FILE_RENAME == 37 && userabi::SYS_FILE_RESIZE == 38 && fileabi::UNLINK_FLAGS_MASK == 1 && fileabi::RENAME_FLAGS_MASK == 1,
+    expect(userabi::SYS_FILE_UNLINK == 36 && userabi::SYS_FILE_RENAME == 37 && userabi::SYS_FILE_RESIZE == 38 && fileabi::UNLINK_FLAGS_MASK == 1 && fileabi::RENAME_FLAGS_MASK == 3,
            "file abi: unlink, rename and resize are numbers 36 to 38 with one flag each");
     bool distinct = true;
     const i64 codes[] = { userabi::ERR_NOSYS, userabi::ERR_FAULT, userabi::ERR_INVAL, userabi::ERR_LIMIT, handleabi::ERR_AGAIN, handleabi::ERR_CLOSED,
@@ -1389,14 +1410,63 @@ static void file_abi_tests() {
     expect(fileabi::LAUNCH_RIGHTS.has_all(lens::Right::Read | lens::Right::Execute) && !fileabi::LAUNCH_RIGHTS.has(lens::Right::Write),
            "file abi: launching needs read and execute");
     expect(sizeof(fileabi::Stat) == 32 && sizeof(fileabi::DirEntry) == 280 && fileabi::MAX_PIPE_BYTES == 65536, "file abi: record sizes");
-    expect(apx::MAX_FILE_BYTES == 64 + 64ull * 4096 * 2, "file abi: the largest image is a header plus the code and data limits");
+    expect(apx::MAX_FILE_BYTES == 64 + 512ull * 4096 * 2, "file abi: the largest image is a header plus the code and data limits");
     expect(userabi::CODE_BASE + static_cast<u64>(userabi::MAX_CODE_PAGES) * 4096 <= userabi::DATA_BASE &&
                userabi::DATA_BASE + static_cast<u64>(userabi::MAX_DATA_PAGES) * 4096 < userabi::STACK_TOP - userabi::STACK_PAGES * 4096ull,
            "file abi: the raised code and data limits still fit their regions");
 }
 
+struct FakeFrame {
+    u64 r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax, vector, error_code, rip, cs, rflags, rsp, ss;
+};
+
+static void trap_abi_tests() {
+    using namespace trapabi;
+    static_assert(userabi::SYS_TRAP_HOST == 41 && userabi::SYS_TRAP_THREAD == 42 && userabi::SYS_TRAP_RETURN == 43 && userabi::SYS_FILE_SET_TIME == 44 && userabi::SYS_PROCESS_USAGE == 45 && userabi::SYS_CORD_CREATE == 46 && userabi::SYS_CORD_FINISH == 47 && userabi::SYS_COUNT == 48 && fileabi::time_ok(0) && fileabi::time_ok(fileabi::MAX_TIME_MS) && !fileabi::time_ok(fileabi::MAX_TIME_MS + 1) && fileabi::time_ok(~0ull) && !fileabi::time_ok(~0ull - 1), "the trap calls are numbers 41 to 43");
+    const Host good{ 0x401000, 0x400000, 0x200000, WANT_ALL };
+    expect(host_ok(good) && host_ok({ 0x400000, 0x400000, 1, WANT_FAULTS }), "trap abi: a host entry anywhere in its range is accepted");
+    expect(!host_ok({ 0x3FFFFF, 0x400000, 0x1000, 1 }) && !host_ok({ 0x401000, 0x400000, 0x1000, 1 }) && !host_ok({ 0x400000, 0x400000, 0, 1 }) && !host_ok({ 0, 0, 0x1000, 1 }) &&
+               !host_ok({ 0x400000, 0x400000, 0x1000, 0 }) && !host_ok({ 0x400000, 0x400000, 0x1000, 8 }) && host_ok({ 0x400000, 0x400000, 0x1000, WANT_KNOWN }) && !host_ok({ 0x400000, 0x400000, userabi::USER_LIMIT, 1 }) &&
+               !host_ok({ 0x400000, 0x400000, ~0ull, 1 }) && !host_ok({ userabi::USER_LIMIT, userabi::USER_LIMIT, 1, 1 }),
+           "trap abi: an entry outside the range, an empty or wrapping range and unknown bits are refused");
+    expect(issued_by_host(good, 0x400002) && issued_by_host(good, 0x600001) && !issued_by_host(good, 0x600002) && !issued_by_host(good, 0x400001) && !issued_by_host(good, 0) &&
+               !issued_by_host(good, 1),
+           "trap abi: a system call belongs to the host when its first byte is in the range");
+    const Host ticking{ 0x401000, 0x400000, 0x200000, WANT_KNOWN };
+    expect(tick_due(ticking, 0x700000, 100, 100 + TICK_MS) && !tick_due(ticking, 0x700000, 100, 99 + TICK_MS) && !tick_due(ticking, 0x700000, 0, 5000) && !tick_due(ticking, 0x700000, 100, 50) && !tick_due(good, 0x700000, 100, 5000),
+           "trap abi: a tick comes after enough time in foreign code, and only to a host that asked");
+    expect(!tick_due(ticking, 0x400000, 100, 5000) && !tick_due(ticking, 0x5FFFFF, 100, 5000) && tick_due(ticking, 0x600000, 100, 5000) && tick_due(ticking, 0x3FFFFF, 100, 5000) && !tick_due(ticking, userabi::USER_LIMIT, 100, 5000),
+           "trap abi: a tick never interrupts the host's own code");
+    expect(area_ok(0x10000, 0x20000) && !area_ok(0x10008, 0x20000) && !area_ok(0x10000, 0x20008) && !area_ok(0, 0x20000) && !area_ok(0x10000, 0) &&
+               !area_ok(userabi::USER_LIMIT - 160, 0x20000) && area_ok(userabi::USER_LIMIT - 176, userabi::USER_LIMIT) && !area_ok(0x10000, userabi::USER_LIMIT + 16) && !area_ok(~0ull & ~15ull, 0x20000),
+           "trap abi: the record and the stack must be aligned and in user space");
+    FakeFrame f;
+    u64* words = reinterpret_cast<u64*>(&f);
+    for (u32 i = 0; i < sizeof(f) / 8; ++i) words[i] = 0x1111 * (i + 1);
+    const FakeFrame before = f;
+    Record r = capture(f, KIND_FAULT, 0xABC);
+    expect(r.kind == 1 && r.vector == before.vector && r.error == before.error_code && r.address == 0xABC, "trap abi: a fault record names its vector, error and address");
+    Record c = capture(f, KIND_SYSCALL, 0);
+    expect(c.kind == 2 && c.vector == 0 && c.error == 0 && c.rax == before.rax, "trap abi: a system call record has no vector");
+    enter(f, good, 0x10000, 0x20000);
+    expect(f.rdi == 0x10000 && f.rip == good.entry && f.rsp == 0x20000 - 8 && f.rflags == FLAGS_FORCED && f.rax == 0 && f.rcx == 0 && f.r11 == 0 && f.r15 == 0 && f.cs == before.cs && f.ss == before.ss,
+           "trap abi: the host starts with its record, its stack and nothing of the guest's, in the same ring");
+    resume(f, r);
+    bool same = true;
+    const u64* now = reinterpret_cast<const u64*>(&f);
+    const u64* old = reinterpret_cast<const u64*>(&before);
+    for (u32 i = 0; i < 15; ++i) same = same && now[i] == old[i];
+    expect(same && f.rip == before.rip && f.rsp == before.rsp && f.cs == before.cs && f.ss == before.ss && f.vector == VECTOR_FULL_RETURN, "trap abi: resuming a record puts every register back and never a selector");
+    expect(clean_flags(~0ull) == (FLAGS_KEPT | FLAGS_FORCED) && clean_flags(0) == FLAGS_FORCED && (clean_flags(~0ull) & 0x3F100ull & ~0x200ull) == 0, "trap abi: a record cannot turn interrupts off, trace, or raise its I/O privilege");
+    Record away = r;
+    away.rip = userabi::USER_LIMIT;
+    Record nowhere = r;
+    nowhere.rip = 0;
+    expect(resumable(r) && !resumable(away) && !resumable(nowhere), "trap abi: a record resumes in user space only");
+}
+
 static void clock_abi_tests() {
-    static_assert(userabi::SYS_CLOCK == 33 && userabi::SYS_COUNT == 39, "the clock call is number 33");
+    static_assert(userabi::SYS_CLOCK == 33 && userabi::SYS_COUNT == 48, "the clock call is number 33");
     static_assert(sizeof(userabi::ClockRecord) == 32, "the clock record is four words");
     expect(__builtin_offsetof(userabi::ClockRecord, uptime_ms) == 0 && __builtin_offsetof(userabi::ClockRecord, wall_ms) == 8 &&
                __builtin_offsetof(userabi::ClockRecord, tsc_khz) == 16 && __builtin_offsetof(userabi::ClockRecord, flags) == 24,
@@ -1418,17 +1488,101 @@ static bool same_text(const char* a, const char* b) {
     return *a == *b;
 }
 
+struct StartupCase {
+    u8 message[startup::MAX_MESSAGE];
+    u32 length = 0;
+    startup::Header header;
+    startup::Parsed parsed;
+
+    i32 take(const u8* bytes, u32 n, u32 handles, const u8* apart = nullptr) {
+        startup::clear(&parsed);
+        i32 r = startup::decode(bytes, n, handles, &header);
+        if (r != startup::OK) return r;
+        return startup::split(header, apart ? apart : bytes + sizeof(startup::Header), &parsed);
+    }
+};
+
+static void null_handle_tests() {
+    using namespace startup;
+    static ::StartupCase c;
+    const char* argv[] = { "prog" };
+    const u16 flags[] = { FLAG_NULL_INPUT, FLAG_NULL_OUTPUT, FLAG_NULL_ERRORS };
+    const u32 slots[] = { STDIN, STDOUT, STDERR };
+    bool kept = true;
+    bool refused = true;
+    for (u32 i = 0; i < 3; ++i) {
+        Strings s{ argv, 1 };
+        s.nulls = flags[i];
+        for (u32 k = 0; k < 3; ++k) {
+            u32 present = 1u << slots[k];
+            i32 r = encode(s, present, c.message, sizeof(c.message), &c.length);
+            if (k == i) {
+                refused = refused && r == ERR_MALFORMED;
+                Strings plain{ argv, 1 };
+                refused = refused && encode(plain, present, c.message, sizeof(c.message), &c.length) == OK;
+                reinterpret_cast<Header*>(c.message)->flags = flags[i];
+                refused = refused && c.take(c.message, c.length, 1) == ERR_MALFORMED;
+            } else {
+                kept = kept && r == OK && c.take(c.message, c.length, 1) == OK && c.parsed.nulls == flags[i];
+            }
+        }
+    }
+    expect(kept, "startup: which standard handles are the null device survives");
+    expect(refused, "startup: a standard handle cannot be the null device and a handle at once");
+    Strings wrong{ argv, 1 };
+    wrong.nulls = FLAG_START_AT;
+    expect(encode(wrong, 0, c.message, sizeof(c.message), &c.length) == ERR_MALFORMED, "startup: only the null-device flags are taken as such");
+}
+
+static void terminal_tests() {
+    using namespace startup;
+    static ::StartupCase c;
+    const char* argv[] = { "prog" };
+    constexpr u32 IN = 1u << STDIN, OUT = 1u << STDOUT, ERR = 1u << STDERR, KEY = 1u << KEYS;
+    auto sent = [&](u16 terminals, u32 present, u16 columns, u16 rows, u16 nulls = 0) {
+        Strings s{ argv, 1 };
+        s.terminals = terminals;
+        s.nulls = nulls;
+        s.columns = columns;
+        s.rows = rows;
+        i32 r = encode(s, present, c.message, sizeof(c.message), &c.length);
+        if (r == OK) {
+            r = c.take(c.message, c.length, static_cast<u32>(__builtin_popcount(present)));
+            if (r == OK && (c.parsed.terminals != terminals || c.parsed.columns != columns || c.parsed.rows != rows || c.parsed.nulls != nulls || c.parsed.present != present)) return -100;
+            return r;
+        }
+        Strings plain{ argv, 1 };
+        if (encode(plain, present & ~KEY, c.message, sizeof(c.message), &c.length) != OK) return r;
+        Header* h = reinterpret_cast<Header*>(c.message);
+        h->flags = static_cast<u16>(terminals | nulls);
+        h->present = static_cast<decltype(h->present)>(present);
+        h->columns = columns;
+        h->rows = rows;
+        return c.take(c.message, c.length, static_cast<u32>(__builtin_popcount(present))) == r ? r : -101;
+    };
+    expect(sent(FLAG_TERMINALS, OUT | ERR | KEY, 160, 50) == OK, "startup: a program at a terminal gets its keyboard and size");
+    expect(sent(FLAG_TERMINAL_OUTPUT | FLAG_TERMINAL_ERRORS, IN | OUT | ERR | KEY, 80, 24) == OK, "startup: the keyboard comes along when text is piped in");
+    expect(sent(FLAG_TERMINAL_OUTPUT, OUT, 80, 24) == OK, "startup: a screen without a keyboard is accepted");
+    expect(sent(FLAG_TERMINAL_INPUT, 0, 80, 24) == ERR_MALFORMED, "startup: input from a terminal needs the keyboard");
+    expect(sent(FLAG_TERMINALS, IN | OUT | ERR | KEY, 80, 24) == ERR_MALFORMED && sent(FLAG_TERMINALS, OUT | ERR | KEY, 80, 24, FLAG_NULL_INPUT) == ERR_MALFORMED, "startup: input is the keyboard, a handle or the null device, never two of them");
+    expect(sent(0, KEY, 0, 0) == ERR_MALFORMED, "startup: a keyboard without a terminal is refused");
+    expect(sent(FLAG_TERMINALS, OUT | ERR | KEY | 1u << SHARED, 80, 24) == OK && sent(FLAG_TERMINAL_OUTPUT, OUT | 1u << SHARED, 80, 24) == ERR_MALFORMED, "startup: shared terminal state comes only with the keyboard");
+    expect(sent(FLAG_TERMINAL_OUTPUT, 0, 80, 24) == ERR_MALFORMED && sent(FLAG_TERMINAL_ERRORS, OUT, 80, 24) == ERR_MALFORMED, "startup: a terminal for output needs the handle to write to");
+    expect(sent(FLAG_TERMINAL_OUTPUT, OUT, 0, 24) == ERR_MALFORMED && sent(FLAG_TERMINAL_OUTPUT, OUT, 80, 0) == ERR_MALFORMED && sent(0, OUT, 80, 24) == ERR_MALFORMED, "startup: a terminal has a size and nothing else does");
+}
+
 static void startup_tests() {
-    u8 buf[startup::MAX_MESSAGE];
-    u32 len = 0;
+    using startup::Strings;
+    static StartupCase c;
     const char* argv[] = { "prog", "-n", "two words", "" };
     const char* env[] = { "A=1", "PATH=ram:/apps" };
     u32 present = (1u << startup::PROGRAM) | (1u << startup::STDIN) | (1u << startup::STDOUT);
-    expect(startup::encode(argv, 4, env, 2, present, buf, sizeof(buf), &len) == startup::OK, "startup: encode succeeds");
-    expect(len == sizeof(startup::Header) + 5 + 3 + 10 + 1 + 4 + 15, "startup: length is header plus every string with its terminator");
-    startup::Parsed p;
-    expect(startup::decode(buf, len, 3, &p) == startup::OK, "startup: decode of a fresh encoding succeeds");
-    expect(p.argc == 4 && p.envc == 2 && p.present == present, "startup: counts and presence survive");
+    Strings plain{ argv, 4, env, 2 };
+    expect(startup::encode(plain, present, c.message, sizeof(c.message), &c.length) == startup::OK, "startup: encode succeeds");
+    expect(c.length == sizeof(startup::Header) + 5 + 3 + 10 + 1 + 4 + 15, "startup: length is header plus every string with its terminator");
+    expect(c.take(c.message, c.length, 3) == startup::OK, "startup: decode of a fresh encoding succeeds");
+    startup::Parsed& p = c.parsed;
+    expect(p.argc == 4 && p.envc == 2 && p.present == present && !p.command_line && !p.start_at, "startup: counts and presence survive");
     expect(same_text(p.argv[0], "prog") && same_text(p.argv[1], "-n") && same_text(p.argv[2], "two words") && same_text(p.argv[3], ""), "startup: arguments survive in order, including an empty one");
     expect(p.argv[4] == nullptr && p.env[2] == nullptr, "startup: both lists are null-terminated");
     expect(same_text(p.env[0], "A=1") && same_text(p.env[1], "PATH=ram:/apps"), "startup: environment survives in order");
@@ -1437,90 +1591,133 @@ static void startup_tests() {
            "startup: handle indices pack the present slots in slot order");
     expect(startup::handle_index(present, 4) == -1 && !startup::has(present, 9), "startup: slots past the table are absent");
 
-    expect(startup::encode(nullptr, 0, nullptr, 0, 0, buf, sizeof(buf), &len) == startup::OK && len == sizeof(startup::Header), "startup: an empty start-up is just the header");
-    expect(startup::decode(buf, len, 0, &p) == startup::OK && p.argc == 0 && p.argv[0] == nullptr && p.env[0] == nullptr, "startup: an empty start-up decodes to empty lists");
+    u8 buf[startup::MAX_MESSAGE];
+    u32 len = 0;
+    expect(startup::encode(Strings{}, 0, buf, sizeof(buf), &len) == startup::OK && len == sizeof(startup::Header) && c.take(buf, len, 0) == startup::OK && p.argc == 0 && p.argv[0] == nullptr && p.env[0] == nullptr,
+           "startup: an empty start-up is just the header and decodes to empty lists");
 
-    const char* many[startup::MAX_ARGS + 1];
+    const char* line[] = { "tool.exe", "tool.exe  \"a b\"   c" };
+    Strings raw{ line, 2, env, 1 };
+    raw.command_line = true;
+    raw.start_at = "src/obj";
+    expect(startup::encode(raw, 0, buf, sizeof(buf), &len) == startup::OK && c.take(buf, len, 0) == startup::OK && p.command_line && p.argc == 2 && same_text(p.argv[0], line[0]) && same_text(p.argv[1], line[1]) && p.envc == 1 && same_text(p.start_at, "src/obj"),
+           "startup: a program name with its raw command line and a starting directory survive");
+    raw.argc = 1;
+    expect(startup::encode(raw, 0, buf, sizeof(buf), &len) == startup::ERR_MALFORMED, "startup: a raw command line is exactly two strings");
+    null_handle_tests();
+    terminal_tests();
+
+    static const char* many[startup::MAX_ARGS + 1];
     for (u32 i = 0; i <= startup::MAX_ARGS; ++i) many[i] = "x";
-    expect(startup::encode(many, startup::MAX_ARGS, nullptr, 0, 0, buf, sizeof(buf), &len) == startup::OK, "startup: the maximum argument count is accepted");
-    expect(startup::encode(many, startup::MAX_ARGS + 1, nullptr, 0, 0, buf, sizeof(buf), &len) == startup::ERR_TOO_MANY, "startup: one argument past the maximum is refused");
-    expect(startup::encode(argv, 1, many, startup::MAX_ENV + 1, 0, buf, sizeof(buf), &len) == startup::ERR_TOO_MANY, "startup: one variable past the maximum is refused");
+    u32 bytes = 0;
+    expect(startup::measure(Strings{ many, startup::MAX_ARGS }, &bytes) == startup::OK && bytes == 2 * startup::MAX_ARGS, "startup: the maximum argument count is accepted");
+    expect(startup::measure(Strings{ many, startup::MAX_ARGS + 1 }, &bytes) == startup::ERR_TOO_MANY && startup::measure(Strings{ argv, 1, many, startup::MAX_ENV + 1 }, &bytes) == startup::ERR_TOO_MANY, "startup: one argument or variable past the maximum is refused");
 
     char big[startup::MAX_TEXT];
     for (u32 i = 0; i < sizeof(big); ++i) big[i] = 'a';
     big[sizeof(big) - 1] = 0;
     const char* fits[] = { big };
-    expect(startup::encode(fits, 1, nullptr, 0, 0, buf, sizeof(buf), &len) == startup::OK && len == startup::MAX_MESSAGE, "startup: text that fills the message exactly is accepted");
-    char over[startup::MAX_TEXT + 1];
-    for (u32 i = 0; i < sizeof(over) - 1; ++i) over[i] = 'a';
-    over[sizeof(over) - 1] = 0;
-    const char* too[] = { over };
-    expect(startup::encode(too, 1, nullptr, 0, 0, buf, sizeof(buf), &len) == startup::ERR_TOO_LARGE && len == 0, "startup: text one byte past the message is refused and reports no length");
-    const char* split[] = { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                            "cccccccccccccccccccccccccc" };
-    expect(startup::encode(split, 3, nullptr, 0, 0, buf, sizeof(buf), &len) == startup::ERR_TOO_LARGE, "startup: the limit applies to the sum of all strings");
-    expect(startup::encode(argv, 1, nullptr, 0, 0x20, buf, sizeof(buf), &len) == startup::ERR_MALFORMED, "startup: a presence bit past the table is refused");
-    expect(startup::encode(argv, 1, nullptr, 0, 0x10, buf, sizeof(buf), &len) == startup::OK, "startup: the working directory is the fifth slot");
-    expect(startup::encode(argv, 1, nullptr, 0, 0, buf, sizeof(startup::Header) - 1, &len) == startup::ERR_MALFORMED, "startup: a buffer smaller than the header is refused");
-    const char* holes[] = { "a", nullptr };
-    expect(startup::encode(holes, 2, nullptr, 0, 0, buf, sizeof(buf), &len) == startup::ERR_MALFORMED, "startup: a null string is refused");
-    expect(startup::encode(nullptr, 1, nullptr, 0, 0, buf, sizeof(buf), &len) == startup::ERR_MALFORMED, "startup: a count without a list is refused");
-    u8 small[sizeof(startup::Header) + 4];
-    expect(startup::encode(argv, 2, nullptr, 0, 0, small, sizeof(small), &len) == startup::ERR_TOO_LARGE, "startup: a caller buffer smaller than the text is refused, not overrun");
+    expect(startup::encode(Strings{ fits, 1 }, 0, buf, sizeof(buf), &len) == startup::OK && len == startup::MAX_MESSAGE, "startup: text that fills the message exactly is accepted");
+    const char* over[] = { big, "" };
+    expect(startup::encode(Strings{ over, 2 }, 0, buf, sizeof(buf), &len) == startup::ERR_TOO_LARGE && len == 0, "startup: text one byte past the message is refused and reports no length");
+    constexpr u32 APART = 1u << startup::TEXT;
+    static u8 text[startup::MAX_LONG_TEXT];
+    u32 at = 0;
+    expect(startup::encode(Strings{ over, 2 }, APART, buf, sizeof(buf), &len) == startup::OK && len == sizeof(startup::Header), "startup: the same text beside the message is accepted");
+    startup::write_text(Strings{ over, 2 }, [&](u8 b) { text[at++] = b; });
+    expect(at == startup::MAX_TEXT + 1 && c.take(buf, len, 1, text) == startup::OK && p.argc == 2 && same_text(p.argv[0], big) && same_text(p.argv[1], ""), "startup: text beside the message is read from there");
+    text[at - 1] = 'x';
+    expect(c.take(buf, len, 1, text) == startup::ERR_MALFORMED && p.argc == 0, "startup: text beside the message must end with a terminator");
+    text[at - 1] = 0;
+    text[3] = 0;
+    expect(c.take(buf, len, 1, text) == startup::ERR_MALFORMED && p.argc == 0 && p.argv[0] == nullptr, "startup: more strings beside the message than declared is refused");
+    static char huge[startup::MAX_LONG_TEXT + 1];
+    for (u32 i = 0; i < sizeof(huge); ++i) huge[i] = 'h';
+    huge[startup::MAX_LONG_TEXT - 1] = 0;
+    const char* largest[] = { huge };
+    expect(startup::measure(Strings{ largest, 1 }, &bytes) == startup::OK && bytes == startup::MAX_LONG_TEXT, "startup: 128 KiB of text is accepted");
+    startup::Header stated{};
+    bool longest = startup::encode(Strings{ largest, 1 }, APART, buf, sizeof(buf), &len) == startup::OK && startup::decode(buf, len, 1, &stated) == startup::OK && stated.text == startup::MAX_LONG_TEXT;
+    ++reinterpret_cast<startup::Header*>(buf)->text;
+    expect(longest && startup::decode(buf, len, 1, &stated) == startup::ERR_MALFORMED && stated.text == 0, "startup: a message that claims more than 128 KiB beside it is refused");
+    huge[startup::MAX_LONG_TEXT - 1] = 'h';
+    huge[startup::MAX_LONG_TEXT] = 0;
+    expect(startup::measure(Strings{ largest, 1 }, &bytes) == startup::ERR_TOO_LARGE && bytes == 0, "startup: one byte more is refused");
+    expect(startup::encode(Strings{}, APART, buf, sizeof(buf), &len) == startup::ERR_MALFORMED, "startup: nothing beside the message is refused");
 
-    startup::encode(argv, 4, env, 2, present, buf, sizeof(buf), &len);
+    expect(startup::encode(Strings{ argv, 1 }, 1u << startup::SLOT_COUNT, buf, sizeof(buf), &len) == startup::ERR_MALFORMED, "startup: a presence bit past the table is refused");
+    expect(startup::encode(Strings{ argv, 1 }, 0, buf, sizeof(startup::Header) - 1, &len) == startup::ERR_MALFORMED, "startup: a buffer smaller than the header is refused");
+    const char* holes[] = { "a", nullptr };
+    expect(startup::encode(Strings{ holes, 2 }, 0, buf, sizeof(buf), &len) == startup::ERR_MALFORMED, "startup: a null string is refused");
+    expect(startup::encode(Strings{ nullptr, 1 }, 0, buf, sizeof(buf), &len) == startup::ERR_MALFORMED, "startup: a count without a list is refused");
+    u8 small[sizeof(startup::Header) + 4];
+    expect(startup::encode(Strings{ argv, 2 }, 0, small, sizeof(small), &len) == startup::ERR_TOO_LARGE, "startup: a caller buffer smaller than the text is refused, not overrun");
+
     u8 bad[startup::MAX_MESSAGE];
-    auto fresh = [&]() { for (u32 i = 0; i < len; ++i) bad[i] = buf[i]; };
+    startup::Header h;
+    auto fresh = [&]() {
+        for (u32 i = 0; i < c.length; ++i) bad[i] = c.message[i];
+        for (u32 i = 0; i < sizeof(h); ++i) reinterpret_cast<u8*>(&h)[i] = bad[i];
+    };
+    auto store = [&]() { for (u32 i = 0; i < sizeof(h); ++i) bad[i] = reinterpret_cast<const u8*>(&h)[i]; };
+    auto refused = [&](i32 want, u32 handles = 3) {
+        store();
+        bool ok = c.take(bad, c.length, handles) == want && p.argc == 0 && p.argv[0] == nullptr && p.env[0] == nullptr;
+        fresh();
+        return ok;
+    };
     fresh();
-    expect(startup::decode(bad, len, 2, &p) == startup::ERR_MALFORMED, "startup: a handle count that disagrees with presence is refused");
-    expect(startup::decode(bad, len, 4, &p) == startup::ERR_MALFORMED, "startup: more handles than presence bits is refused");
-    expect(startup::decode(bad, len - 1, 3, &p) == startup::ERR_MALFORMED, "startup: a truncated message is refused");
-    expect(startup::decode(bad, sizeof(startup::Header) - 1, 0, &p) == startup::ERR_MALFORMED, "startup: a message shorter than the header is refused");
-    expect(startup::decode(nullptr, 0, 0, &p) == startup::ERR_MALFORMED, "startup: a null message is refused");
-    expect(startup::decode(bad, startup::MAX_MESSAGE + 1, 3, &p) == startup::ERR_MALFORMED, "startup: a message longer than a channel can carry is refused");
-    bad[0] ^= 1;
-    expect(startup::decode(bad, len, 3, &p) == startup::ERR_MALFORMED, "startup: a wrong magic is refused");
-    fresh();
-    bad[4] = 2;
-    expect(startup::decode(bad, len, 3, &p) == startup::ERR_VERSION, "startup: a newer version is reported as such");
-    fresh();
-    bad[6] = static_cast<u8>(startup::MAX_ARGS + 1);
-    expect(startup::decode(bad, len, 3, &p) == startup::ERR_TOO_MANY, "startup: an argument count past the maximum is refused");
-    fresh();
-    bad[6] = 3;
-    expect(startup::decode(bad, len, 3, &p) == startup::ERR_MALFORMED, "startup: fewer arguments declared than strings present is refused");
-    fresh();
-    bad[6] = 5;
-    expect(startup::decode(bad, len, 3, &p) == startup::ERR_MALFORMED, "startup: more strings declared than present is refused");
-    fresh();
-    bad[len - 1] = 'x';
-    expect(startup::decode(bad, len, 3, &p) == startup::ERR_MALFORMED, "startup: text that is not terminated is refused");
-    fresh();
-    bad[14] = 1;
-    expect(startup::decode(bad, len, 3, &p) == startup::ERR_MALFORMED, "startup: a nonzero reserved field is refused");
-    fresh();
-    bad[10] = 0x3F;
-    expect(startup::decode(bad, len, 6, &p) == startup::ERR_MALFORMED, "startup: a presence bit past the table is refused on decode");
-    fresh();
-    bad[12] = static_cast<u8>(bad[12] + 1);
-    expect(startup::decode(bad, len, 3, &p) == startup::ERR_MALFORMED, "startup: a text length that disagrees with the message is refused");
-    expect(p.argc == 0 && p.argv[0] == nullptr, "startup: a refused decode leaves empty lists behind");
-    u8 hdr_only[sizeof(startup::Header)];
-    startup::encode(nullptr, 0, nullptr, 0, 0, hdr_only, sizeof(hdr_only), &len);
-    hdr_only[6] = 1;
-    expect(startup::decode(hdr_only, len, 0, &p) == startup::ERR_MALFORMED, "startup: strings declared with no text is refused");
-    u8 flood[startup::MAX_MESSAGE] = {};
-    startup::encode(nullptr, 0, nullptr, 0, 0, flood, sizeof(flood), &len);
-    u16 flood_text = startup::MAX_TEXT;
-    flood[12] = static_cast<u8>(flood_text & 0xFF);
-    flood[13] = static_cast<u8>(flood_text >> 8);
-    flood[6] = 1;
-    expect(startup::decode(flood, startup::MAX_MESSAGE, 0, &p) == startup::ERR_MALFORMED && p.argc == 0, "startup: a message of empty strings cannot write past the parsed lists");
+    expect(refused(startup::ERR_MALFORMED, 2) && refused(startup::ERR_MALFORMED, 4), "startup: a handle count that disagrees with presence is refused");
+    expect(c.take(bad, c.length - 1, 3) == startup::ERR_MALFORMED && c.take(bad, sizeof(startup::Header) - 1, 0) == startup::ERR_MALFORMED && c.take(nullptr, 0, 0) == startup::ERR_MALFORMED &&
+               c.take(bad, startup::MAX_MESSAGE + 1, 3) == startup::ERR_MALFORMED, "startup: a truncated, missing or oversized message is refused");
+    h.magic ^= 1;
+    expect(refused(startup::ERR_MALFORMED), "startup: a wrong magic is refused");
+    h.version = startup::VERSION - 1;
+    bool older = refused(startup::ERR_VERSION);
+    h.version = startup::VERSION + 1;
+    expect(refused(startup::ERR_VERSION) && older, "startup: another version is reported as such");
+    h.argc = startup::MAX_ARGS + 1;
+    bool args = refused(startup::ERR_TOO_MANY);
+    h.envc = startup::MAX_ENV + 1;
+    expect(refused(startup::ERR_TOO_MANY) && args, "startup: a count past the maximum is refused");
+    h.argc = 3;
+    bool fewer = refused(startup::ERR_MALFORMED);
+    h.argc = 5;
+    bool more = refused(startup::ERR_MALFORMED);
+    h.flags = startup::FLAG_START_AT;
+    expect(refused(startup::ERR_MALFORMED) && fewer && more, "startup: a number of strings that differs from the text is refused");
+    h.flags = 32;
+    bool unknown = refused(startup::ERR_MALFORMED);
+    h.flags = startup::FLAG_COMMAND_LINE;
+    expect(refused(startup::ERR_MALFORMED) && unknown, "startup: an unknown flag, or a raw command line of four strings, is refused");
+    h.present = 0x380;
+    expect(refused(startup::ERR_MALFORMED), "startup: a presence bit past the table is refused on decode");
+    h.text += 1;
+    bool longer = refused(startup::ERR_MALFORMED);
+    h.present = present | APART;
+    expect(refused(startup::ERR_MALFORMED, 4) && longer, "startup: a text length that disagrees with the message is refused");
+    bad[c.length - 1] = 'x';
+    expect(c.take(bad, c.length, 3) == startup::ERR_MALFORMED, "startup: text that is not terminated is refused");
+    u32 state = 7;
+    bool sane = true;
+    for (u32 round = 0; round < 200000; ++round) {
+        fresh();
+        for (u32 k = 1 + round % 4; k > 0; --k) {
+            state = state * 1103515245u + 12345u;
+            bad[(state >> 16) % (round % 3 ? sizeof(startup::Header) : c.length)] = static_cast<u8>(state >> 8);
+        }
+        if (c.take(bad, c.length, 3) != startup::OK) continue;
+        u32 total = 0;
+        for (u32 i = 0; i < p.argc; ++i) total += static_cast<u32>(__builtin_strlen(p.argv[i])) + 1;
+        for (u32 i = 0; i < p.envc; ++i) total += static_cast<u32>(__builtin_strlen(p.env[i])) + 1;
+        if (p.start_at) total += static_cast<u32>(__builtin_strlen(p.start_at)) + 1;
+        sane = sane && total == c.length - sizeof(startup::Header);
+    }
+    expect(sane, "startup: 200000 damaged messages are refused or decode to strings that fill the text exactly");
 }
 
 static void futex_abi_tests() {
-    static_assert(userabi::SYS_FUTEX_WAIT == 34 && userabi::SYS_FUTEX_WAKE == 35 && userabi::SYS_COUNT == 39, "the futex calls are numbers 34 and 35");
+    static_assert(userabi::SYS_FUTEX_WAIT == 34 && userabi::SYS_FUTEX_WAKE == 35 && userabi::SYS_COUNT == 48, "the futex calls are numbers 34 and 35");
     expect(userabi::futex_address_ok(0x800000) && userabi::futex_address_ok(4) && userabi::futex_address_ok(userabi::USER_LIMIT - 4), "futex: aligned user addresses, including the last word below the limit, are accepted");
     expect(!userabi::futex_address_ok(0) && !userabi::futex_address_ok(1) && !userabi::futex_address_ok(2) && !userabi::futex_address_ok(3) && !userabi::futex_address_ok(0x800002),
            "futex: null and every misalignment are refused");
@@ -1540,8 +1737,17 @@ static void slotpub_sequential_tests() {
     expect(!r.visible(0) && r.visible(1), "slotpub: publishing one slot does not publish its neighbour");
     expect(r.reserve() == 2 && r.reserve() == 3 && r.reserve() == 4 && r.reserve() == 4 && r.count() == 4, "slotpub: a full roster reports its size and stops counting");
     expect(!r.visible(4) && !r.visible(~0u), "slotpub: an index past the end is never visible");
+    r.publish(2);
+    r.retire(2);
+    expect(!r.visible(2) && r.count() == 4, "slotpub: a retired slot is no longer visible");
+    expect(r.reserve() == 2 && !r.visible(2), "slotpub: a full roster hands out a retired slot, not yet visible");
+    expect(r.reserve() == 4, "slotpub: a retired slot is handed out once");
+    r.publish(2);
+    expect(r.visible(2), "slotpub: a reused slot can be published again");
+    r.retire(0);
     r.reset();
     expect(r.count() == 0 && !r.visible(1), "slotpub: reset forgets every reservation and publication");
+    expect(r.reserve() == 0 && r.reserve() == 1 && r.reserve() == 2 && r.reserve() == 3 && r.reserve() == 4, "slotpub: reset forgets retired slots too");
 }
 
 struct SlotPayload {
@@ -1816,6 +2022,7 @@ int main() {
     apx_layout_tests();
     file_abi_tests();
     clock_abi_tests();
+    trap_abi_tests();
     startup_tests();
     futex_abi_tests();
     slotpub_sequential_tests();

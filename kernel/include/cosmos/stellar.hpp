@@ -109,6 +109,7 @@ u64 free_failures();
 u64 total_sectors();
 bool stat(u64 star, StatInfo* out, u64 snap = LIVE, Status* why = nullptr);
 bool set_flags(u64 star, u32 flags, Status* why = nullptr);
+bool set_time(u64 star, u64 mtime_ms, Status* why = nullptr);
 void set_clock(u64 (*fn)());
 
 void test_set_hash_mask(u64 mask);

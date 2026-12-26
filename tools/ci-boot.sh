@@ -6,7 +6,21 @@ CORES="${2:-1}"
 ISO="${ISO:-build/aphelion-test.iso}"
 LIMIT="${BOOT_TIMEOUT:-120}"
 LOG_DIR="${LOG_DIR:-build/ci-logs}"
+ACCEL="${ACCEL:-tcg}"
+case "$ACCEL" in
+    tcg) CPU="-cpu max" ;;
+    kvm) CPU="-enable-kvm -cpu host,+invtsc" ;;
+    *) echo "unknown ACCEL: $ACCEL (tcg or kvm)" >&2; exit 2 ;;
+esac
+HPET="${HPET:-on}"
+case "$HPET" in
+    on|off) ;;
+    *) echo "unknown HPET: $HPET (on or off)" >&2; exit 2 ;;
+esac
 PASS="fresh"
+NAME="$DISK_KIND-$CORES"
+if [ "$ACCEL" != tcg ]; then NAME="$NAME-$ACCEL"; fi
+if [ "$HPET" = off ]; then NAME="$NAME-nohpet"; fi
 LOG=""
 DIED_EARLY=0
 
@@ -26,9 +40,18 @@ disk_args() {
     esac
 }
 DISK="$(disk_args "$IMG")"
+SOUND="-audiodev none,id=a0 -device ich9-intel-hda -device hda-duplex,audiodev=a0"
+case "$DISK_KIND" in
+    ahci)   CARD=e1000e ;;
+    virtio) CARD=e1000 ;;
+    *)      CARD=virtio-net-pci ;;
+esac
+NET="-netdev user,id=n0 -device ${NIC:-$CARD},netdev=n0"
+USB="-device qemu-xhci,id=usb -device usb-hub,bus=usb.0,port=1 -device usb-kbd,bus=usb.0,port=1.2"
+if [ "$DISK_KIND" = ahci ]; then SOUND=""; fi
 
 fail() {
-    echo "FAIL ($DISK_KIND, $CORES core(s), $PASS boot): $1"
+    echo "FAIL ($DISK_KIND, $CORES core(s), $ACCEL, $PASS boot): $1"
     if [ "$DIED_EARLY" = 1 ]; then
         echo "QEMU exited on its own before the self-tests finished (guest reset, triple fault or power-off)"
         if [ -s "$LOG.err" ]; then
@@ -62,6 +85,7 @@ finished() {
     grep -q -e '\[selftest\] smp-mm:' "$LOG" || return 1
     grep -q -e '\[selftest\] clock ticks:' "$LOG" || return 1
     grep -q -e '\[selftest\] sched:' "$LOG" || return 1
+    grep -q -e '\[selftest\] sound:' "$LOG" || return 1
     grep -q -e '\[selftest\] userland:' "$LOG" || return 1
     if [ "$CORES" -gt 1 ]; then
         grep -q -e 'stealing confirmed' -e 'no migration observed' "$LOG"
@@ -72,11 +96,11 @@ finished() {
 
 boot() {
     PASS="$1"
-    LOG="$LOG_DIR/$DISK_KIND-$CORES-$PASS.log"
+    LOG="$LOG_DIR/$NAME-$PASS.log"
     : > "$LOG"
     started="$(date +%s)"
-    qemu-system-x86_64 -M q35 -cpu max -m 256M -smp "$CORES" \
-        -cdrom "$ISO" $DISK -serial "file:$LOG" -display none -no-reboot \
+    qemu-system-x86_64 -M "q35,hpet=$HPET" $CPU -m 256M -smp "$CORES" \
+        -cdrom "$ISO" $DISK $SOUND $USB $NET -serial "file:$LOG" -display none -no-reboot \
         -d int,cpu_reset,guest_errors -D "$LOG.qemu" >/dev/null 2>"$LOG.err" &
     qpid=$!
     waited=0
@@ -91,8 +115,8 @@ boot() {
     wait "$qpid" 2>/dev/null || true
     tr -d '\r' < "$LOG" > "$LOG.clean"
     ELAPSED=$(( $(date +%s) - started ))
-    if [ "$PASS" = fresh ]; then : > "$LOG_DIR/$DISK_KIND-$CORES.time"; fi
-    echo "$PASS ${ELAPSED}s" >> "$LOG_DIR/$DISK_KIND-$CORES.time"
+    if [ "$PASS" = fresh ]; then : > "$LOG_DIR/$NAME.time"; fi
+    echo "$PASS ${ELAPSED}s" >> "$LOG_DIR/$NAME.time"
     echo "boot time ($DISK_KIND, $CORES core(s), $PASS): ${ELAPSED}s"
 }
 
@@ -122,6 +146,15 @@ check_common() {
     grep -q '\[selftest\] input: ok' "$LOG.clean" || fail "keyboard decoder and input queue self-test did not pass"
     grep -q '\[keyboard\] i8042: ready' "$LOG.clean" || fail "the PS/2 controller did not come up"
     grep -q '\[input\] keyboard interrupt-driven, serial interrupt-driven' "$LOG.clean" || fail "keyboard and serial input were not interrupt-driven"
+    grep -q '\[selftest\] serial: ok' "$LOG.clean" && grep -q '^\[serial\] this line waited for its turn$' "$LOG.clean" || fail "a kernel line printed while other text went out was lost or cut"
+    if [ -n "$SOUND" ]; then
+        grep -q '\[selftest\] sound: ok' "$LOG.clean" || fail "sound self-test (pace, clearing, stopping) did not pass"
+    else
+        grep -q '\[selftest\] sound: skipped (no sound device found)' "$LOG.clean" || fail "a computer without a sound device was not reported as such"
+    fi
+    grep -q '\[usb\] ready: 1 keyboard(s)' "$LOG.clean" || fail "the USB keyboard behind a hub was not found"
+    grep -Eq '\[selftest\] network card: ok *$' "$LOG.clean" || fail "the network card's self-test did not pass"
+    grep -q '\[selftest\] locks: ok' "$LOG.clean" || fail "a spinlock was taken with interrupts on"
     grep -q '\[selftest\] kheap: ok' "$LOG.clean" || fail "kernel heap self-test did not pass"
     grep -q '\[selftest\] timer: ok' "$LOG.clean" || fail "timer calibration self-test did not pass"
     grep -q '\[bootcfg\] mode=test storage=auto timer=auto$' "$LOG.clean" || fail "boot configuration was not parsed as expected"
@@ -196,4 +229,4 @@ grep -q '\[stellar\] formatted:' "$LOG.clean" && fail "kernel formatted a foreig
 grep -q 'block-device stress skipped' "$LOG.clean" || fail "disk-tail stress ran without a mounted volume"
 [ "$(cksum < "$FIMG")" = "$BEFORE" ] || fail "the foreign disk was modified"
 
-echo "ok: $DISK_KIND, $CORES core(s), fresh, persisted and foreign-disk boot"
+echo "ok: $DISK_KIND, $CORES core(s), $ACCEL, fresh, persisted and foreign-disk boot"

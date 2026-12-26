@@ -1,4 +1,5 @@
 #include <cosmos/lens.hpp>
+#include <cosmos/kheap.hpp>
 
 namespace lens {
 
@@ -20,6 +21,70 @@ u32 text_len(const char* s) {
 
 bool is_dotdot(const char* p, u32 n) { return n == 2 && p[0] == '.' && p[1] == '.'; }
 
+bool can_change(Rights rights, bool read_only) { return !read_only && rights.has_any(Right::Write | Right::Append); }
+
+bool give_file(Slot* s) {
+    if (s->file) return true;
+    s->file = static_cast<SharedFile*>(kheap::alloc_zeroed(sizeof(SharedFile)));
+    if (!s->file) return false;
+    s->file->refs = 1;
+    s->file->writers = can_change(s->rights, s->read_only) ? 1 : 0;
+    return true;
+}
+
+void hold_file(SharedFile* f, bool writer) {
+    f->lock.lock();
+    ++f->refs;
+    if (writer) ++f->writers;
+    f->lock.unlock();
+}
+
+Status drop_file(SharedFile* f, bool writer) {
+    if (!f) return Status::Ok;
+    f->lock.lock();
+    if (writer) --f->writers;
+    bool last = --f->refs == 0;
+    Status st = Status::Ok;
+    if (f->buffer.used) {
+        bool open_to_write = (f->buffer.flags & nebula::OPEN_WRITE) != 0;
+        if (last || (open_to_write && f->writers == 0)) st = from_nebula(nebula::file_close(f->buffer));
+        else if (open_to_write && writer) st = from_nebula(nebula::file_sync(f->buffer));
+    }
+    f->lock.unlock();
+    if (last) kheap::free(f);
+    return st;
+}
+
+Result<Lens> share(Slot* from, Domain& to, nebula::Node root, Rights rights, bool read_only, u32 depth) {
+    if (from->kind == NodeKind::Blob && !give_file(from)) return Result<Lens>::fail(Status::NoMemory);
+    SharedFile* file = from->kind == NodeKind::Blob ? from->file : nullptr;
+    char label[nebula::NAME_BYTES + 1];
+    copy_label(label, from->label, text_len(from->label));
+    Result<Lens> made = alloc_slot(to, from->realm, from->node, root, rights, read_only, depth, label, from->stream);
+    if (made.ok() && file) {
+        hold_file(file, can_change(rights, read_only));
+        slot_of(to, made.value()).value()->file = file;
+    }
+    return made;
+}
+
+}
+
+FileAccess::FileAccess(Slot* s) : slot_(s), file_(s->file) {
+    if (file_) file_->lock.lock();
+}
+
+Status FileAccess::open(bool for_write) {
+    if (!file_) {
+        if (!give_file(slot_)) return Status::NoMemory;
+        file_ = slot_->file;
+        file_->lock.lock();
+    }
+    if (file_->buffer.used) {
+        if (!for_write || writing()) return Status::Ok;
+        (void)nebula::file_close(file_->buffer);
+    }
+    return from_nebula(nebula::open_node(file_->buffer, slot_->realm, slot_->node, nebula::OPEN_READ | (for_write ? nebula::OPEN_WRITE : 0u)));
 }
 
 const char* kind_name(NodeKind k) {
@@ -235,15 +300,7 @@ Result<Lens> narrow(Domain& d, Lens src, Rights keep, bool make_read_only) {
     Result<Slot*> sr = slot_of(d, src);
     if (!sr.ok()) return Result<Lens>::fail(sr.status());
     Slot* s = sr.value();
-    Rights rights = s->rights & keep;
-    nebula::Realm* realm = s->realm;
-    nebula::Node node = s->node, root = s->root;
-    bool ro = s->read_only || make_read_only;
-    u32 depth = s->depth;
-    Stream* stream = s->stream;
-    char label[nebula::NAME_BYTES + 1];
-    copy_label(label, s->label, text_len(s->label));
-    return alloc_slot(d, realm, node, root, rights, ro, depth, label, stream);
+    return share(s, d, s->root, s->rights & keep, s->read_only || make_read_only, s->depth);
 }
 
 Result<Lens> delegate(Domain& from, Lens src, Domain& to, Rights rights) {
@@ -252,13 +309,7 @@ Result<Lens> delegate(Domain& from, Lens src, Domain& to, Rights rights) {
     Slot* s = sr.value();
     if (!s->rights.has(Right::Delegate)) return Result<Lens>::fail(Status::Denied);
     if (!rights.subset_of(s->rights)) return Result<Lens>::fail(Status::Denied);
-    nebula::Realm* realm = s->realm;
-    nebula::Node node = s->node;
-    bool ro = s->read_only;
-    char label[nebula::NAME_BYTES + 1];
-    copy_label(label, s->label, text_len(s->label));
-
-    return alloc_slot(to, realm, node, node, rights, ro, 0, label, s->stream);
+    return share(s, to, s->node, rights, s->read_only, 0);
 }
 
 namespace {
@@ -279,8 +330,7 @@ Done close(Domain& d, Lens l) {
     Result<Slot*> sr = slot_of(d, l);
     if (!sr.ok()) return Done::fail(sr.status());
     Slot* s = sr.value();
-    Status st = Status::Ok;
-    if (s->buffer.used) st = from_nebula(nebula::file_close(s->buffer));
+    Status st = drop_file(s->file, can_change(s->rights, s->read_only));
     Stream* stream = retire_slot(d, s);
     if (stream) stream->release();
     return st == Status::Ok ? Done::success() : Done::fail(st);
@@ -292,8 +342,16 @@ Done detach(Domain& d, Lens l, Rights rights, Parcel* out) {
     Slot* s = sr.value();
     if (!s->rights.has(Right::Delegate)) return Done::fail(Status::Denied);
     if (!rights.subset_of(s->rights)) return Done::fail(Status::Denied);
-    if (s->buffer.used) {
-        Status st = from_nebula(nebula::file_close(s->buffer));
+    if (s->file) {
+        bool writer = can_change(s->rights, s->read_only);
+        bool still_writer = can_change(rights, s->read_only);
+        SharedFile* f = s->file;
+        f->lock.lock();
+        bool alone = f->refs == 1;
+        Status st = Status::Ok;
+        if (f->buffer.used && (alone || (writer && !still_writer && f->writers == 1))) st = from_nebula(nebula::file_close(f->buffer));
+        if (st == Status::Ok && writer && !still_writer) --f->writers;
+        f->lock.unlock();
         if (st != Status::Ok) return Done::fail(st);
     }
     out->valid = true;
@@ -301,6 +359,7 @@ Done detach(Domain& d, Lens l, Rights rights, Parcel* out) {
     out->rights = rights;
     out->realm = s->realm;
     out->node = s->node;
+    out->file = s->file;
     out->stream = s->stream;
     copy_label(out->label, s->label, text_len(s->label));
     retire_slot(d, s);
@@ -311,6 +370,7 @@ Result<Lens> attach(Domain& d, Parcel& p) {
     if (!p.valid) return Result<Lens>::fail(Status::BadLens);
     Result<Lens> r = alloc_slot(d, p.realm, p.node, p.node, p.rights, p.read_only, 0, p.label, p.stream);
     if (!r.ok()) return r;
+    slot_of(d, r.value()).value()->file = p.file;
     if (p.stream) p.stream->release();
     p = Parcel{};
     return r;
@@ -318,6 +378,7 @@ Result<Lens> attach(Domain& d, Parcel& p) {
 
 void discard(Parcel& p) {
     if (p.valid && p.stream) p.stream->release();
+    if (p.valid) (void)drop_file(p.file, can_change(p.rights, p.read_only));
     p = Parcel{};
 }
 
@@ -346,6 +407,22 @@ Result<NodeKind> kind_of(Domain& d, Lens l) {
     Result<Slot*> sr = slot_of(d, l);
     if (!sr.ok()) return Result<NodeKind>::fail(sr.status());
     return Result<NodeKind>::success(sr.value()->kind);
+}
+
+Result<u64> waiting_in(Domain& d, Lens l) {
+    Result<Slot*> sr = slot_of(d, l);
+    if (!sr.ok()) return Result<u64>::fail(sr.status());
+    const Slot& s = *sr.value();
+    if (s.kind != NodeKind::Stream || !s.stream) return Result<u64>::fail(Status::Denied);
+    return Result<u64>::success(s.rights.has(Right::Read) ? s.stream->waiting() : 0);
+}
+
+Result<u32> fate_of(Domain& d, Lens l) {
+    Result<Slot*> sr = slot_of(d, l);
+    if (!sr.ok()) return Result<u32>::fail(sr.status());
+    const Slot& s = *sr.value();
+    if (s.kind != NodeKind::Stream || !s.stream) return Result<u32>::fail(Status::Denied);
+    return Result<u32>::success(s.rights.has(Right::Read) ? s.stream->fate() : 0);
 }
 
 Result<bool> read_only_of(Domain& d, Lens l) {

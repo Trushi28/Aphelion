@@ -3,6 +3,9 @@
 
 namespace orbital {
 
+struct Satellite;
+Satellite* spawn(const char* name, void (*entry)(void*), void* arg);
+
 class Mutex {
 public:
     void lock() { ++locks; }

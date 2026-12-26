@@ -94,7 +94,7 @@ inline Status convert(const u8* elf, usize size, u8* out, usize cap, usize* writ
         u32 rwx = flags & (PF_R | PF_W | PF_X);
         if (rwx == (PF_R | PF_X)) {
             if (have_code) return Status::TwoCodeSegments;
-            if (vaddr != userabi::CODE_BASE) return Status::CodeAddress;
+            if (vaddr != userabi::CODE_BASE && vaddr != userabi::HIGH_CODE_BASE) return Status::CodeAddress;
             if (memsz != filesz) return Status::CodeHasBss;
             if (!range_ok(off, filesz, size)) return Status::SegmentOutsideFile;
             have_code = true;
@@ -103,7 +103,7 @@ inline Status convert(const u8* elf, usize size, u8* out, usize cap, usize* writ
             code_vaddr = vaddr;
         } else if (rwx == (PF_R | PF_W)) {
             if (have_data) return Status::TwoDataSegments;
-            if (vaddr != userabi::DATA_BASE) return Status::DataAddress;
+            if (vaddr != userabi::DATA_BASE && vaddr != userabi::HIGH_DATA_BASE) return Status::DataAddress;
             if (filesz > memsz) return Status::BadProgramHeaders;
             if (!range_ok(off, filesz, size)) return Status::SegmentOutsideFile;
             have_data = true;
@@ -115,8 +115,8 @@ inline Status convert(const u8* elf, usize size, u8* out, usize cap, usize* writ
             return Status::UnsupportedSegment;
         }
     }
-    (void)data_vaddr;
     if (!have_code) return Status::NoCode;
+    if (have_data && data_vaddr - code_vaddr != userabi::DATA_DISTANCE) return Status::DataAddress;
     if (code_size > apx::MAX_CODE_BYTES) return Status::CodeTooLarge;
     u64 data_pages = have_data ? (data_memsz + apx::PAGE - 1) / apx::PAGE : 0;
     if (data_pages > userabi::MAX_DATA_PAGES) return Status::DataTooLarge;
@@ -125,7 +125,7 @@ inline Status convert(const u8* elf, usize size, u8* out, usize cap, usize* writ
     usize total = static_cast<usize>(apx::pack_size(code_size, data_bytes));
     if (total > cap) return Status::PackFailed;
     if (!apx::pack(elf + code_off, static_cast<u32>(code_size), static_cast<u32>(entry - code_vaddr), static_cast<u32>(data_pages),
-                   have_data ? elf + data_off : nullptr, data_bytes, out, cap, written))
+                   have_data ? elf + data_off : nullptr, data_bytes, out, cap, written, code_vaddr == userabi::HIGH_CODE_BASE ? apx::FLAG_HIGH : 0))
         return Status::PackFailed;
     return Status::Ok;
 }

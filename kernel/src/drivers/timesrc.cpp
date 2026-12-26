@@ -45,11 +45,48 @@ struct Probe {
     u64 target;
 };
 
+struct Reading {
+    u64 tsc = 0;
+    u64 value = 0;
+    u64 width = ~0ull;
+};
+
+constexpr u32 READING_TRIES = 16;
+constexpr u64 REFINE_LEAST_NS = 400000000ull;
+
+Reading g_anchor;
+
+u64 ordered_tsc() {
+    cpu::lfence();
+    u64 t = cpu::rdtsc();
+    cpu::lfence();
+    return t;
+}
+
+Reading read_between(u64 (*read)()) {
+    Reading best;
+    for (u32 i = 0; i < READING_TRIES; ++i) {
+        u64 before = ordered_tsc();
+        u64 value = read();
+        u64 after = ordered_tsc();
+        if (after - before >= best.width) continue;
+        best = { before + (after - before) / 2, value, after - before };
+    }
+    return best;
+}
+
+u64 apic_counter() { return apic::read_timer_current(); }
+
 u64 hpet_read(u64 offset) { return *reinterpret_cast<volatile u64*>(g_hpet.regs + offset); }
 void hpet_write(u64 offset, u64 value) { *reinterpret_cast<volatile u64*>(g_hpet.regs + offset) = value; }
 
 u64 hpet_counter() { return hpet_read(HPET_COUNTER); }
 u64 pm_counter() { return cpu::in32(g_pm_port); }
+
+volatile u64 g_shared_seen = 0;
+
+u64 narrow_mask() { return !g_hpet.usable && !g_pm_32bit ? 0xFFFFFFull : 0xFFFFFFFFull; }
+u64 narrow_counter() { return (g_hpet.usable ? hpet_counter() : pm_counter()) & narrow_mask(); }
 
 u64 pit_counter() {
     cpu::out8(PIT_CMD, 0x00);
@@ -102,7 +139,7 @@ Measurement measure(Source src, u32 window_ms, u8 divide_pow2, u64 guard_tsc) {
             break;
         case Source::PmTimer:
             if (!g_pm_present) return m;
-            p = { &pm_counter, timemath::counter_mask(g_pm_32bit, 24), timemath::pm_ticks(window_ms) };
+            p = { &pm_counter, timemath::counter_mask(false, g_pm_32bit ? 32 : 24), timemath::pm_ticks(window_ms) };
             break;
         case Source::Pit:
             pit_program();
@@ -114,8 +151,10 @@ Measurement measure(Source src, u32 window_ms, u8 divide_pow2, u64 guard_tsc) {
     if (p.target == 0 || p.target >= p.mask) return m;
 
     apic::start_timer_stopwatch(divide_pow2);
-    u64 t0 = cpu::rdtsc();
-    u64 start = p.read() & p.mask;
+    Reading apic_first = read_between(&apic_counter);
+    Reading first = read_between(p.read);
+    u64 t0 = first.tsc;
+    u64 start = first.value & p.mask;
     u64 spent = 0;
     bool done = false;
     for (;;) {
@@ -125,15 +164,16 @@ Measurement measure(Source src, u32 window_ms, u8 divide_pow2, u64 guard_tsc) {
         if (cpu::rdtsc() - t0 > guard_tsc) break;
         asm volatile("pause" ::: "memory");
     }
-    u32 apic_left = apic::read_timer_current();
-    u64 t1 = cpu::rdtsc();
-    if (!done || apic_left == 0) return m;
+    Reading last = read_between(p.read);
+    Reading apic_last = read_between(&apic_counter);
+    if (!done || apic_last.value == 0) return m;
+    spent = timemath::elapsed(start, last.value & p.mask, p.mask);
+    if (spent < p.target || last.tsc <= first.tsc || apic_last.tsc <= apic_first.tsc) return m;
 
-    u64 apic_delta = 0xFFFFFFFFull - apic_left;
-    u64 scaled = apic_delta * p.target / spent;
+    m.tsc_ticks = (last.tsc - first.tsc) * p.target / spent;
+    u64 scaled = (apic_first.value - apic_last.value) * m.tsc_ticks / (apic_last.tsc - apic_first.tsc);
     if (scaled == 0 || scaled > 0xFFFFFFFFull) return m;
     m.apic_ticks = static_cast<u32>(scaled);
-    m.tsc_ticks = (t1 - t0) * p.target / spent;
     m.ok = true;
     return m;
 }
@@ -208,6 +248,8 @@ Calibration calibrate(u32 window_ms, u8 apic_divide_pow2, bool cross_check) {
     }
     g_last = c;
     g_tsc_khz = c.tsc_khz;
+    if (c.chosen == Source::Hpet) g_anchor = read_between(&hpet_counter);
+    if (c.chosen == Source::PmTimer) g_anchor = read_between(&pm_counter);
     return c;
 }
 
@@ -222,7 +264,46 @@ bool agrees(const Calibration& c, u32 percent) {
 
 bool selftest() { return !g_last.assumed && g_last.chosen != Source::None && agrees(g_last, AGREEMENT_PERCENT); }
 
-u64 tsc_khz() { return g_tsc_khz; }
+u64 tsc_khz() { return __atomic_load_n(&g_tsc_khz, __ATOMIC_RELAXED); }
+
+u64 refine() {
+    u64 khz = g_tsc_khz;
+    if (khz == 0 || g_anchor.tsc == 0) return 0;
+    bool hpet = g_last.chosen == Source::Hpet;
+    u64 mask = hpet ? timemath::counter_mask(g_hpet.wide, 32) : timemath::counter_mask(false, g_pm_32bit ? 32 : 24);
+    Reading now = read_between(hpet ? &hpet_counter : &pm_counter);
+    u64 rough_ns = timemath::khz_over(now.tsc - g_anchor.tsc, khz);
+    u64 wrap_ns = hpet ? (g_hpet.wide ? ~0ull : timemath::hpet_ns(mask, g_hpet.period_fs)) : timemath::pm_ns(mask);
+    if (rough_ns < REFINE_LEAST_NS || rough_ns > wrap_ns / 10 * 9) return 0;
+    u64 ticks = timemath::elapsed(g_anchor.value & mask, now.value & mask, mask);
+    u64 ns = hpet ? timemath::hpet_ns(ticks, g_hpet.period_fs) : timemath::pm_ns(ticks);
+    u64 better = timemath::khz_over(now.tsc - g_anchor.tsc, ns);
+    if (!timemath::within_percent(better, khz, 5)) return 0;
+    __atomic_store_n(&g_tsc_khz, better, __ATOMIC_RELAXED);
+    return better;
+}
+
+Source shared_counter() { return g_hpet.usable ? Source::Hpet : (g_pm_present ? Source::PmTimer : Source::None); }
+
+bool shared_counter_wraps() { return !g_hpet.usable || !g_hpet.wide; }
+
+void start_shared() { __atomic_store_n(&g_shared_seen, narrow_counter(), __ATOMIC_RELEASE); }
+
+u64 shared_ticks() {
+    if (g_hpet.usable && g_hpet.wide) return hpet_counter();
+    u64 mask = narrow_mask();
+    u64 raw = narrow_counter();
+    u64 before = __atomic_load_n(&g_shared_seen, __ATOMIC_ACQUIRE);
+    for (;;) {
+        u64 after = timemath::extend(before, raw, mask);
+        if (after == before) return before;
+        if (__atomic_compare_exchange_n(&g_shared_seen, &before, after, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return after;
+    }
+}
+
+u64 shared_mult() {
+    return g_hpet.usable ? timemath::fraction_of_ns(g_hpet.period_fs, 1000000) : timemath::fraction_of_ns(1000000000, timemath::PM_TIMER_HZ);
+}
 
 const char* name(Source s) {
     switch (s) {

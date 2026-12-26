@@ -72,11 +72,11 @@ inline bool tls_add(u32 index, const u8* source, u32 template_bytes, u64 total_b
         sync::Slot& s = sync::g_sync.slots[i];
         if (!s.used) continue;
         u64 bytes = pages_of(total_bytes ? total_bytes : 1);
-        u8* block = g_runtime->reserve(bytes);
+        u8* block = memory::host_map(bytes);
         if (!block) {
             for (u32 k = 0; k < done_count; ++k) {
                 sync::Slot& d = sync::g_sync.slots[done[k]];
-                g_runtime->unmap(d.module_tls[index].block, d.module_tls[index].bytes);
+                memory::host_unmap(d.module_tls[index].block, d.module_tls[index].bytes);
                 d.module_tls[index] = sync::ModuleBlock{};
                 d.tls_array[index] = 0;
             }
@@ -96,7 +96,7 @@ inline void tls_drop(u32 index) {
         sync::Slot& s = sync::g_sync.slots[i];
         if (!s.used || !s.module_tls[index].block) continue;
         s.tls_array[index] = 0;
-        g_runtime->unmap(s.module_tls[index].block, s.module_tls[index].bytes);
+        memory::host_unmap(s.module_tls[index].block, s.module_tls[index].bytes);
         s.module_tls[index] = sync::ModuleBlock{};
     }
 }
@@ -124,11 +124,11 @@ inline bool init_worker(u32 index) {
     const Prepared* run = g_world.prepared;
     u64 support_bytes = SUPPORT_HEAD + pages_of(main_tls_bytes());
     u64 stack_bytes = run->stack_bytes;
-    u8* support = g_runtime->reserve(support_bytes);
+    u8* support = memory::host_map(support_bytes);
     if (!support) return false;
-    u8* stack = g_runtime->reserve(stack_bytes);
+    u8* stack = memory::host_map(stack_bytes);
     if (!stack) {
-        g_runtime->unmap(support, support_bytes);
+        memory::host_unmap(support, support_bytes);
         return false;
     }
     s.support = support;
@@ -147,7 +147,7 @@ inline bool init_worker(u32 index) {
         const modules::Module& m = modules::g_state.items[k];
         if (!m.used || !m.tls_block || m.binding) continue;
         u64 bytes = pages_of(m.tls_bytes ? m.tls_bytes : 1);
-        u8* block = g_runtime->reserve(bytes);
+        u8* block = memory::host_map(bytes);
         if (!block) {
             ok = false;
             break;
@@ -158,11 +158,11 @@ inline bool init_worker(u32 index) {
     }
     if (!ok) {
         for (u32 k = 0; k < sync::MODULE_TLS; ++k) {
-            if (s.module_tls[k].block) g_runtime->unmap(s.module_tls[k].block, s.module_tls[k].bytes);
+            if (s.module_tls[k].block) memory::host_unmap(s.module_tls[k].block, s.module_tls[k].bytes);
             s.module_tls[k] = sync::ModuleBlock{};
         }
-        g_runtime->unmap(stack, stack_bytes);
-        g_runtime->unmap(support, support_bytes);
+        memory::host_unmap(stack, stack_bytes);
+        memory::host_unmap(support, support_bytes);
         s.support = s.stack = nullptr;
         s.teb = nullptr;
         s.tls_array = s.fls = nullptr;
@@ -187,6 +187,8 @@ inline void reinit_for_job(sync::Slot& s, const sync::Object& job) {
     t->tls_pointer = reinterpret_cast<u64>(s.tls_array);
     t->peb = peb;
     t->host_slot = static_cast<u64>(&s - sync::g_sync.slots);
+    seh::reset_thread(static_cast<u32>(t->host_slot));
+    s.loader_floor = 0;
     t->fls_data = reinterpret_cast<u64>(s.fls);
     for (u32 i = 0; i < TLS_SLOTS; ++i) s.tls_array[i] = 0;
     for (u32 i = 0; i < MAX_FLS; ++i) s.fls[i] = 0;
@@ -251,7 +253,7 @@ inline void run_job(sync::Slot& s) {
         while (sync::load(&o->gate) == 0) sync::block(&o->gate, 0, sync::FOREVER);
     }
     notify(modules::REASON_THREAD_ATTACH);
-    u32 code = reinterpret_cast<u32(PEHOST_WINAPI*)(void*)>(o->start)(o->parameter);
+    u32 code = static_cast<u32>(pehost_call3(o->start, reinterpret_cast<u64>(o->parameter), 0, 0, nullptr));
     objects::table().items[s.object - 1].exit_code = code;
 }
 
@@ -316,11 +318,11 @@ inline bool start_worker(i32 index) {
     if (!g_runtime->spawn(&entry, static_cast<u64>(index), top)) {
         sync::Loader guard;
         for (u32 k = 0; k < sync::MODULE_TLS; ++k) {
-            if (s.module_tls[k].block) g_runtime->unmap(s.module_tls[k].block, s.module_tls[k].bytes);
+            if (s.module_tls[k].block) memory::host_unmap(s.module_tls[k].block, s.module_tls[k].bytes);
             s.module_tls[k] = sync::ModuleBlock{};
         }
-        g_runtime->unmap(s.stack, s.stack_bytes);
-        g_runtime->unmap(s.support, s.support_bytes);
+        memory::host_unmap(s.stack, s.stack_bytes);
+        memory::host_unmap(s.support, s.support_bytes);
         sync::Host host;
         s.used = false;
         s.support = s.stack = nullptr;
@@ -418,6 +420,10 @@ PEHOST_WINAPI inline u64 CreateThread(void*, u64, void* start, void* parameter, 
 
 PEHOST_WINAPI inline i32 GetExitCodeThread(u64 handle, u32* code) {
     sync::Host guard;
+    if (const sync::Object* c = objects::resolve(handle); c && c->kind == sync::OBJ_CHILD_THREAD && code) {
+        if (!io::child_exit(static_cast<u32>(c->count), code)) *code = STILL_ACTIVE;
+        return 1;
+    }
     sync::Object* o = threads::thread_of(handle, nullptr);
     if (!o || code == nullptr) {
         set_last_error(o ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);

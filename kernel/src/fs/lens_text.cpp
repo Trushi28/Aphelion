@@ -448,7 +448,7 @@ nebula::Status append_file(Cursor& c, const char* text, const void* data, u64 si
         st = nebula::Status::Ok;
     }
     if (st != nebula::Status::Ok) return st;
-    Done d = append(c.domain, h.l, ConstBytes(static_cast<const u8*>(data), static_cast<usize>(size)));
+    Result<usize> d = append(c.domain, h.l, ConstBytes(static_cast<const u8*>(data), static_cast<usize>(size)));
     if (!d.ok()) return to_nebula(d.status());
     Done closed = lens::close(c.domain, h.l);
     h.l = Lens();
@@ -516,6 +516,17 @@ nebula::Status rename(Cursor& c, const char* from, const char* to, u32 flags) {
         return nebula::Status::Unsupported;
     Done d = lens::rename(c.domain, a.base, a.rel, b.base, b.rel, (flags & nebula::RENAME_REPLACE) != 0);
     if (d.ok()) follow(c, a.path, &b.path);
+    return d.ok() ? nebula::Status::Ok : to_nebula(d.status());
+}
+
+nebula::Status set_time(Cursor& c, const char* text, u64 mtime_ms) {
+    Target t;
+    nebula::Status st = locate(c, text, &t);
+    if (st != nebula::Status::Ok) return st;
+    Held h(c);
+    st = open_target(c, t, Right::Write, h);
+    if (st != nebula::Status::Ok) return st;
+    Done d = lens::set_time(c.domain, h.l, mtime_ms);
     return d.ok() ? nebula::Status::Ok : to_nebula(d.status());
 }
 

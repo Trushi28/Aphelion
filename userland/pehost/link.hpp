@@ -1,16 +1,20 @@
 #pragma once
+#include <cosmos/fileabi.hpp>
+#include <cosmos/handleabi.hpp>
 #include <cosmos/pe.hpp>
 #include <cosmos/pe_modules.hpp>
+#include "../include/voice.hpp"
 
 #define PEHOST_WINAPI __attribute__((ms_abi))
 
 namespace pehost {
 
 struct Clock {
-    u64 counter;
-    u64 frequency;
-    u64 wall_ms;
-    bool wall_valid;
+    u64 counter = 0;
+    u64 frequency = 0;
+    u64 wall_ms = 0;
+    bool wall_valid = false;
+    u32 cores = 0;
 };
 
 struct FsInfo {
@@ -33,6 +37,54 @@ constexpr i64 FS_WRONG_TYPE = -16;
 constexpr i64 FS_NOT_EMPTY = -17;
 constexpr i64 FS_BUSY = -18;
 constexpr i64 FS_NO_SPACE = -19;
+constexpr u64 FS_AT_END = ~0ull;
+constexpr i64 CHILD_TOO_MUCH_TEXT = -9;
+
+constexpr i64 IO_AGAIN = -5;
+constexpr i64 IO_CLOSED = -6;
+constexpr u32 IO_READABLE = 1;
+constexpr u32 IO_WRITABLE = 2;
+constexpr u32 IO_HANGUP = 4;
+constexpr u32 IO_WAIT_MAX = 128;
+
+struct IoWait {
+    u64 handle;
+    u32 want;
+    u32 got;
+};
+
+enum class Standard : u8 { None, Null, Handle, Terminal };
+
+struct StandardHandle {
+    Standard kind = Standard::None;
+    u64 handle = 0;
+    bool terminal = false;
+};
+
+struct ChildStart {
+    const char* program;
+    bool from_program_directory;
+    const char* name;
+    const char* command_line;
+    const char* const* environment;
+    u32 environment_count;
+    const char* directory;
+    StandardHandle standard[3];
+    bool ignore_interrupts;
+};
+
+struct NetDoor {
+    i64 (*handle_wait)(handleabi::WaitEntry*, u64, u64);
+    i64 (*handle_close)(u64);
+    i64 (*channel_create)(u64*);
+    i64 (*channel_send)(u64, const void*, u64, const u64*, u64);
+    i64 (*channel_recv)(u64, void*, u64, u64*, u64, bool);
+    i64 (*cord_create)(u64, u64, u64*);
+    i64 (*cord_finish)(u64, u64);
+    i64 (*file_stat)(u64, fileabi::Stat*);
+    i64 (*file_read)(u64, u64, void*, u64);
+    i64 (*file_write)(u64, u64, const void*, u64);
+};
 
 struct Runtime {
     void (*exit_process)(u32 code) = nullptr;
@@ -62,6 +114,28 @@ struct Runtime {
     i64 (*fs_remove)(const char* path, u32 directory) = nullptr;
     i64 (*fs_rename)(const char* from, const char* to, u32 replace) = nullptr;
     i32 (*fs_entry)(i64 handle, u64 index, char* name, u32 capacity, FsInfo* info) = nullptr;
+    const u8* (*frame_table)(u64 pc) = nullptr;
+    bool (*place)(u64 at, u64 bytes, u32 prot) = nullptr;
+    bool (*share_create)(u64 bytes, u64* share) = nullptr;
+    bool (*share_map)(u64 share, u64 at, u64 offset, u64 bytes, u32 prot) = nullptr;
+    void (*share_close)(u64 share) = nullptr;
+    u64 memory_limit = 0;
+    i64 (*fs_set_time)(i64 handle, u64 mtime_ms) = nullptr;
+    i64 (*pipe_make)(u64 bytes, u64* reader, u64* writer) = nullptr;
+    i64 (*pipe_read)(u64 handle, void* buffer, u64 length) = nullptr;
+    i64 (*pipe_write)(u64 handle, const void* buffer, u64 length) = nullptr;
+    i64 (*handle_copy)(u64 handle, u64* out) = nullptr;
+    void (*handle_close)(u64 handle) = nullptr;
+    i64 (*io_wait)(IoWait* entries, u32 count, u64 timeout_ms) = nullptr;
+    StandardHandle (*standard_copy)(u32 stream) = nullptr;
+    i64 (*file_copy)(i64 file, u64* out) = nullptr;
+    i64 (*child_start)(const ChildStart& start, u64* process) = nullptr;
+    i64 (*child_status)(u64 process, i64* status) = nullptr;
+    i64 (*child_kill)(u64 process) = nullptr;
+    bool standard_null[3] = {};
+    i64 (*pipe_peek)(u64 handle, u64 skip, void* buffer, u64 length) = nullptr;
+    const voice::Door* sound = nullptr;
+    const NetDoor* net = nullptr;
 };
 
 inline Runtime* g_runtime = nullptr;

@@ -1,0 +1,12 @@
+[workspace]
+members = ["aphelion", "chorus", "comet", "moons", "samples"]
+resolver = "2"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"

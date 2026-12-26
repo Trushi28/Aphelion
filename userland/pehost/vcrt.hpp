@@ -8,11 +8,7 @@ struct ExceptionData {
     u8 free_it;
 };
 
-inline u64 g_current_exception;
-inline u64 g_current_context;
-inline i32 g_processing_throw;
 inline void* g_purecall_handler;
-inline void* g_se_translator;
 
 constexpr u32 STATUS_CXX_EXCEPTION = 0xE06D7363u;
 constexpr u32 STATUS_STACK_BUFFER_OVERRUN = 0xC0000409u;
@@ -52,23 +48,17 @@ PEHOST_WINAPI inline u16* wcsstr(const u16* hay, const u16* needle) {
     return nullptr;
 }
 
-PEHOST_WINAPI inline i32 __CxxFrameHandler3(void*, void*, void*, void*) { return 1; }
+PEHOST_WINAPI inline seh::Record** __current_exception() { return &seh::thread_state().current; }
 
-PEHOST_WINAPI inline i32 __CxxFrameHandler4(void*, void*, void*, void*) { return 1; }
+PEHOST_WINAPI inline seh::Context** __current_exception_context() { return &seh::thread_state().current_context; }
 
-PEHOST_WINAPI inline void _CxxThrowException(void*, void*) { detail::stop("a C++ exception was thrown and C++ exceptions are not supported", STATUS_CXX_EXCEPTION); }
+PEHOST_WINAPI inline i32* __processing_throw() { return &seh::thread_state().processing; }
 
-PEHOST_WINAPI inline u64* __current_exception() { return &g_current_exception; }
+PEHOST_WINAPI inline u8 __uncaught_exception() { return seh::thread_state().processing != 0; }
 
-PEHOST_WINAPI inline u64* __current_exception_context() { return &g_current_context; }
+PEHOST_WINAPI inline i32 __uncaught_exceptions() { return seh::thread_state().processing; }
 
-PEHOST_WINAPI inline i32* __processing_throw() { return &g_processing_throw; }
-
-PEHOST_WINAPI inline u8 __uncaught_exception() { return 0; }
-
-PEHOST_WINAPI inline i32 __uncaught_exceptions() { return 0; }
-
-PEHOST_WINAPI inline void __std_terminate() { msvcrt::abort(); }
+PEHOST_WINAPI inline void __std_terminate() { seh::terminate_program(); }
 
 PEHOST_WINAPI inline void _purecall() { detail::stop("a pure virtual function was called", 3); }
 
@@ -83,8 +73,8 @@ PEHOST_WINAPI inline void* _set_purecall_handler(void* handler) {
 PEHOST_WINAPI inline void __report_gsfailure(u64) { detail::stop("a stack buffer overrun was detected", STATUS_STACK_BUFFER_OVERRUN); }
 
 PEHOST_WINAPI inline void* _set_se_translator(void* translator) {
-    void* old = g_se_translator;
-    g_se_translator = translator;
+    void* old = seh::thread_state().translator;
+    seh::thread_state().translator = translator;
     return old;
 }
 
@@ -134,6 +124,22 @@ PEHOST_WINAPI inline u64 __std_type_info_hash(const void* info) {
     return h;
 }
 
+struct MemberPointer {
+    i32 member;
+    i32 table;
+    i32 entry;
+};
+
+PEHOST_WINAPI inline void* __AdjustPointer(void* object, const MemberPointer* by) {
+    u8* p = static_cast<u8*>(object);
+    u8* out = p + by->member;
+    if (by->table < 0) return out;
+    const u8* offsets = *reinterpret_cast<const u8* const*>(p + by->table);
+    return out + by->table + *reinterpret_cast<const i32*>(offsets + by->entry);
+}
+
+PEHOST_WINAPI inline void __std_type_info_destroy_list(void*) {}
+
 }
 
 namespace pehost {
@@ -144,12 +150,14 @@ inline const ImportTable* vcrt_table() {
     static const Import items[] = {
         PEHOST_VM(memcpy), PEHOST_VM(memmove), PEHOST_VM(memset), PEHOST_VM(memcmp), PEHOST_VM(strchr), PEHOST_VM(strrchr), PEHOST_VM(strstr),
         PEHOST_VM(__C_specific_handler), PEHOST_VC(memchr), PEHOST_VC(wcschr), PEHOST_VC(wcsrchr), PEHOST_VC(wcsstr),
-        PEHOST_VC(__CxxFrameHandler3), PEHOST_VC(__CxxFrameHandler4), PEHOST_VC(_CxxThrowException), PEHOST_VC(__current_exception),
+        PEHOST_VC(__CxxFrameHandler3), PEHOST_VC(__CxxFrameHandler4), PEHOST_ENTRY("vcruntime140.dll", _CxxThrowException), PEHOST_VM(longjmp),
+        { "vcruntime140.dll", "__intrinsic_setjmp", reinterpret_cast<void*>(&SetJumpEntry) }, { "vcruntime140.dll", "__intrinsic_setjmpex", reinterpret_cast<void*>(&SetJumpEntry) },
+        PEHOST_VC(__current_exception),
         PEHOST_VC(__current_exception_context), PEHOST_VC(__processing_throw), PEHOST_VC(__uncaught_exception), PEHOST_VC(__uncaught_exceptions),
         PEHOST_VC(__std_terminate), PEHOST_VC(_purecall), PEHOST_VC(_get_purecall_handler), PEHOST_VC(_set_purecall_handler),
         PEHOST_VC(__report_gsfailure), PEHOST_VC(_set_se_translator), PEHOST_VC(__telemetry_main_invoke_trigger),
         PEHOST_VC(__telemetry_main_return_trigger), PEHOST_VC(__std_exception_copy), PEHOST_VC(__std_exception_destroy),
-        PEHOST_VC(__std_type_info_compare), PEHOST_VC(__std_type_info_hash),
+        PEHOST_VC(__std_type_info_compare), PEHOST_VC(__std_type_info_hash), PEHOST_VC(__AdjustPointer), PEHOST_VC(__std_type_info_destroy_list),
     };
 #undef PEHOST_VC
 #undef PEHOST_VM

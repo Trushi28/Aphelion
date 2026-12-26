@@ -72,16 +72,6 @@ bool passes_through(Realm* realm, Node from, const RelPath& rp, u32 count, Node 
     return false;
 }
 
-Status ensure_buffer(Slot* s, bool for_write) {
-    if (s->buffer.used) {
-        bool writer = (s->buffer.flags & nebula::OPEN_WRITE) != 0;
-        if (!for_write || writer) return Status::Ok;
-        nebula::file_close(s->buffer);
-    }
-    u32 flags = nebula::OPEN_READ | (for_write ? nebula::OPEN_WRITE : 0u);
-    return from_nebula(nebula::open_node(s->buffer, s->realm, s->node, flags));
-}
-
 Status data_slot(Domain& d, Lens l, Slot** out, bool allow_probe) {
     Result<Slot*> sr = slot_of(d, l);
     if (!sr.ok()) return sr.status();
@@ -96,7 +86,8 @@ Result<usize> read(Domain& d, Lens l, u64 offset, Bytes dst) {
     Result<Slot*> any = slot_of(d, l);
     if (any.ok() && any.value()->kind == NodeKind::Stream) {
         if (!any.value()->rights.has(Right::Read)) return Result<usize>::fail(Status::Denied);
-        return any.value()->stream->read(dst);
+        lens::Stream& from = *any.value()->stream;
+        return offset & PEEK ? from.peek(dst, offset & ~PEEK) : from.read(dst);
     }
     Slot* s;
     Status st = data_slot(d, l, &s, true);
@@ -104,15 +95,16 @@ Result<usize> read(Domain& d, Lens l, u64 offset, Bytes dst) {
     if (st == Status::Ok) st = check_available(s);
     if (st != Status::Ok) return Result<usize>::fail(st);
 
-    if (s->kind == NodeKind::Probe && offset == 0 && s->buffer.used) nebula::file_close(s->buffer);
-    st = ensure_buffer(s, false);
+    FileAccess file(s);
+    if (s->kind == NodeKind::Probe && offset == 0) file.forget();
+    st = file.open(false);
     if (st != Status::Ok) return Result<usize>::fail(st);
     u64 got = 0;
-    st = from_nebula(nebula::file_read(s->buffer, offset, dst.ptr, dst.len, &got));
-    if (st == Status::Busy && s->buffer.ranged) {
-        (void)nebula::file_close(s->buffer);
-        st = ensure_buffer(s, false);
-        if (st == Status::Ok) st = from_nebula(nebula::file_read(s->buffer, offset, dst.ptr, dst.len, &got));
+    st = from_nebula(nebula::file_read(file.buffer(), offset, dst.ptr, dst.len, &got));
+    if (st == Status::Busy && file.buffer().ranged) {
+        file.forget();
+        st = file.open(false);
+        if (st == Status::Ok) st = from_nebula(nebula::file_read(file.buffer(), offset, dst.ptr, dst.len, &got));
     }
     if (st != Status::Ok) return Result<usize>::fail(st);
     return Result<usize>::success(static_cast<usize>(got));
@@ -131,28 +123,26 @@ Result<usize> write(Domain& d, Lens l, u64 offset, ConstBytes src) {
     if (st == Status::Ok) st = check_rights(s, Right::Write);
     if (st == Status::Ok) st = check_mutable(s);
     if (st != Status::Ok) return Result<usize>::fail(st);
-    st = ensure_buffer(s, true);
+    FileAccess file(s);
+    st = file.open(true);
     if (st != Status::Ok) return Result<usize>::fail(st);
-    st = from_nebula(nebula::file_write(s->buffer, offset, src.ptr, src.len));
+    st = from_nebula(nebula::file_write(file.buffer(), offset, src.ptr, src.len));
     if (st != Status::Ok) return Result<usize>::fail(st);
     return Result<usize>::success(src.len);
 }
 
-Done append(Domain& d, Lens l, ConstBytes src) {
+Result<usize> append(Domain& d, Lens l, ConstBytes src) {
     Result<Slot*> any = slot_of(d, l);
-    if (any.ok() && any.value()->kind == NodeKind::Stream) {
-        Result<usize> w = write(d, l, 0, src);
-        return w.ok() ? Done::success() : Done::fail(w.status());
-    }
+    if (any.ok() && any.value()->kind == NodeKind::Stream) return write(d, l, 0, src);
     Slot* s;
     Status st = data_slot(d, l, &s, true);
     if (st == Status::Ok) st = check_any(s, Right::Append | Right::Write);
     if (st == Status::Ok) st = check_mutable(s);
-    if (st != Status::Ok) return Done::fail(st);
-    st = ensure_buffer(s, true);
-    if (st != Status::Ok) return Done::fail(st);
-    st = from_nebula(nebula::file_append(s->buffer, src.ptr, src.len));
-    return st == Status::Ok ? Done::success() : Done::fail(st);
+    if (st != Status::Ok) return Result<usize>::fail(st);
+    FileAccess file(s);
+    st = file.open(true);
+    if (st == Status::Ok) st = from_nebula(nebula::file_append(file.buffer(), src.ptr, src.len));
+    return st == Status::Ok ? Result<usize>::success(src.len) : Result<usize>::fail(st);
 }
 
 Done resize(Domain& d, Lens l, u64 new_size) {
@@ -163,9 +153,9 @@ Done resize(Domain& d, Lens l, u64 new_size) {
     if (st == Status::Ok) st = check_rights(s, Right::Write);
     if (st == Status::Ok) st = check_mutable(s);
     if (st != Status::Ok) return Done::fail(st);
-    st = ensure_buffer(s, true);
-    if (st != Status::Ok) return Done::fail(st);
-    st = from_nebula(nebula::file_resize(s->buffer, new_size));
+    FileAccess file(s);
+    st = file.open(true);
+    if (st == Status::Ok) st = from_nebula(nebula::file_resize(file.buffer(), new_size));
     return st == Status::Ok ? Done::success() : Done::fail(st);
 }
 
@@ -178,9 +168,35 @@ Done sync(Domain& d, Lens l) {
     Status st = data_slot(d, l, &s, true);
     if (st == Status::Ok) st = check_any(s, Right::Write | Right::Append);
     if (st != Status::Ok) return Done::fail(st);
-    if (!s->buffer.used) return Done::success();
-    st = from_nebula(nebula::file_sync(s->buffer));
+    FileAccess file(s);
+    if (!file.writing()) return Done::success();
+    st = from_nebula(nebula::file_sync(file.buffer()));
     return st == Status::Ok ? Done::success() : Done::fail(st);
+}
+
+Done set_time(Domain& d, Lens l, u64 mtime_ms) {
+    Result<Slot*> sr = slot_of(d, l);
+    if (!sr.ok()) return Done::fail(sr.status());
+    Slot* s = sr.value();
+    if (s->kind == NodeKind::Stream) return Done::fail(Status::Unsupported);
+    Status st = check_rights(s, Right::Write);
+    if (st == Status::Ok) st = check_mutable(s);
+    if (st == Status::Ok && !s->realm->available()) st = Status::Unavailable;
+    if (st != Status::Ok) return Done::fail(st);
+    FileAccess file(s);
+    st = from_nebula(file.writing() ? nebula::file_set_time(file.buffer(), mtime_ms) : s->realm->set_time(s->node, mtime_ms));
+    return st == Status::Ok ? Done::success() : Done::fail(st);
+}
+
+Result<u64> time_of(Domain& d, Lens l) {
+    Result<nebula::Info> inf = stat(d, l);
+    if (!inf.ok()) return Result<u64>::fail(inf.status());
+    Result<Slot*> sr = slot_of(d, l);
+    if (sr.ok() && inf.value().kind == nebula::Kind::File) {
+        FileAccess file(sr.value());
+        if (file.writing() && file.buffer().stamped) return Result<u64>::success(file.buffer().stamp);
+    }
+    return Result<u64>::success(inf.value().mtime_ms);
 }
 
 Result<u64> size(Domain& d, Lens l) {
@@ -190,7 +206,10 @@ Result<u64> size(Domain& d, Lens l) {
     Status st = data_slot(d, l, &s, true);
     if (st == Status::Ok && s->rights.empty()) st = Status::Denied;
     if (st != Status::Ok) return Result<u64>::fail(st);
-    if (s->buffer.used && (s->buffer.flags & nebula::OPEN_WRITE)) return Result<u64>::success(s->buffer.size);
+    {
+        FileAccess file(s);
+        if (file.writing()) return Result<u64>::success(file.buffer().size);
+    }
     Result<nebula::Info> inf = stat(d, l);
     if (!inf.ok()) return Result<u64>::fail(inf.status());
     return Result<u64>::success(inf.value().size);
@@ -234,14 +253,18 @@ Result<nebula::Blob> slurp(Domain& d, Lens l) {
     if (st == Status::Ok) st = check_available(s);
     if (st != Status::Ok) return Result<nebula::Blob>::fail(st);
     nebula::Blob blob{};
-    if (s->buffer.used && (s->buffer.flags & nebula::OPEN_WRITE)) {
-        if (s->buffer.size) {
-            blob.data = static_cast<u8*>(kheap::alloc(static_cast<usize>(s->buffer.size)));
-            if (!blob.data) return Result<nebula::Blob>::fail(Status::NoMemory);
-            mem::copy(blob.data, s->buffer.data, static_cast<usize>(s->buffer.size));
-            blob.size = s->buffer.size;
+    {
+        FileAccess file(s);
+        if (file.writing()) {
+            nebula::OpenFile& open = file.buffer();
+            if (open.size) {
+                blob.data = static_cast<u8*>(kheap::alloc(static_cast<usize>(open.size)));
+                if (!blob.data) return Result<nebula::Blob>::fail(Status::NoMemory);
+                mem::copy(blob.data, open.data, static_cast<usize>(open.size));
+                blob.size = open.size;
+            }
+            return Result<nebula::Blob>::success(blob);
         }
-        return Result<nebula::Blob>::success(blob);
     }
     st = from_nebula(nebula::read_node(s->realm, s->node, &blob));
     if (st != Status::Ok) return Result<nebula::Blob>::fail(st);
@@ -399,7 +422,7 @@ Done remove_tree(Domain& d, Lens dir, const char* rel, u32* removed) {
     return st == Status::Ok ? Done::success() : Done::fail(st);
 }
 
-Done rename(Domain& d, Lens from_dir, const char* from, Lens to_dir, const char* to, bool replace) {
+Done rename(Domain& d, Lens from_dir, const char* from, Lens to_dir, const char* to, bool replace, bool only_unwritten) {
     Slot* a;
     Slot* b;
     Status st = folder_slot(d, from_dir, &a);
@@ -438,7 +461,7 @@ Done rename(Domain& d, Lens from_dir, const char* from, Lens to_dir, const char*
 
     if (inf.kind == Kind::Dir && passes_through(b->realm, b->node, rb, rb.count - 1, src))
         return Done::fail(Status::Unsupported);
-    if (nebula::node_busy(a->realm, src)) return Done::fail(Status::Busy);
+    if (only_unwritten && nebula::node_busy(a->realm, src)) return Done::fail(Status::Busy);
     if (dst_exists && nebula::node_busy(b->realm, dst)) return Done::fail(Status::Busy);
     st = from_nebula(a->realm->rename(pa, la.name, pb, lb.name, replace));
     return st == Status::Ok ? Done::success() : Done::fail(st);

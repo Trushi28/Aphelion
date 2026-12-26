@@ -34,13 +34,15 @@ bool flush() { return true; }
 
 namespace orbital {
 void yield() { sched_yield(); }
-void yield_contended() { sched_yield(); }
-u64 self_token() { static thread_local char tag; return reinterpret_cast<u64>(&tag); }
+void mutex_wait(const u64*, u64) { sched_yield(); }
+void mutex_wake(const u64*) {}
+u64 self_token() { static thread_local u64 tag; return reinterpret_cast<u64>(&tag); }
 }
 
 namespace universe {
 u64 alloc(int order) { return reinterpret_cast<u64>(aligned_alloc(4096, PAGE_SIZE << order)); }
-void free(u64, int) {}
+void free(u64 at, int) { ::free(reinterpret_cast<void*>(at)); }
+u64 total_bytes() { return 64ull << 20; }
 }
 
 namespace kheap {
@@ -353,15 +355,15 @@ static void test_limits() {
     nebula::init_session(s, "ram");
     nebula::Handle h;
     CHECK_ST(nebula::open(s, "big", nebula::OPEN_WRITE | nebula::OPEN_CREATE, &h), Status::Ok, "open big");
-    CHECK_ST(nebula::write_at(s, h, nebula::MAX_FILE_BYTES, "x", 1), Status::TooLarge, "write past 16 MiB");
-    CHECK_ST(nebula::resize(s, h, nebula::MAX_FILE_BYTES + 1), Status::TooLarge, "resize past 16 MiB");
-    CHECK_ST(nebula::resize(s, h, nebula::MAX_FILE_BYTES), Status::Ok, "resize to exactly 16 MiB");
-    CHECK_ST(nebula::sync(s, h), Status::Ok, "sync 16 MiB");
+    CHECK_ST(nebula::write_at(s, h, nebula::MAX_FILE_BYTES, "x", 1), Status::TooLarge, "write past 32 MiB");
+    CHECK_ST(nebula::resize(s, h, nebula::MAX_FILE_BYTES + 1), Status::TooLarge, "resize past 32 MiB");
+    CHECK_ST(nebula::resize(s, h, nebula::MAX_FILE_BYTES), Status::Ok, "resize to exactly 32 MiB");
+    CHECK_ST(nebula::sync(s, h), Status::Ok, "sync 32 MiB");
     CHECK_ST(nebula::close(s, h), Status::Ok, "close big");
     nebula::Info inf;
-    CHECK(nebula::stat(s, "big", &inf) == Status::Ok && inf.size == nebula::MAX_FILE_BYTES, "16 MiB file stored");
-    CHECK_ST(nebula::copy_file(s, "big", "big2"), Status::Ok, "second 16 MiB");
-    CHECK_ST(nebula::copy_file(s, "big", "big3"), Status::Ok, "third 16 MiB");
+    CHECK(nebula::stat(s, "big", &inf) == Status::Ok && inf.size == nebula::MAX_FILE_BYTES, "32 MiB file stored");
+    CHECK_ST(nebula::copy_file(s, "big", "big2"), Status::Ok, "second 32 MiB");
+    CHECK_ST(nebula::copy_file(s, "big", "big3"), Status::Ok, "third 32 MiB");
     CHECK_ST(nebula::copy_file(s, "big", "big4"), Status::NoSpace, "ram limit reached");
     CHECK_ST(nebula::stat(s, "big4", &inf), Status::NotFound, "failed copy leaves no empty file");
     nebula::Realm* ram = nebula::find_realm("ram");

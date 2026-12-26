@@ -5,17 +5,29 @@ namespace usbproto {
 
 constexpr u8 REQ_GET_STATUS = 0;
 constexpr u8 REQ_CLEAR_FEATURE = 1;
+constexpr u8 REQ_SET_FEATURE = 3;
 constexpr u8 REQ_GET_DESCRIPTOR = 6;
 constexpr u8 REQ_SET_CONFIGURATION = 9;
 constexpr u8 REQ_BOT_GET_MAX_LUN = 0xFE;
 constexpr u8 REQ_BOT_RESET = 0xFF;
+constexpr u8 REQ_HID_GET_PROTOCOL = 0x03;
+constexpr u8 REQ_HID_SET_REPORT = 0x09;
+constexpr u8 REQ_HID_SET_IDLE = 0x0A;
+constexpr u8 REQ_HID_SET_PROTOCOL = 0x0B;
 
 constexpr u8 DESC_DEVICE = 1;
 constexpr u8 DESC_CONFIG = 2;
+constexpr u8 DESC_STRING = 3;
 constexpr u8 DESC_INTERFACE = 4;
 constexpr u8 DESC_ENDPOINT = 5;
+constexpr u8 DESC_HUB = 0x29;
 constexpr u8 DESC_SS_COMPANION = 0x30;
 
+constexpr u8 CLASS_HID = 0x03;
+constexpr u8 SUBCLASS_BOOT = 0x01;
+constexpr u8 PROTOCOL_KEYBOARD = 0x01;
+constexpr u8 PROTOCOL_MOUSE = 0x02;
+constexpr u8 CLASS_HUB = 0x09;
 constexpr u8 CLASS_MASS_STORAGE = 0x08;
 constexpr u8 SUBCLASS_SCSI = 0x06;
 constexpr u8 SUBCLASS_RBC = 0x01;
@@ -91,6 +103,89 @@ inline MassStorage find_mass_storage(const u8* cfg, u32 length) {
         off += len;
     }
     return r;
+}
+
+constexpr u16 ANY = 0x100;
+
+struct Pipe {
+    bool found;
+    u8 configuration;
+    u8 interface_number;
+    u8 endpoint;
+    u8 interval;
+    u16 max_packet;
+};
+
+inline Pipe find_pipe(const u8* cfg, u32 length, u16 cls, u16 subclass, u16 protocol) {
+    if (length < 9 || cfg[1] != DESC_CONFIG) return Pipe{};
+    u32 total = static_cast<u32>(cfg[2] | (cfg[3] << 8));
+    if (total > length) total = length;
+    const auto fits = [](u16 wanted, u8 got) { return wanted == ANY || wanted == got; };
+    bool inside = false;
+    u8 number = 0;
+    for (u32 off = cfg[0]; off + 2 <= total;) {
+        const u8* d = cfg + off;
+        if (d[0] < 2 || off + d[0] > total) break;
+        if (d[1] == DESC_INTERFACE && d[0] >= 9) {
+            inside = d[3] == 0 && fits(cls, d[5]) && fits(subclass, d[6]) && fits(protocol, d[7]);
+            number = d[2];
+        } else if (d[1] == DESC_ENDPOINT && d[0] >= 7 && inside && (d[3] & 3) == 3 && (d[2] & 0x80) && (d[2] & 0x0F)) {
+            const u16 packet = static_cast<u16>((d[4] | (d[5] << 8)) & 0x7FF);
+            if (packet && packet <= 1024) return Pipe{true, cfg[5], number, static_cast<u8>(d[2] & 0x0F), d[6], packet};
+        }
+        off += d[0];
+    }
+    return Pipe{};
+}
+
+constexpr u8 pipe_interval(bool counts_in_powers, u8 asked) {
+    if (counts_in_powers) return asked <= 1 ? 0 : asked > 16 ? 15 : static_cast<u8>(asked - 1);
+    u8 power = 3;
+    for (u32 ms = asked; ms > 1 && power < 10; ms >>= 1) ++power;
+    return power;
+}
+
+constexpr u32 MOST_HUB_PORTS = 15;
+constexpr u32 MOST_HUBS_IN_A_ROW = 5;
+
+struct HubFacts {
+    bool ok;
+    u8 ports;
+    u8 think_time;
+    u16 power_ms;
+};
+
+inline HubFacts parse_hub(const u8* d, u32 length) {
+    if (length < 7 || d[0] < 7 || d[1] != DESC_HUB || d[2] == 0) return HubFacts{};
+    return HubFacts{true, d[2], static_cast<u8>((d[3] >> 5) & 3), static_cast<u16>(d[5] * 2)};
+}
+
+constexpr u32 route_through(u32 route, u32 hubs_before, u32 port) { return route | (port & 0xF) << (4 * hubs_before); }
+
+constexpr u16 HUB_PORT_RESET = 4;
+constexpr u16 HUB_PORT_POWER = 8;
+constexpr u16 HUB_CHANGE = 16;
+constexpr u32 HUB_CHANGES = 5;
+constexpr u32 HUB_HAS_DEVICE = 1u << 0;
+constexpr u32 HUB_ENABLED = 1u << 1;
+constexpr u32 HUB_LOW_SPEED = 1u << 9;
+constexpr u32 HUB_HIGH_SPEED = 1u << 10;
+constexpr u32 HUB_CONNECT_CHANGED = 1u << 16;
+constexpr u32 HUB_RESET_DONE = 1u << 20;
+
+inline u32 parse_text(const u8* d, u32 length, char* out, u32 room) {
+    u32 n = 0;
+    if (length >= 2 && d[1] == DESC_STRING) {
+        const u32 end = d[0] < length ? d[0] : length;
+        for (u32 i = 2; i + 2 <= end && n + 1 < room; i += 2) {
+            const bool plain = d[i + 1] == 0 && d[i] >= 0x20 && d[i] < 0x7F;
+            if (!plain || (d[i] == ' ' && !n)) continue;
+            out[n++] = static_cast<char>(d[i]);
+        }
+    }
+    while (n && out[n - 1] == ' ') --n;
+    if (room) out[n] = 0;
+    return n;
 }
 
 constexpr u32 CBW_SIGNATURE = 0x43425355;

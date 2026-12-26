@@ -1,9 +1,11 @@
 #include <cosmos/types.hpp>
 #include <cosmos/timemath.hpp>
+#include <cosmos/nsclock.hpp>
 #include <cosmos/runq.hpp>
 #include <cosmos/mlfq.hpp>
 #include "../kernel/src/boot/bootcfg.cpp"
 #include <stdio.h>
+#include <pthread.h>
 
 static int g_failures = 0;
 
@@ -34,6 +36,9 @@ static void bootcfg_tests() {
     expect(c.mode == Mode::Shell && c.storage == Storage::Usb && c.rejected == 0, "bootcfg: storage=usb selects the boot-stick window");
     c = parse("storage=usb mode=test");
     expect(c.mode == Mode::Test && c.storage == Storage::Usb, "bootcfg: storage=usb is accepted in either mode");
+    expect(parse("mode=shell").usb && parse("usb=on").usb && !parse("mode=shell usb=off").usb, "bootcfg: usb=off keeps the USB driver out, and nothing else does");
+    c = parse("usb=no");
+    expect(c.usb && c.rejected == 1, "bootcfg: an unknown usb word is reported and changes nothing");
     c = parse("mode=shell storage=usbx");
     expect(c.storage == Storage::Off && c.rejected == 1, "bootcfg: usb must match exactly and falls back to the safe default");
     expect(__builtin_strcmp(name(Storage::Usb), "usb") == 0 && __builtin_strcmp(name(Storage::Off), "off") == 0 && __builtin_strcmp(name(Storage::Auto), "auto") == 0,
@@ -56,6 +61,12 @@ static void bootcfg_tests() {
     expect(c.sysfuzz_seed == 0 && c.rejected == 1, "bootcfg: an empty seed is rejected");
     c = parse("sysfuzz_seed=7 sysfuzz_seed=9");
     expect(c.sysfuzz_seed == 9 && c.rejected == 0, "bootcfg: the last seed given wins");
+    c = parse("mode=shell");
+    expect(c.face == Face::Desk, "bootcfg: the desk is the face unless the command line says otherwise");
+    c = parse("mode=shell face=line");
+    expect(c.face == Face::Line && c.rejected == 0 && __builtin_strcmp(name(c.face), "line") == 0, "bootcfg: face=line starts the line shell");
+    c = parse("face=lines");
+    expect(c.face == Face::Desk && c.rejected == 1, "bootcfg: an unknown face is rejected and the desk stays");
     c = parse("timer=hpet");
     expect(c.timer == TimerPref::Hpet, "bootcfg: timer=hpet");
     c = parse("timer=pm");
@@ -99,6 +110,113 @@ static void timemath_tests() {
     expect(plausible_hpet_period(10000000) && !plausible_hpet_period(0) && !plausible_hpet_period(100000001),
            "timemath: HPET periods outside the specification are rejected");
     expect(khz_from(30000000, 10) == 3000000 && khz_from(5, 0) == 0, "timemath: kHz from ticks and window");
+    expect(hpet_ns(100000000, 10000000) == 1000000000ull && hpet_ns(0xFFFFFFFFFFull, 69841279) > 0xFFFFFFFFFFull, "timemath: HPET ticks to nanoseconds, past 64 bits in the middle");
+    expect(pm_ns(3579545) == 1000000000ull && pm_ns(3579545ull * 100 + 1) == 100000000279ull, "timemath: PM timer ticks to nanoseconds");
+    expect(khz_over(2000000000ull, 1000000000ull) == 2000000 && khz_over(1, 0) == 0 && khz_over(~0ull / 2, ~0ull / 2) == 1000000, "timemath: kHz over a long span");
+    bool exact = true;
+    u64 x = 88172645463325252ull;
+    for (int i = 0; i < 200000; ++i) {
+        u64 v[3];
+        for (u64& w : v) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            w = x >> (x % 50);
+        }
+        if (v[2] == 0) continue;
+        unsigned __int128 want = static_cast<unsigned __int128>(v[0]) * v[1] / v[2];
+        u64 expected = want > ~0ull ? ~0ull : static_cast<u64>(want);
+        exact = exact && muldiv(v[0], v[1], v[2]) == expected;
+    }
+    exact = exact && muldiv(1ull << 63, 4, 2) == ~0ull && muldiv(1ull << 63, 2, 2) == 1ull << 63;
+    expect(exact, "timemath: multiply then divide agrees with 128-bit division and stops at the largest value");
+}
+
+static u64 g_fake_tsc = 0;
+static u64 fake_tsc() { return g_fake_tsc; }
+
+constexpr u32 COMPARING = 3;
+constexpr u32 STEP_BUDGET = 5000;
+static nsclock::WarpCheck g_shared{};
+static u32 g_reached[COMPARING];
+static u32 g_comparing = COMPARING;
+
+static u64 host_tsc() {
+    __builtin_ia32_lfence();
+    return __builtin_ia32_rdtsc();
+}
+
+static void* compare_in_turn(void* arg) {
+    u64 c = reinterpret_cast<u64>(arg);
+    for (u32 i = 0; i < STEP_BUDGET && g_reached[c] < nsclock::WANTED_HANDOFFS; ++i) {
+        if (g_shared.step(c + 2, &host_tsc)) ++g_reached[c];
+        g_shared.let_others(c + 2);
+    }
+    __atomic_sub_fetch(&g_comparing, 1u, __ATOMIC_ACQ_REL);
+    return nullptr;
+}
+
+static void counter_tests() {
+    using namespace timemath;
+    static_assert(extend(0, 5, 0xFFFFFF) == 5 && extend(0xFFFFFE, 3, 0xFFFFFF) == 0x1000003);
+    expect(extend(0x5000010, 0x00000F, 0xFFFFFF) == 0x5000010, "timemath: a reading just behind the last one leaves an extended counter where it is");
+    expect(extend(0x5000010, 0x800010, 0xFFFFFF) == 0x5000010 && extend(0x5000010, 0x80000F, 0xFFFFFF) == 0x580000F, "timemath: up to half a turn counts as forward");
+    u64 seen = 0;
+    u64 truth = 0;
+    bool exact = true;
+    for (u32 i = 0; i < 200000; ++i) {
+        truth += (i * 2654435761u >> 8) % 0x7FFFFF;
+        seen = extend(seen, truth & 0xFFFFFF, 0xFFFFFF);
+        exact = exact && seen == truth;
+    }
+    expect(exact && truth > 1ull << 32, "timemath: a 24-bit counter read at least every half turn is followed for ever");
+    nsclock::Rate hpet{ 0, 0, fraction_of_ns(10000000, 1000000) };
+    nsclock::Rate pm{ 0, 0, fraction_of_ns(1000000000, PM_TIMER_HZ) };
+    u64 pm_day = nsclock::at(pm, PM_TIMER_HZ * 86400);
+    expect(nsclock::at(hpet, 100000000ull * 86400) == 86400000000000ull && 86400000000000ull - pm_day < 100000, "timemath: a day on the HPET is exact and on the PM timer within 0.1 ms");
+}
+
+static void nsclock_tests() {
+    using namespace nsclock;
+    Rate r{ 1000, 500, mult_for(2000000) };
+    expect(at(r, 1000) == 500 && at(r, 3000) == 1500, "nsclock: 2 GHz gives half a nanosecond per tick");
+    expect(at(r, 0) == 500, "nsclock: a counter behind the base does not go back or wrap");
+    u64 day = 2000000000ull * 86400;
+    u64 ns = at(r, 1000 + day) - 500;
+    expect(ns == 86400000000000ull, "nsclock: a day at 2 GHz is exact");
+    u64 odd = at({ 0, 0, mult_for(1996249) }, 1996249000ull * 86400);
+    expect(86400000000000ull - odd < 86400000ull / 10, "nsclock: rounding costs less than 0.1 ms a day");
+    expect(mult_for(0) == 0 && at({ 0, 7, 0 }, 100) == 7, "nsclock: an unknown frequency stops the clock instead of dividing by zero");
+    Rate faster = retune(r, 5000, 4000000);
+    expect(at(faster, 5000) == at(r, 5000) && at(faster, 9000) == at(r, 5000) + 1000, "nsclock: a new frequency applies from now on and does not move the present");
+    Rate slower = retune(r, 5000, 1000000);
+    bool forward = true;
+    u64 before = at(r, 4999);
+    for (u64 t = 5000; t < 5100; ++t) {
+        forward = forward && at(slower, t) >= before;
+        before = at(slower, t);
+    }
+    expect(forward, "nsclock: retuning never steps back");
+
+    WarpCheck w{};
+    g_fake_tsc = 100;
+    expect(!w.step(1, &fake_tsc) && w.warps == 0, "nsclock: the first reading is not a hand-off");
+    g_fake_tsc = 101;
+    expect(w.step(2, &fake_tsc) && w.warps == 0, "nsclock: a later reading from another core is a clean hand-off");
+    expect(!w.step(2, &fake_tsc) && w.warps == 0, "nsclock: the same core again is no hand-off, and an equal reading is no warp");
+    g_fake_tsc = 60;
+    expect(w.step(1, &fake_tsc) && w.warps == 1 && w.worst == 41 && w.last == 101, "nsclock: a reading behind another core is a warp, with its size");
+
+    pthread_t cores[COMPARING];
+    for (u64 c = 0; c < COMPARING; ++c) pthread_create(&cores[c], nullptr, &compare_in_turn, reinterpret_cast<void*>(c));
+    while (__atomic_load_n(&g_comparing, __ATOMIC_ACQUIRE) != 0) {
+        (void)g_shared.step(1, &host_tsc);
+        g_shared.let_others(1);
+    }
+    for (pthread_t t : cores) pthread_join(t, nullptr);
+    u32 fewest = g_reached[0];
+    for (u32 r : g_reached) fewest = r < fewest ? r : fewest;
+    expect(fewest >= WANTED_HANDOFFS, "nsclock: cores that compare at the same time take turns instead of one keeping the lock");
 }
 
 
@@ -239,8 +357,6 @@ static void mlfq_tests() {
     expect(gamer_ring == RINGS - 1, "mlfq: briefly sleeping between bursts does not keep a hog on the top ring");
 
     expect(preempts(0, 1) && preempts(1, 3) && !preempts(2, 2) && !preempts(3, 0), "mlfq: only a strictly higher ring preempts");
-    pin_lowest(a);
-    expect(a.ring == RINGS - 1 && a.allot_left == 0, "mlfq: pinning to the lowest ring");
     expect(clamp_ring(-1) == 0 && clamp_ring(RINGS) == RINGS - 1 && clamp_ring(2) == 2, "mlfq: ring clamping");
 }
 
@@ -248,6 +364,8 @@ int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     bootcfg_tests();
     timemath_tests();
+    counter_tests();
+    nsclock_tests();
     runq_tests();
     mlfq_tests();
     return g_failures ? 1 : 0;

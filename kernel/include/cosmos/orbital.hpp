@@ -13,12 +13,18 @@ namespace orbital {
 constexpr int NUM_RINGS = mlfq::RINGS;
 constexpr u32 NAME_BYTES = 24;
 constexpr u64 FOREVER = ~0ull;
+constexpr u32 MAX_TASKS = 192;
 
 using EntryFn = void (*)(void* arg);
 
 enum class State : u32 { Ready, Running, Sleeping, Blocked };
 
 class WaitQueue;
+
+struct Meter {
+    u64 user;
+    u64 kernel;
+};
 
 struct Satellite : mlfq::Account {
     alignas(64) u8 fpu[fpu::STATE_MAX_BYTES];
@@ -33,6 +39,7 @@ struct Satellite : mlfq::Account {
     Satellite* wait_next = nullptr;
     Satellite* sleep_next = nullptr;
     WaitQueue* waiting_on = nullptr;
+    const void* wait_key = nullptr;
     u8* stack_base = nullptr;
     u64 stack_size = 0;
     u32 epoch = 0;
@@ -41,6 +48,10 @@ struct Satellite : mlfq::Account {
     i32 exit_status = 0;
     u32 last_core = 0;
     u64 run_ticks = 0;
+    u64 metered_at = 0;
+    Meter meter{};
+    Meter* shared_meter = nullptr;
+    bool in_user = false;
     u64 created_ms = 0;
     u64 blocked_ms = 0;
     bool in_use = false;
@@ -97,6 +108,11 @@ Satellite* spawn_in(const char* name, EntryFn entry, void* arg, constellation::S
 
 Satellite* current();
 u32 current_id();
+void share_meter(Meter* shared);
+Satellite* enter_kernel();
+void enter_user(Satellite* self);
+Meter settle_meter();
+Meter read_meter(const Meter& meter);
 int current_ring();
 u64 boosts();
 void sleep_ms(u32 ms);
@@ -111,8 +127,8 @@ bool wait_reaped(u32 id, u64 timeout_ms);
 class WaitQueue {
 public:
     void wait_until(bool (*ready)(void*), void* arg);
-    bool wait_until_for(bool (*ready)(void*), void* arg, u64 timeout_ms);
-    u32 wake_one();
+    bool wait_until_for(bool (*ready)(void*), void* arg, u64 timeout_ms, const void* key = nullptr);
+    u32 wake_one(const void* key = nullptr);
     u32 wake_all();
     u32 waiters();
     bool detach(Satellite* s);
@@ -154,7 +170,7 @@ private:
     u64 owner_ = 0;
 };
 
-void spawn_selftest();
+void spawn_selftest(bool (*others_done)());
 
 void yield();
 NORETURN void exit_current();

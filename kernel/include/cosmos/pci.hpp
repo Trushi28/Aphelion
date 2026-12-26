@@ -24,4 +24,7 @@ void scan(ScanCallback cb, void* ctx);
 
 u64 bar_address(Address addr, int bar_index);
 
+enum class Message : u8 { None, Msi, MsiX };
+Message send_messages(Address addr, u64 hhdm_offset, u8 vector, bool plain = false);
+
 }

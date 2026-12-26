@@ -1,5 +1,7 @@
 #include <cosmos/diskmap.hpp>
 #include <cosmos/usbproto.hpp>
+#include <cosmos/usbkeys.hpp>
+#include <cosmos/keymap.hpp>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -294,6 +296,200 @@ static void bot_tests() {
     expect(sizeof(su) == 8 && reinterpret_cast<u8*>(&su)[0] == 0x80 && reinterpret_cast<u8*>(&su)[3] == 0x01 && reinterpret_cast<u8*>(&su)[6] == 18, "usb: the setup packet is eight packed bytes");
 }
 
+static void pipe_tests() {
+    const u8 board[] = {
+        9, 2, 66, 0, 2, 7, 0, 0xA0, 50,
+        9, 4, 0, 0, 1, 3, 1, 2, 0,
+        9, 0x21, 0x11, 1, 0, 1, 0x22, 63, 0,
+        7, 5, 0x81, 3, 4, 0, 2,
+        9, 4, 1, 0, 2, 3, 1, 1, 0,
+        9, 0x21, 0x11, 1, 0, 1, 0x22, 63, 0,
+        7, 5, 0x02, 3, 8, 0, 10,
+        7, 5, 0x83, 3, 8, 0, 10,
+    };
+    usbproto::Pipe p = usbproto::find_pipe(board, sizeof(board), 3, 1, 1);
+    expect(p.found && p.configuration == 7 && p.interface_number == 1 && p.endpoint == 3 && p.max_packet == 8 && p.interval == 10, "usb: the keyboard half of a combined device, past its output endpoint");
+    expect(usbproto::find_pipe(board, sizeof(board), 3, 1, 2).endpoint == 1, "usb: the mouse half of the same device");
+    expect(!usbproto::find_pipe(board, sizeof(board), 9, 0, usbproto::ANY).found, "usb: a keyboard is no hub");
+    for (u32 cut = 0; cut < sizeof(board); ++cut) {
+        u8* part = static_cast<u8*>(malloc(cut ? cut : 1));
+        __builtin_memcpy(part, board, cut);
+        if (usbproto::find_pipe(part, cut, 3, 1, 1).found) expect(false, "usb: a cut configuration yields no keyboard");
+        free(part);
+    }
+    u8 odd[sizeof(board)];
+    const auto with = [&](u32 at, u8 v) { __builtin_memcpy(odd, board, sizeof(board)); odd[at] = v; return usbproto::find_pipe(odd, sizeof(odd), 3, 1, 1).found; };
+    expect(!with(63, 0), "usb: an endpoint without room for a packet is refused");
+    expect(!with(61, 0x80) && !with(61, 0x03) && !with(62, 2), "usb: endpoint 0, an output endpoint and a bulk endpoint are refused");
+    expect(!with(37, 1), "usb: an alternate setting is not used");
+    expect(!with(34, 0) && !with(34, 1), "usb: a part of length 0 or 1 ends the walk");
+
+    const u8 hub[] = {9, 2, 41, 0, 1, 1, 0, 0xE0, 0, 9, 4, 0, 0, 1, 9, 0, 1, 0, 7, 5, 0x81, 3, 1, 0, 12, 9, 4, 0, 1, 1, 9, 0, 2, 0, 7, 5, 0x81, 3, 1, 0, 12};
+    p = usbproto::find_pipe(hub, sizeof(hub), 9, 0, usbproto::ANY);
+    expect(p.found && p.endpoint == 1 && p.max_packet == 1 && p.interval == 12, "usb: a hub with two settings is used in the first");
+    const u8 facts[] = {9, 0x29, 4, 0x60, 0, 50, 100, 0, 0xFF};
+    usbproto::HubFacts h = usbproto::parse_hub(facts, sizeof(facts));
+    expect(h.ok && h.ports == 4 && h.think_time == 3 && h.power_ms == 100, "usb: what a hub says about itself");
+    const u8 none[] = {9, 0x29, 0, 0, 0, 50, 100, 0, 0xFF};
+    expect(!usbproto::parse_hub(none, 9).ok && !usbproto::parse_hub(facts, 6).ok, "usb: a hub without sockets or a cut answer is refused");
+    expect(usbproto::route_through(0, 0, 3) == 0x3 && usbproto::route_through(0x3, 1, 2) == 0x23 && usbproto::route_through(0x23, 2, 15) == 0xF23, "usb: the route through hubs, nearest hub in the lowest digit");
+    expect(usbproto::pipe_interval(false, 0) == 3 && usbproto::pipe_interval(false, 1) == 3 && usbproto::pipe_interval(false, 8) == 6 && usbproto::pipe_interval(false, 10) == 6 && usbproto::pipe_interval(false, 255) == 10, "usb: slow devices ask in milliseconds");
+    expect(usbproto::pipe_interval(true, 0) == 0 && usbproto::pipe_interval(true, 1) == 0 && usbproto::pipe_interval(true, 7) == 6 && usbproto::pipe_interval(true, 16) == 15 && usbproto::pipe_interval(true, 200) == 15, "usb: fast devices ask in powers of two");
+
+    char name[8];
+    const u8 text[] = {18, 3, ' ', 0, 'K', 0, 0x1B, 0, 'e', 0, 0xE9, 0, 'y', 0, 's', 0, ' ', 0};
+    expect(usbproto::parse_text(text, sizeof(text), name, sizeof(name)) == 4 && !__builtin_strcmp(name, "Keys"), "usb: a name keeps plain letters and drops control characters");
+    const u8 wide[] = {30, 3, 'a', 0, 'b', 0, 'c', 0, 'd', 0, 'e', 0, 'f', 0, 'g', 0, 'h', 0, 'i', 0, 'j', 0, 'k', 0, 'l', 0, 'm', 0, 'n', 0};
+    expect(usbproto::parse_text(wide, sizeof(wide), name, sizeof(name)) == 7 && !__builtin_strcmp(name, "abcdefg"), "usb: a long name is cut to its room");
+    expect(usbproto::parse_text(text, 1, name, sizeof(name)) == 0 && name[0] == 0, "usb: a cut name is empty");
+}
+
+static u32 g_dice = 77;
+static u32 roll(u32 n) { g_dice = g_dice * 1664525u + 1013904223u; return (g_dice >> 8) % n; }
+
+static void malformed_usb_tests() {
+    const u8 kinds[] = {0, 2, 3, 4, 5, 9, 7, 8, 0x29, 0x30, 0x80, 0x81, 0xFF};
+    for (u32 round = 0; round < 200000; ++round) {
+        const u32 n = roll(80);
+        u8* d = static_cast<u8*>(malloc(n ? n : 1));
+        for (u32 i = 0; i < n; ++i) d[i] = roll(3) ? kinds[roll(sizeof(kinds))] : static_cast<u8>(roll(256));
+        if (n > 1 && roll(4)) { d[0] = 9; d[1] = roll(2) ? 2 : 3; }
+        const usbproto::Pipe p = usbproto::find_pipe(d, n, roll(2) ? 3 : 9, roll(2), roll(2) ? usbproto::ANY : 1);
+        if (p.found && (!p.endpoint || p.endpoint > 15 || !p.max_packet || p.max_packet > 1024)) expect(false, "usb: random bytes never yield an impossible endpoint");
+        (void)usbproto::find_mass_storage(d, n);
+        const usbproto::HubFacts h = usbproto::parse_hub(d, n);
+        if (h.ok && !h.ports) expect(false, "usb: random bytes never yield a hub without sockets");
+        char name[12];
+        const u32 k = usbproto::parse_text(d, n, name, sizeof(name));
+        if (k >= sizeof(name) || name[k]) expect(false, "usb: a random name stays inside its room");
+        free(d);
+    }
+    expect(true, "usb: 200000 random answers");
+}
+
+struct Typed {
+    usbkeys::Keys keys;
+    input::Set1Decoder decoder;
+    input::Key got[64];
+    u32 count = 0;
+
+    void take(const u8* codes, u32 n) {
+        input::Key k;
+        for (u32 i = 0; i < n; ++i) if (decoder.feed(codes[i], &k) && count < 64) got[count++] = k;
+    }
+    void report(u8 held, u8 a = 0, u8 b = 0, u8 c = 0, u8 d = 0, u8 e = 0, u8 f = 0) {
+        const u8 r[8] = {held, 0, a, b, c, d, e, f};
+        u8 codes[usbkeys::MOST_CODES];
+        take(codes, keys.report(r, 8, codes));
+    }
+    void again() {
+        u8 codes[usbkeys::MOST_CODES];
+        take(codes, keys.again(codes));
+    }
+};
+
+static void key_tests() {
+    using input::Sym;
+    using input::sym_key;
+    using input::text_key;
+    const char plain[] = "abcdefghijklmnopqrstuvwxyz1234567890";
+    const char shifted[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()";
+    bool ok = true;
+    for (u32 i = 0; plain[i]; ++i) {
+        Typed t;
+        t.report(0, 4 + i);
+        t.report(0);
+        t.report(0x20);
+        t.report(0x20, 4 + i);
+        ok = ok && t.count == 2 && t.got[0] == text_key(plain[i]) && t.got[1] == text_key(shifted[i], input::MOD_SHIFT);
+    }
+    expect(ok, "keys: every letter and digit, alone and with shift");
+    const struct { u8 usage; input::Key key; } others[] = {
+        {0x28, sym_key(Sym::Enter)}, {0x29, sym_key(Sym::Escape)}, {0x2A, sym_key(Sym::Backspace)}, {0x2B, sym_key(Sym::Tab)}, {0x2C, text_key(' ')},
+        {0x2D, text_key('-')}, {0x2E, text_key('=')}, {0x2F, text_key('[')}, {0x30, text_key(']')}, {0x31, text_key('\\')}, {0x32, text_key('\\')},
+        {0x33, text_key(';')}, {0x34, text_key('\'')}, {0x35, text_key('`')}, {0x36, text_key(',')}, {0x37, text_key('.')}, {0x38, text_key('/')},
+        {0x3A, sym_key(Sym::F1)}, {0x43, sym_key(Sym::F10)}, {0x44, sym_key(Sym::F11)}, {0x45, sym_key(Sym::F12)},
+        {0x49, sym_key(Sym::Insert)}, {0x4A, sym_key(Sym::Home)}, {0x4B, sym_key(Sym::PageUp)}, {0x4C, sym_key(Sym::Delete)}, {0x4D, sym_key(Sym::End)},
+        {0x4E, sym_key(Sym::PageDown)}, {0x4F, sym_key(Sym::Right)}, {0x50, sym_key(Sym::Left)}, {0x51, sym_key(Sym::Down)}, {0x52, sym_key(Sym::Up)},
+        {0x54, text_key('/')}, {0x55, text_key('*')}, {0x56, text_key('-')}, {0x57, text_key('+')}, {0x58, sym_key(Sym::Enter)},
+        {0x59, text_key('1')}, {0x5D, text_key('5')}, {0x61, text_key('9')}, {0x62, text_key('0')}, {0x63, text_key('.')},
+    };
+    for (const auto& o : others) {
+        Typed t;
+        t.report(0, o.usage);
+        if (t.count != 1 || !(t.got[0] == o.key)) { printf("usage %02x\n", o.usage); ok = false; }
+    }
+    expect(ok, "keys: signs, arrows, function keys and the number pad");
+
+    Typed t;
+    t.report(0, 4);
+    t.report(0, 4, 5);
+    t.report(0, 5);
+    t.report(0, 5, 4);
+    t.report(0);
+    expect(t.count == 3 && t.got[0].cp == 'a' && t.got[1].cp == 'b' && t.got[2].cp == 'a', "keys: keys that overlap are typed once each");
+    t.count = 0;
+    t.report(0, 6);
+    t.report(0, 1, 1, 1, 1, 1, 1);
+    t.report(0, 6);
+    expect(t.count == 1, "keys: too many keys at once changes nothing");
+    t.count = 0;
+    t.report(0, 7, 7, 7);
+    expect(t.count == 1, "keys: the same key named three times is one key");
+    t.report(0);
+    t.count = 0;
+    t.again();
+    expect(t.count == 0 && !t.keys.holding(), "keys: nothing repeats once all keys are up");
+    t.report(0, 8);
+    expect(t.keys.holding() && t.keys.fresh(), "keys: a pressed key can repeat");
+    t.again();
+    t.again();
+    t.report(2, 8);
+    expect(!t.keys.fresh() && t.keys.holding(), "keys: shift does not start the repeat anew");
+    t.again();
+    expect(t.count == 4 && t.got[2].cp == 'e' && t.got[3].cp == 'E', "keys: a repeat follows shift");
+    t.report(0, 8, 9);
+    t.report(0, 8);
+    t.count = 0;
+    t.again();
+    expect(t.count == 0, "keys: letting go of the newest key ends the repeat");
+    Typed lock;
+    lock.report(0, 0x39);
+    expect(!lock.keys.holding() && lock.decoder.caps_on(), "keys: caps lock turns on and does not repeat");
+    lock.report(0);
+    lock.report(0, 4);
+    expect(lock.count == 1 && lock.got[0].cp == 'A', "keys: caps lock turns letters over");
+    Typed held;
+    held.report(0x11, 6);
+    expect(held.count == 1 && held.got[0] == text_key('c', input::MOD_CTRL), "keys: both control keys");
+    held.report(0x01, 6);
+    held.report(0x01);
+    held.report(0x01, 6);
+    expect(held.count == 2 && held.got[1].ctrl(), "keys: one control key is let go, the other still counts");
+    u8 codes[usbkeys::MOST_CODES];
+    const u8 bytes[8] = {0xFF, 0, 4, 5, 6, 7, 8, 9};
+    usbkeys::Keys cut;
+    expect(cut.report(bytes, 2, codes) == 0 && cut.report(bytes, 3, codes) == 8 + 4 + 1 && cut.report(bytes, 0, codes) == 0, "keys: a cut report is ignored or read as far as it goes");
+
+    for (u32 round = 0; round < 20000; ++round) {
+        Typed r;
+        bool most = true;
+        for (u32 i = 0; i < 20; ++i) {
+            u8* d = static_cast<u8*>(malloc(9));
+            const u32 n = roll(10);
+            for (u32 j = 0; j < 9; ++j) d[j] = static_cast<u8>(roll(4) ? roll(0x70) : roll(256));
+            u8 out[usbkeys::MOST_CODES];
+            most = most && r.keys.report(d, n, out) <= usbkeys::MOST_CODES;
+            most = most && r.keys.again(out) <= 2;
+            free(d);
+        }
+        u8 out[usbkeys::MOST_CODES];
+        (void)r.keys.let_go(out);
+        if (!most || r.keys.holding() || r.keys.let_go(out)) expect(false, "keys: random reports stay in bounds and can all be let go");
+    }
+    expect(true, "keys: 20000 keyboards with random reports");
+}
+
 int main() {
     crc_tests();
     iso_hybrid_tests();
@@ -302,5 +498,8 @@ int main() {
     refusal_tests();
     config_tests();
     bot_tests();
+    pipe_tests();
+    malformed_usb_tests();
+    key_tests();
     return g_failures ? 1 : 0;
 }

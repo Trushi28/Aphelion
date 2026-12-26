@@ -21,6 +21,7 @@ struct Counter {
 };
 
 Counter g_counter = { 100, 7 };
+begin::Start g_start;
 
 u64 sum_table() {
     u64 total = 0;
@@ -39,11 +40,11 @@ bool bss_is_zero() {
 
 extern "C" i64 aphelion_main(u64 argument, u64) {
     if (argument != 0) {
-        begin::Start start;
+        begin::Start& start = g_start;
         if (!begin::receive(argument, &start)) return 1;
         if (start.parsed.argc != 1 || !same(start.parsed.argv[0], "hello")) return 1;
     }
-    log(g_text);
+    if (output::write(g_text, sizeof(g_text) - 1) != static_cast<i64>(sizeof(g_text) - 1)) return 8;
     if (sum_table() != 31) return 2;
     if (!bss_is_zero()) return 3;
     g_zero[63] = 5;

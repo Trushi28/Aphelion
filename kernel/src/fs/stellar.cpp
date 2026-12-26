@@ -1,5 +1,7 @@
 #include <cosmos/stellar.hpp>
+#include <cosmos/blockcache.hpp>
 #include <cosmos/blockdev.hpp>
+#include <cosmos/crc32.hpp>
 #include <cosmos/pmm.hpp>
 #include <cosmos/serial.hpp>
 #include <cosmos/mutex.hpp>
@@ -305,42 +307,8 @@ void set_clock(u64 (*fn)()) { g_clock_fn = fn; }
 static CacheSlot g_cache[CACHE_SLOTS];
 static u64 g_io_reads = 0, g_io_writes = 0, g_cache_hits = 0;
 
-static u32 g_crc32_table[8][256];
-static bool g_crc32_ready = false;
-
-static void crc32_init() {
-    for (u32 i = 0; i < 256; ++i) {
-        u32 c = i;
-        for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        g_crc32_table[0][i] = c;
-    }
-    for (u32 i = 0; i < 256; ++i) {
-        for (u32 k = 1; k < 8; ++k) {
-            u32 prev = g_crc32_table[k - 1][i];
-            g_crc32_table[k][i] = (prev >> 8) ^ g_crc32_table[0][prev & 0xFF];
-        }
-    }
-    g_crc32_ready = true;
-}
-static u32 crc32_update(u32 crc, const u8* data, u64 len) {
-    if (!g_crc32_ready) crc32_init();
-    while (len >= 8) {
-        u32 a = crc ^ (static_cast<u32>(data[0]) | (static_cast<u32>(data[1]) << 8) |
-                       (static_cast<u32>(data[2]) << 16) | (static_cast<u32>(data[3]) << 24));
-        u32 b = static_cast<u32>(data[4]) | (static_cast<u32>(data[5]) << 8) |
-                (static_cast<u32>(data[6]) << 16) | (static_cast<u32>(data[7]) << 24);
-        crc = g_crc32_table[7][a & 0xFF] ^ g_crc32_table[6][(a >> 8) & 0xFF] ^
-              g_crc32_table[5][(a >> 16) & 0xFF] ^ g_crc32_table[4][a >> 24] ^
-              g_crc32_table[3][b & 0xFF] ^ g_crc32_table[2][(b >> 8) & 0xFF] ^
-              g_crc32_table[1][(b >> 16) & 0xFF] ^ g_crc32_table[0][b >> 24];
-        data += 8;
-        len -= 8;
-    }
-    for (u64 i = 0; i < len; ++i) crc = g_crc32_table[0][(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
-    return crc;
-}
 static u32 crc32_full(const u8* data, u64 len) {
-    return crc32_update(0xFFFFFFFFu, data, len) ^ 0xFFFFFFFFu;
+    return crc32::of(data, len);
 }
 
 u32 crc32(const void* data, u64 len) {
@@ -379,9 +347,14 @@ void init(u64 hhdm_offset) { g_hhdm = hhdm_offset; }
 IoStats io_stats() { Guard guard; return { g_io_reads, g_io_writes, g_cache_hits }; }
 u32 snapshot_count() { Guard guard; return g_sb.snap_count; }
 
-static void* alloc_ram(u64 bytes) {
+static int order_of(u64 bytes) {
     int order = 0;
     while ((universe::PAGE_SIZE << order) < bytes) ++order;
+    return order;
+}
+
+static void* alloc_ram(u64 bytes) {
+    const int order = order_of(bytes);
     if (order > universe::MAX_ORDER) { fail(Status::NoMemory); return nullptr; }
     u64 phys = universe::alloc(order);
     if (phys == 0) { fail(Status::NoMemory); return nullptr; }
@@ -392,13 +365,28 @@ static void* alloc_ram(u64 bytes) {
 
 static void free_ram(void* p, u64 bytes) {
     if (!p) return;
-    int order = 0;
-    while ((universe::PAGE_SIZE << order) < bytes) ++order;
-    universe::free(reinterpret_cast<u64>(p) - g_hhdm, order);
+    universe::free(reinterpret_cast<u64>(p) - g_hhdm, order_of(bytes));
 }
 
 constexpr u64 VERIFY_CHUNK = 16;
 static u8* g_verify_scratch = nullptr;
+
+constexpr u64 AHEAD_BLOCKS = 16;
+constexpr u64 CACHE_SHARE = 16;
+static u8* g_read_scratch = nullptr;
+
+struct CacheMemory {
+    static void* reserve(u64 bytes) {
+        const u64 phys = universe::alloc(order_of(bytes));
+        if (!phys) return nullptr;
+        void* v = reinterpret_cast<void*>(g_hhdm + phys);
+        mem::zero(v, bytes);
+        return v;
+    }
+    static void release(void* p, u64 bytes) { free_ram(p, bytes); }
+};
+static blockcache::Cache<CacheMemory> g_blocks;
+static_assert(blockcache::BLOCK == BLOCK_BYTES);
 
 static void bm_reset_slots() {
     for (auto& sl : g_bm_slots) { sl.valid = false; sl.dirty = false; }
@@ -412,10 +400,13 @@ static void release_runtime() {
     free_ram(g_bm_flags, g_bm_pages);
     free_ram(g_bm_scratch, BM_BATCH * SECTOR_SIZE);
     free_ram(g_verify_scratch, VERIFY_CHUNK * SECTOR_SIZE);
+    free_ram(g_read_scratch, AHEAD_BLOCKS * BLOCK_BYTES);
+    g_blocks.limit(universe::total_bytes() / CACHE_SHARE);
     g_bm_free = nullptr;
     g_bm_flags = nullptr;
     g_bm_scratch = nullptr;
     g_verify_scratch = nullptr;
+    g_read_scratch = nullptr;
     g_bm_pages = 0;
     g_bm_unknown = 0;
     g_free_known = 0;
@@ -1982,7 +1973,7 @@ struct BlockVerify {
         while (n) {
             u64 take = BLOCK_BYTES - in_block;
             if (take > n) take = n;
-            crc = crc32_update(crc, p, take);
+            crc = crc32::update(crc, p, take);
             in_block += take;
             p += take;
             n -= take;
@@ -3094,6 +3085,46 @@ static bool skip_checksums(CsumIter& it, u64 count) {
     return true;
 }
 
+constexpr u64 lesser(u64 a, u64 b) { return a < b ? a : b; }
+
+static bool load_blocks(const StarEntry& e, u64 block, u64 count) {
+    const u64 bytes = lesser(count * BLOCK_BYTES, e.size_bytes - block * BLOCK_BYTES);
+    ReadCtx rc{ g_read_scratch, bytes, 0, block * BLOCK_SECTORS };
+    if (!walk_extents(e, &read_visit, &rc, false)) return false;
+    return rc.done >= bytes || fail(Status::Io);
+}
+
+static u64 read_blocks(const StarEntry& e, u64 star, u64 version, u64 block, u64 needed) {
+    needed = lesser(needed, AHEAD_BLOCKS);
+    const u64 left = (e.size_bytes + BLOCK_BYTES - 1) / BLOCK_BYTES - block;
+    u64 count = lesser(AHEAD_BLOCKS, left);
+    if (!load_blocks(e, block, count)) {
+        if (count == needed) return 0;
+        g_err = Status::Ok;
+        count = needed;
+        if (!load_blocks(e, block, count)) return 0;
+    }
+    CsumIter it;
+    it.init(e);
+    if (!skip_checksums(it, block)) return 0;
+    for (u64 i = 0; i < count; ++i) {
+        const u8* data = g_read_scratch + i * BLOCK_BYTES;
+        const u64 length = block_length(e.size_bytes, block + i);
+        u32 want;
+        if (i >= needed) {
+            const Status before = g_err;
+            if (!it.take(&want) || crc32_full(data, length) != want) {
+                g_err = before;
+                return needed;
+            }
+        } else if (!it.take(&want) || !block_checksum_ok(block + i, data, length, want)) {
+            return 0;
+        }
+        g_blocks.keep({ star, version, block + i, want }, data, length);
+    }
+    return needed;
+}
+
 static u64 read_range_impl(u64 star, u64 offset, void* buf, u64 length, u64 snap, u64* version) {
     if (!g_mounted) { fail(Status::NotMounted); return READ_ERROR; }
     u64 root, top;
@@ -3116,50 +3147,31 @@ static u64 read_range_impl(u64 star, u64 offset, void* buf, u64 length, u64 snap
     if (offset >= size || length == 0) return 0;
     u64 total = size - offset;
     if (total > length) total = length;
-    if (!ensure_scratch()) return READ_ERROR;
+    if (!g_read_scratch && !(g_read_scratch = static_cast<u8*>(alloc_ram(AHEAD_BLOCKS * BLOCK_BYTES)))) return READ_ERROR;
 
     u8* dst = static_cast<u8*>(buf);
-    u64 pos = offset;
-    u64 remaining = total;
-    while (remaining > 0) {
-        const u64 block = pos / BLOCK_BYTES;
-        const u64 in_block = pos % BLOCK_BYTES;
-        const u64 this_len = block_length(size, block);
-        u8* out = dst + (pos - offset);
-        if (in_block == 0 && remaining >= this_len) {
-            u64 blocks = remaining / BLOCK_BYTES;
-            if (blocks == 0) blocks = 1;
-            u64 span = blocks * BLOCK_BYTES;
-            if (span > remaining) span = remaining;
-            ReadCtx rc{ out, span, 0, block * BLOCK_SECTORS };
-            if (!walk_extents(e, &read_visit, &rc, false)) return READ_ERROR;
-            if (rc.done < span) { fail(Status::Io); return READ_ERROR; }
-            CsumIter it;
-            it.init(e);
-            if (!skip_checksums(it, block)) return READ_ERROR;
-            for (u64 i = 0; i < blocks; ++i) {
-                u32 want;
-                if (!it.take(&want)) return READ_ERROR;
-                if (!block_checksum_ok(block + i, out + i * BLOCK_BYTES, block_length(size, block + i), want)) return READ_ERROR;
-            }
-            pos += span;
-            remaining -= span;
-        } else {
-            u64 take = BLOCK_BYTES - in_block;
-            if (take > remaining) take = remaining;
-            ReadCtx rc{ g_verify_scratch, this_len, 0, block * BLOCK_SECTORS };
-            if (!walk_extents(e, &read_visit, &rc, false)) return READ_ERROR;
-            if (rc.done < this_len) { fail(Status::Io); return READ_ERROR; }
-            CsumIter it;
-            it.init(e);
-            if (!skip_checksums(it, block)) return READ_ERROR;
-            u32 want;
-            if (!it.take(&want)) return READ_ERROR;
-            if (!block_checksum_ok(block, g_verify_scratch, this_len, want)) return READ_ERROR;
-            mem::copy(out, g_verify_scratch + in_block, take);
-            pos += take;
-            remaining -= take;
+    const u64 key = entry_version(e);
+    CsumIter it;
+    it.init(e);
+    if (!skip_checksums(it, offset / BLOCK_BYTES)) return READ_ERROR;
+    for (u64 done = 0; done < total;) {
+        const u64 at = offset + done, block = at / BLOCK_BYTES, inside = at % BLOCK_BYTES;
+        const u64 take = lesser(total - done, block_length(size, block) - inside);
+        u32 want;
+        if (!it.take(&want)) return READ_ERROR;
+        const u8* held = g_blocks.find({ star, key, block, want });
+        if (!held) {
+            const u64 last = (offset + total - 1) / BLOCK_BYTES;
+            const u64 got = read_blocks(e, star, key, block, last - block + 1);
+            if (got == 0) return READ_ERROR;
+            const u64 part = lesser(total - done, lesser(got * BLOCK_BYTES, size - block * BLOCK_BYTES) - inside);
+            mem::copy(dst + done, g_read_scratch + inside, part);
+            done += part;
+            if (!skip_checksums(it, got - 1)) return READ_ERROR;
+            continue;
         }
+        mem::copy(dst + done, held + inside, take);
+        done += take;
     }
     return total;
 }
@@ -3761,6 +3773,20 @@ static bool set_flags_impl(u64 star, u32 flags) {
 bool set_flags(u64 star, u32 flags, Status* why) {
     Api api(why);
     return api.ok(set_flags_impl(star, flags));
+}
+
+static bool set_time_impl(u64 star, u64 mtime_ms) {
+    if (!g_mounted) return fail(Status::NotMounted);
+    Txn txn;
+    StarEntry e;
+    if (!catalog_find(star, &e) || e.type == TYPE_FREE) return fail(Status::NotFound);
+    e.mtime = mtime_ms;
+    return txn.finish(catalog_upsert(star, e));
+}
+
+bool set_time(u64 star, u64 mtime_ms, Status* why) {
+    Api api(why);
+    return api.ok(set_time_impl(star, mtime_ms));
 }
 
 u64 test_first_sector(u64 star, u64 snap) {

@@ -34,18 +34,43 @@ inline bool is(const char* s, const char* whole) {
     return *s == 0;
 }
 
-inline bool provided(const char* home) { return is(home, "kernel32.dll") || is(home, "msvcrt.dll") || is(home, "ucrtbase.dll") || is(home, "vcruntime140.dll"); }
+inline bool provided(const char* home) {
+    constexpr const char* HOMES[] = { "kernel32.dll", "msvcrt.dll", "ucrtbase.dll", "vcruntime140.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "shell32.dll",
+                                      "ole32.dll", "bcrypt.dll", "rpcrt4.dll", "userenv.dll", "winmm.dll", "ws2_32.dll", "mswsock.dll" };
+    for (const char* h : HOMES) {
+        if (is(home, h)) return true;
+    }
+    return false;
+}
 
 inline const char* canonical(const char* dll) {
     if (is(dll, "kernel32.dll") || is(dll, "kernelbase.dll")) return "kernel32.dll";
     if (is(dll, "msvcrt.dll")) return "msvcrt.dll";
     if (is(dll, "ucrtbase.dll")) return "ucrtbase.dll";
     if (is(dll, "vcruntime140.dll") || is(dll, "vcruntime140_1.dll")) return "vcruntime140.dll";
+    if (is(dll, "wsock32.dll")) return "ws2_32.dll";
     if (ends(dll, ".dll")) {
         if (starts(dll, "api-ms-win-crt-")) return "ucrtbase.dll";
         if (starts(dll, "api-ms-win-") || starts(dll, "ext-ms-win-")) return "kernel32.dll";
     }
     return dll;
+}
+
+inline const char* numbered(const char* home, u32 ordinal) {
+    constexpr const char* FIRST[] = { "accept", "bind", "closesocket", "connect", "getpeername", "getsockname", "getsockopt", "htonl", "htons", "ioctlsocket", "inet_addr", "inet_ntoa",
+                                      "listen", "ntohl", "ntohs", "recv", "recvfrom", "select", "send", "sendto", "setsockopt", "shutdown", "socket" };
+    constexpr const char* NAMES[] = { "gethostbyaddr", "gethostbyname", "getprotobyname", "getprotobynumber", "getservbyname", "getservbyport", "gethostname" };
+    if (!is(home, "ws2_32.dll")) return nullptr;
+    if (ordinal >= 1 && ordinal <= 23) return FIRST[ordinal - 1];
+    if (ordinal >= 51 && ordinal <= 57) return NAMES[ordinal - 51];
+    switch (ordinal) {
+        case 111: return "WSAGetLastError";
+        case 112: return "WSASetLastError";
+        case 115: return "WSAStartup";
+        case 116: return "WSACleanup";
+        case 151: return "__WSAFDIsSet";
+        default: return nullptr;
+    }
 }
 
 }

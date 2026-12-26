@@ -13,10 +13,9 @@ struct Image {
     u32 data_pages;
     const u8* data = nullptr;
     u64 data_bytes = 0;
+    bool high = false;
 };
 
-using ConsoleFn = void (*)(void* ctx, const char* text, u32 length);
-void set_console(ConsoleFn fn, void* ctx);
 
 bool supported();
 void init_core(u32 core_index);
@@ -35,6 +34,15 @@ struct Startup {
     lens::Lens input;
     lens::Lens output;
     lens::Lens work;
+    lens::Lens errors;
+    lens::Lens host;
+    lens::Lens keys;
+    lens::Lens sound;
+    lens::Lens comet;
+    u16 terminals = 0;
+    u16 columns = 0;
+    u16 rows = 0;
+    lens::Lens* line = nullptr;
 };
 
 Process* launch_started(const char* name, lens::Table& table, lens::Lens file, const Startup& startup, i64* error);
@@ -59,5 +67,8 @@ u64 nmis_from_user();
 u64 nmis_absorbed();
 
 void spawn_selftest();
+bool selftest_done();
+
+namespace impl { u32 live_listings(); }
 
 }

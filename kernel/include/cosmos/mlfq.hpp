@@ -49,8 +49,6 @@ constexpr void on_wake(Account& a, u64 slept_ticks) {
 
 constexpr void on_boost(Account& a) { enter(a, 0); }
 
-constexpr void pin_lowest(Account& a) { enter(a, RINGS - 1); }
-
 constexpr bool preempts(int woken_ring, int running_ring) { return woken_ring < running_ring; }
 
 static_assert(SLICE[0] > 0 && SLICE[RINGS - 1] > 0, "every ring needs a time slice");

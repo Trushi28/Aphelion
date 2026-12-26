@@ -166,18 +166,38 @@ registers.
 All three wait with `cli` / check / `sti; hlt` (no lost-wakeup window) and fall back to
 polling if no interrupt arrives.
 
-### USB storage
+### USB
 
-`storage=usb` starts only the xHCI driver and the USB storage layer; no other disk driver runs.
+The USB driver starts in every mode when the machine has an xHCI controller; `usb=off` keeps it out. Keyboards work in every mode.
+Disks are different: only `storage=usb` lets the driver set one up. Otherwise a stick is listed and left alone.
 
 `xhci` finds class 0C/03/30 devices, maps BAR0 uncached, takes the controller from the firmware (USB legacy support
-handoff), resets it and runs it polled: one command ring, one event ring, no interrupts. It reads the supported-protocol
-capabilities to tell USB 3 ports from USB 2 ones, resets USB 2 ports itself, and enumerates each device with Enable
-Slot, Address Device, descriptor reads, Set Configuration and Configure Endpoint. Rings are 256 TRBs with a toggling
-link TRB; 32- and 64-byte contexts both work; transfers go through a 64 KiB bounce buffer. A STALL halts the endpoint,
-so the driver issues Reset Endpoint and Set TR Dequeue Pointer for it (control pipe included) and, for bulk pipes,
+handoff) and resets it. It has one command ring and one event ring; rings are 256 TRBs with a toggling link TRB, and 32- and
+64-byte contexts both work. Every event goes through one dispatcher: the answer to a command, the end of a transfer
+somebody waits for, a report from a keyboard or hub, or a change at a port. Whoever waits for a disk therefore also hands on the
+keys that arrive meanwhile. `pci::send_messages` sets up MSI-X or MSI; a controller that has neither is looked at every 8 ms. A STALL halts the endpoint,
+so the driver issues Reset Endpoint and Set TR Dequeue Pointer for it (control pipe included) and, for bulk and interrupt pipes,
 CLEAR_FEATURE(ENDPOINT_HALT). A transfer that times out marks the device dead, because the ring state cannot be
-trusted afterwards. All waits are bounded by the TSC. Hubs are not driven, so a stick must sit on a root port.
+trusted afterwards. All waits are bounded.
+
+`usbtree` keeps the devices as a tree of up to 32. One Satellite, `usb`, sleeps until something happens: a port changed, a hub reported, a key is to
+repeat, a pipe needs repair. A new device must stay connected for 100 ms, then its port is reset and it gets an address, with three attempts. A device
+behind hubs is addressed with its route and, if it is slow and a fast hub is on the way, with the hub that translates for it. When a hub goes, everything behind it goes
+first. A slot that the controller does not give back keeps its memory, since the controller might still write there. A disk that
+was in use is never replaced by another device in its place, because the storage layer still holds it.
+
+`usbkeys` (pure, host-tested) turns the eight-byte boot report into the key codes of the PS/2 decoder, so both kinds of keyboard share one layout. USB keyboards do not
+repeat keys on their own; the driver does, after 400 ms and then every 33 ms. Each keyboard has its own Shift and Caps Lock, and shows its own lights.
+
+With `storage=usb` the boot waits until the tree has been quiet for a second, at most eight, before it looks for the stick, which may sit behind a hub.
+
+What is missing: the USB 3 half of a hub is named but not driven (keyboards use the other half); mice are named but have no use before the
+window system; keyboards without the boot protocol; UAS; isochronous transfers; and any controller other than xHCI. The words `usb` in Helm
+and `devices` on the Desk show the tree with the reason beside everything that is not used.
+
+### USB storage
+
+`storage=usb` starts the USB storage layer; no other disk driver runs.
 
 `usbproto` (pure, host-tested) walks configuration descriptors for a Bulk-Only Transport interface (alternate setting
 0, SuperSpeed companion bursts) and builds and parses CBW, CSW and the SCSI commands used: INQUIRY, TEST UNIT READY,
@@ -205,16 +225,20 @@ no Stellar volume is already there.
 
 ### Locking
 
-`orbital::Mutex` is recursive and owned by the Satellite. A contended waiter calls `yield_contended()`, which
-puts it in the lowest ring: plain `yield()` promotes a Satellite, so waiters used to climb above the lock holder
-and starve it (see [Engineering notes](ENGINEERING.md), item 20). Stellar has one mutex and each block driver has
-its own around every request, always acquired in that order. `Mutex` still yields rather than sleeps; `WaitQueue`,
-`Semaphore` and `SleepLock` exist for new code, such as blocking on keyboard input.
+`orbital::Mutex` is recursive and owned by the Satellite. A waiter sets a
+contended bit in the owner word and sleeps in a queue chosen by the address of the word; `unlock` wakes one waiter, and
+only when that bit is set (see [Engineering notes](ENGINEERING.md), items 20 and 110). Stellar has one mutex and each block driver has
+its own around every request, always acquired in that order. Before the scheduler runs, a
+waiter spins. `WaitQueue`, `Semaphore` and `SleepLock` cover waiting for events, such as keyboard input.
+
+`cpu::Spinlock` is for a few instructions at a time and is always taken with interrupts off. Otherwise the timer could switch away
+from the owner while the next Satellite on that core spins for the lock. Each lock notes when the rule is broken, and the boot
+self-test reports it (`[selftest] locks`).
 
 ### Boot words and the timer
 
-Limine passes the kernel command line; `bootcfg` reads four space-separated words from it, `mode=shell|test`,
-`storage=auto|off|usb`, `timer=auto|hpet|pm|pit` and `sysfuzz_seed=<decimal number>` (the seed of the ring-3 syscall fuzzer
+Limine passes the kernel command line; `bootcfg` reads six space-separated words from it, `mode=shell|test`,
+`face=desk|line` (what shell mode starts with; the desk if nothing is said), `storage=auto|off|usb`, `timer=auto|hpet|pm|pit`, `usb=on|off` (on if nothing is said) and `sysfuzz_seed=<decimal number>` (the seed of the ring-3 syscall fuzzer
 in the test self-test; zero or absent means the built-in sequence; `make iso TEST_SEED=<n>` writes it into the test entry and
 `tools/ci-seeds.sh` runs several seeds). An unknown word, or a seed that is not a decimal number that fits 64 bits, is reported and ignored. `storage` defaults to
 `off` in shell mode and `auto` in test mode. With `storage=off` no virtio, AHCI or NVMe driver is started and no
@@ -228,7 +252,7 @@ seconds, so an ISO written to a stick never initialises an AHCI, NVMe or virtio 
 window described below. `BOOT_DEFAULT=shell|test` and `MENU_TIMEOUT=<seconds>` override either
 profile. `make test-iso` builds `build/aphelion-test.iso`, the same menu with the test entry preselected, and CI builds that image with `MENU_TIMEOUT=0` for the boot and crash-fuzz jobs. In shell mode `kernel_main` skips the demo Satellites, the stress
 workers, the filesystem test suite and the scheduler self-test, keeps the bootloader-memory reclaim task and starts
-Helm. The disk is mounted when it already holds a Stellar volume. A completely blank disk (its first 64 sectors are all zero) is formatted automatically on a shell boot; a disk that holds anything else is never touched unless the user runs `kindle erase`, and the USB window is never formatted without `storage init erase`.
+the Desk, or Helm with `face=line`. The disk is mounted when it already holds a Stellar volume. A completely blank disk (its first 64 sectors are all zero) is formatted automatically on a shell boot; a disk that holds anything else is never touched unless the user runs `kindle erase`, and the USB window is never formatted without `storage init erase`.
 
 The APIC timer is calibrated against the first working reference of HPET, ACPI PM timer (3.579545 MHz, 24 or 32
 bit as the FADT says) and the PIT, with a TSC-based timeout on every wait so a reference that does not count can no
@@ -277,6 +301,7 @@ bold), picked by screen size. Box drawing, block elements, braille, arrows, geom
 symbols and the rupee sign are drawn by the baker rather than taken from the font so that lines join across cells.
 The blob is linked with `incbin`. Regenerate it with
 `python3 tools/bakefont.py <dir of fontsource jetbrains-mono woff files> kernel/data/cornea-fonts.bin`
+(`python3 tools/bakefont.py --extend kernel/data/cornea-fonts.bin` adds only the drawn shapes that are missing and leaves every letter as it is)
 (needs `fonttools` and `pillow`).
 
 Unicode scope: Latin (including extended and Vietnamese), Greek, Cyrillic, symbols, box drawing and braille.
@@ -300,7 +325,7 @@ on a `WaitQueue` with a lock-free predicate and wakes every 25 ms to poll both d
 interrupt never arrives still works. The i8042 driver bounds every wait, treats a status of 0xFF as "no
 controller", ignores auxiliary-port bytes and leaves the mouse port disabled. The 16550 driver probes the scratch
 register and treats a UART that does not answer as absent (output is then dropped rather than spun on) and bounds
-every transmit wait. USB keyboards are not supported until an xHCI HID driver exists.
+every transmit wait. USB keyboards push into the same queue (see USB above).
 
 ### Kernel log and power
 
@@ -329,7 +354,7 @@ Stellar. `snap` exposes Stellar snapshots read-only as `snap:/<id>/...` by mappi
 accept a short or long answer and writers are refused.
 
 Stellar writes whole files, so partial writes are layered on top. A session owns up to 16 generation-checked handles.
-A writable handle reads the file into a heap buffer (at most 16 MiB); `write_at`, `append` and `resize` act on that
+A writable handle reads the file into a heap buffer (at most 32 MiB); `write_at`, `append` and `resize` act on that
 buffer, and `sync`, `close` or `close_session` write it back with one Stellar call. A read-only handle on the disk or
 snap realm keeps no buffer: `stellar::read_range` reads just the requested blocks and verifies each one against its
 CRC32, and a version token taken at open time makes a read fail with `Busy` once the file has been rewritten, instead
@@ -343,45 +368,164 @@ No global constructors run in the kernel, so every realm and registry is `consti
 at registration time. `nebula::selftest()` runs during the test boot; `tools/nebula_host_test.cpp` runs the whole layer
 against the real Stellar code on an in-memory disk under ASan and UBSan.
 
+### The Desk
+
+The Desk is a Satellite named `desk` that owns the console in shell mode. All its state is one heap object with a table of
+hooks (write to the screen, run a program, ask Helm for a report, take a moment, tell the time), so everything except
+`desk_loop.cpp` runs unchanged in a host test.
+
+| File | Job |
+|---|---|
+| `desk_sky.cpp` | gathers things and constellations from a Nebula realm, tells kinds apart, filters and sorts |
+| `desk_mind.cpp` | turns a line into one `Intent` and into the sentence that explains it |
+| `desk_deeds.cpp` | every change: a list of reversible steps, `gone`, moments |
+| `desk_page.cpp` | the page viewer and editor |
+| `desk_face.cpp` | draws a grid of cells and sends only the cells that changed |
+| `desk.cpp` | keys, the trail of views, routines, programs |
+| `desk_loop.cpp` | the hooks on the real machine, and the word `desk` in Helm |
+
+**Storage.** A constellation is a directory in the root of the disk, and a thing is a file. Being in several constellations
+is several names for one star (`Realm::link`, `stellar::link`), and the Desk lists a star once. Loose things are files in the
+root. Names that begin with a dot are hidden: `.gone` holds what was thrown away, by constellation, and `.desk` holds the
+old contents that `undo` needs and the time of the last moment. No format changed: Helm and foreign programs see ordinary paths.
+
+**One mind.** The sentence on the screen and the action come from the same `Intent`, made by the same call on the same line. The
+line is read again at every key, so the words shown are always about what Enter would do.
+
+**Deeds.** A change is a list of steps: link, unlink, move, make, unmake, swap. Each step has an exact inverse and none
+overwrites anything. If a step fails, the earlier ones are taken back. Replaced content is first written to a file of its own and
+then swapped, and a new page is written complete and then moved into place.
+
+**Moments.** The time is written to `.desk/moment` just before the snapshot, and removed right after it, so every snapshot of the
+Desk carries its own date and no other snapshot carries one. The Desk lists and thins only those; an epoch taken in Helm is never
+touched.
+
+**Programs that replace files.** Many editors write a new file and rename it over the old one, which would leave the other
+constellations with the old content. After a program ends, the Desk compares the things that were shared before; if exactly one of
+the names became a new star, the others are linked to it.
+
+`tools/desk_host_test.cpp` presses keys on a real Stellar volume in memory and checks, after every key, that the bytes sent to the
+terminal draw exactly the intended screen and that the font has every sign. `tools/ci-desk.sh` does the same on a booted system: without a
+disk, with one, after a restart, and with `vim`, `bash`, `less` and `sqlite3`.
+
+### Moons
+
+The kernel knows little about background helpers. `moons.cpp` is one Satellite that waits for a mounted disk, starts the
+keeper (`ram:/apps/moons`, built from `rust/moons`) with the disk, the bundled programs and one channel, and starts it again
+after a growing rest if it ends. The keeper sends a line for every change of phase; `moon_table.cpp` reads those lines and
+the Desk draws from the table. `wake`, `rest` and `settle` go the other way. Before the computer restarts, `settle` lets the
+keeper write its diaries. The keeper holds the only handles to its programs, so they end when it does. The rules themselves
+are in [MOONS.md](MOONS.md).
+
+### Sound
+
+`hda.cpp` drives an Intel HD Audio chip and does nothing but move a ring of samples (32 KiB, an interrupt every 512 frames).
+Mixing, file formats and tunes are in ring 3, in Chorus (`rust/chorus`). `chorus.cpp` starts it with the same `Keeper` as the moons
+(`keeper.cpp`: start, listen, start again after a growing rest). The kernel holds both ends of the line programs use, so
+a program's handle stays good when Chorus is started again. It also holds the loudness, for the same reason. See
+[SOUND.md](SOUND.md).
+
+### Network
+
+`netcard.cpp` gives ring 3 one stream of frames, whichever card is behind it (`virtio_net.cpp`, `intel_net.cpp`). A read or write
+carries many frames at once, and the state of the cable arrives in the same stream. Everything above frames is in Comet
+(`rust/comet`), which `comet.cpp` starts with the same `Keeper`. Comet reports who talks to whom; `comet_table.cpp` reads the
+report for the Desk and Helm. Conversations are cords, two rings with a memory of how they ended. See [NETWORK.md](NETWORK.md).
+
+### Serial output
+
+`serial::console_write` sends the terminal's text in bursts of 14 bytes and lets interrupts in between them, because a full
+screen takes many milliseconds. A line the kernel prints meanwhile waits in a small buffer (8 KiB) and follows the text, so neither
+is cut in two. When the kernel stops for good, `cpu::hang` first sends what is still waiting.
+
 ### Helm
 
-Helm is a Satellite named `helm` that owns the console in shell mode. It is deliberately not a POSIX shell. `helm_parse`
-turns a line into stages separated by `|`, joined by `;`, `=>` (run the next only after success) and `!>` (only after
-failure), with single and double quotes, backslash escapes, `@name`, `@{name}`, `@status` and `@here`. `<`, `>`, `&`
-and `$` mean nothing; output goes to a file with the `etch` command. The parser reports a typed error with the column,
-and `help syntax` prints the rules. Values are never word split. A glob (`*`, `?`) expands only in the last path
-component and an empty match is an error; a command flagged `CMD_LITERAL` (`where`, `bind`) never globs.
+Helm is the line shell. It runs in the Satellite of the Desk when it is opened from there, or in one named `helm` with `face=line`. It is deliberately not a POSIX shell. The code is
+split by topic: `helm_parse.hpp` (the grammar), `helm_core.cpp` (running a line, values, completion, colours),
+`helm_fs.cpp`, `helm_text.cpp`, `helm_rows.cpp`, `helm_builtin.cpp`, `helm_sys.cpp` (the words), `helm_words.cpp` (taught
+words), `helm_undo.cpp`, `helm_calc.cpp`, `helm_tour.cpp` and `helm.cpp` (the line editor and the prompt).
+
+A line is parsed into stages separated by `|`, joined by `;`, `=>` (run the next only after success) and `!>` (only after
+failure), with single and double quotes, backslash escapes, `@name`, `@{name}`, `@status`, `@here` and blocks in braces.
+`<`, `>`, `&` and `$` mean nothing. The parser reports a typed error with the column. Values are never word split. A glob
+(`*`, `?`) expands only in the last path component and an empty match is an error. A brace opens a block only where a word
+may start, so a brace inside a word stays text.
 
 Options are named. After the command's name is known, an unquoted word of lowercase letters ending in a colon is taken
-as a key when the command lists it in `Command::keys`, and the next word is its value (`chart depth: 3`). The same word
+as a key when the command lists it in `Command::keys`, and the next word is its value (`list depth: 3`). The same word
 is a realm path when it names a realm (`go sys:`); otherwise it is an error that lists the command's real options.
-Values reach commands as `Io::named` and are read with `opt`, `opt_bool` and `opt_num`; yes/no options accept yes, no,
-true, false, on, off, 1 and 0.
 
 Data between stages is typed. A stage hands the next either bytes or a `rows::Table`: columns of kind Text, Int, Size,
-Time or Flag, a cell pool and a row array, capped at 8 MiB. Commands flagged `CMD_ROWS` (`where`, `pick`, `order`,
-`first`, `last`, `distinct`) receive rows, converting text piped in to one row per line; `CMD_ANY` (`tally`) receives
-whichever arrives; every other command receives rows flattened to their body column (or an aligned text table). A
-command that fills `Io::out_rows` instead of writing bytes passes rows on, and at the end of a pipe Helm renders them
-as a table. Comparison is by kind: sizes parse `2KiB`, times parse `2026-10-01 12:30`, numbers sort as signed integers,
-and empty cells (a directory's size) sort last in either direction and never match a comparison.
+Time or Flag, a cell pool and a row array, capped at 8 MiB. Row words receive rows, converting text piped in to one row per
+line; `count` receives whichever arrives; every other command receives rows flattened to their body column (or an aligned
+text table). Comparison is by kind, and empty cells (a directory's size) sort last in either direction and never match.
+The last table shown on the terminal is kept, which is what `that`, `@1` and `@{1.size}` read.
+
+A block is kept as text and run by the same code as a typed line, with its own frame of names (`@it`, the columns of the
+row, the parameters of a taught word). Blocks, scripts and taught words may nest six deep. Helm has the 32 KiB stack of any
+Satellite; with every level in use, a tree copy and a program running at the bottom, 9.4 KiB of it stayed untouched.
+Taught words are a text file on the disk, `disk:/helm/words`.
+
+`undo` keeps a journal in memory of what the file words are about to change. A step names a path and either the old
+version, a rename to take back, or something to remove. On `disk:` an old version is moved aside in the volume and costs no
+copy; on `ram:` it is copied, up to 4 MiB for each step. All steps of one typed line form one group and are taken back
+together, newest first. A file that was changed since by something else is left alone and `undo` says so; `force: yes`
+overrides that.
 
 A pipe runs its stages one after another, so no stage needs a second thread. Commands poll `Shell::poll()` inside
-their loops; every 64th call drains the input queue looking for Ctrl-C, which is why keys typed while a command runs
-are dropped. `launch [keep: yes] script` executes a file at most four levels deep. `twin` and `drift` refuse to replace
-anything without `replace: yes` and never merge directories.
+their loops for Ctrl+C. `copy` and `move` refuse to replace anything without `replace: yes` and never merge directories.
 
 The line editor works in code points and display cells: UTF-8 is validated on input, wide characters take two cells,
-combining marks take none, and the line scrolls horizontally rather than wrapping. History keeps the last 64 lines,
-Tab completes commands, realm names and paths, and a second Tab lists the candidates. The editor draws through the
-console's ANSI subset, so the same bytes go to the serial line.
+combining marks take none, and the line scrolls horizontally rather than wrapping. `helm_view.hpp` compares the line with
+the one on the screen and sends only what differs, so a key costs a few bytes on a serial line. The host test draws 6,000
+random edits both ways and compares the terminals cell by cell. History keeps the last 64 lines.
+
+### Programs on the terminal
+
+A program started at the prompt gets the terminal. Its input is a pipe the launcher fills with the bytes a terminal would
+send for each key, its output goes to Cornea and the serial line, and the start message says that both are a terminal and
+how large it is. The line rules (echo, Backspace, Ctrl+C, end of input) are not in the kernel: the Linux host and the
+Windows host both run them from `ttyline.hpp`, in the program's own process. Cornea understands what full-screen programs
+use: the alternate screen, scroll regions, insert and delete, colours, cursor reports and application keys. When the
+program ends the shell leaves the alternate screen, resets the terminal and takes back the keys nobody read. Ctrl+C is
+passed on and, if a program has not taken it after a while, the program is stopped; Ctrl+\ stops it at once.
+
+### Reading files fast
+
+A Stellar file block is 4 KiB and carries a checksum. `blockcache.hpp` keeps blocks that were read and verified, four ways
+per set, in at most one sixteenth of the memory. The key is the file, its version, the block number and the block's
+checksum, so a rewritten file can never show an old block, even when it is rewritten twice within the same millisecond.
+A read that misses loads up to 16 blocks ahead; an error in a block nobody asked for yet is not reported. The drivers send
+eight sectors in a request instead of one, and CRC-32 uses eight tables (`crc32.hpp`). Starting a dynamic Linux program
+fell from about 200 ms to about 5 ms under KVM.
+
+### Processor time
+
+Every thread has a meter with two counters, time in ring 3 and time in the kernel, and shares a second one with its
+process. The scheduler charges them from the time-stamp counter at each switch, at the way into and out of a system call
+and at the timer. `process_usage` (call 45) returns them, and the Linux host builds `getrusage`, `times`, `wait4` and the
+processor-time clocks on it.
 
 `tools/helm_host_test.cpp` drives the parser, the shell and the real Nebula and Stellar code on a memory disk.
 `tools/ci-shell.sh` boots the shell three times under QEMU (no disk, a blank virtio disk, and the same disk again
 after a restart) and types through both the serial port and the emulated PS/2 keyboard.
 
-With `storage=usb` Helm also has `usb`, which lists the xHCI controllers, the ports and the drives with the verdict
-for each, and `storage`, which shows the USB window and the filesystem state. `storage init erase <MiB>` formats the
+`ci-boot.sh`, `ci-shell.sh`, `ci-desk.sh`, `ci-usb.sh` and `crash-fuzz.sh` take `ACCEL=tcg` (the default, an emulated CPU) or
+`ACCEL=kvm` (the host CPU). Both are needed: the emulated CPU follows Intel where AMD differs. `HPET=off` removes
+the HPET from a `ci-boot.sh` machine.
+
+`tools/ci-real.sh <directory>` types commands into a booted Aphelion that run the unmodified `ninja.exe` and
+Microsoft's `msvcp140.dll`, including a real build. `tools/real-binaries.sh <directory>` downloads them first and
+runs them in the Linux harness. `tools/ci-nethack.sh <directory>` plays the official Windows build of NetHack in
+both of its displays, reading the screen as a player would (`tools/glass.py`, which `ci-desk.sh` uses too);
+`tools/get-nethack.sh <directory>` downloads it. These are third-party files, are never committed, and are not part
+of CI.
+
+`tools/ci-linux.sh` and `tools/ci-macos.sh` run Linux and macOS programs on Aphelion and on the build machine and
+compare output and exit status. [LINUX.md](LINUX.md) and [MACOS.md](MACOS.md) describe the two hosts.
+
+Helm's `usb` lists the xHCI controllers and the tree of devices, and with `storage=usb` the drives with the verdict
+for each. `storage` shows the USB window and the filesystem state. `storage init erase <MiB>` formats the
 window only after the size is typed back, and `kindle erase` refuses in this mode so the stick cannot be formatted
 without that confirmation.
 

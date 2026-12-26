@@ -33,6 +33,12 @@ const Calibration& last();
 bool agrees(const Calibration& c, u32 percent);
 bool selftest();
 u64 tsc_khz();
+u64 refine();
+Source shared_counter();
+bool shared_counter_wraps();
+void start_shared();
+u64 shared_ticks();
+u64 shared_mult();
 const char* name(Source s);
 
 }

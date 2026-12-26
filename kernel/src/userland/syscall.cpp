@@ -16,10 +16,8 @@ constexpr u32 MSR_EFER = 0xC0000080;
 constexpr u32 MSR_STAR = 0xC0000081;
 constexpr u32 MSR_LSTAR = 0xC0000082;
 constexpr u32 MSR_FMASK = 0xC0000084;
-constexpr u32 MSR_GS_BASE = 0xC0000101;
 constexpr u32 MSR_KERNEL_GS_BASE = 0xC0000102;
 constexpr u64 EFER_SCE = 1ull;
-constexpr u64 STAR_VALUE = (0x10ull << 48) | (0x08ull << 32);
 
 using SysFn = i64 (*)(idt::Frame*);
 
@@ -63,6 +61,15 @@ const SysFn g_table[userabi::SYS_COUNT] = {
     &sys_file_unlink,
     &sys_file_rename,
     &sys_file_resize,
+    &sys_dir_list,
+    &sys_clock_ns,
+    &sys_trap_host,
+    &sys_trap_thread,
+    &sys_trap_return,
+    &sys_file_set_time,
+    &sys_process_usage,
+    &sys_cord_create,
+    &sys_cord_finish,
 };
 
 static_assert(tlb::MAX_CORES <= 64, "a process records the cores it ran on as one bit per shootdown slot");
@@ -80,11 +87,23 @@ extern "C" void syscall_dispatch(idt::Frame* f) {
         u64 bit = 1ull << slot;
         if (!(__atomic_load_n(&p->core_mask, __ATOMIC_RELAXED) & bit)) __atomic_or_fetch(&p->core_mask, bit, __ATOMIC_RELAXED);
     }
+    orbital::Satellite* self = orbital::enter_kernel();
     cpu::sti();
+    Diverted diverted = divert_syscall(p, f);
+    if (diverted == Diverted::Refused) {
+        serial::printf("[userland] pid %u '%s' made a system call at rip=%p that its host has to answer, on a thread that cannot take it: terminated\n", p->pid, p->name, f->rip);
+        terminate(p, userabi::fault_status(6));
+    }
+    if (diverted == Diverted::Yes) {
+        die_if_killed();
+        orbital::enter_user(self);
+        return;
+    }
     u64 nr = f->rax;
     i64 result = nr < userabi::SYS_COUNT ? g_table[nr](f) : userabi::ERR_NOSYS;
-    f->rax = static_cast<u64>(result);
+    if (f->vector == trapabi::VECTOR_SYSCALL) f->rax = static_cast<u64>(result);
     die_if_killed();
+    orbital::enter_user(self);
 }
 
 extern "C" NORETURN void user_bad_return() {
@@ -112,11 +131,10 @@ void init_core(u32 core) {
         install_fault_handlers();
     }
     cpu::wrmsr(MSR_EFER, cpu::rdmsr(MSR_EFER) | EFER_SCE);
-    cpu::wrmsr(MSR_STAR, STAR_VALUE);
+    cpu::wrmsr(MSR_STAR, userabi::STAR_VALUE);
     cpu::wrmsr(MSR_LSTAR, reinterpret_cast<u64>(&syscall_entry));
     cpu::wrmsr(MSR_FMASK, userabi::SYSCALL_FMASK);
     cpu::wrmsr(MSR_KERNEL_GS_BASE, 0);
-    cpu::wrmsr(MSR_GS_BASE, reinterpret_cast<u64>(local));
 }
 
 }

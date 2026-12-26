@@ -56,6 +56,7 @@ nebula::Status make_path(Cursor& c, const char* text);
 nebula::Status remove(Cursor& c, const char* text);
 nebula::Status remove_tree(Cursor& c, const char* text, u32* removed);
 nebula::Status rename(Cursor& c, const char* from, const char* to, u32 flags);
+nebula::Status set_time(Cursor& c, const char* text, u64 mtime_ms);
 nebula::Status copy_file(Cursor& c, const char* from, const char* to);
 nebula::Status copy_tree(Cursor& c, const char* from, const char* to, u32* copied);
 

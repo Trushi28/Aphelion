@@ -31,6 +31,10 @@ void _exit(int);
 typedef unsigned long pthread_t;
 int pthread_create(pthread_t*, const void*, void* (*)(void*), void*);
 int pthread_join(pthread_t, void**);
+union pthread_attr_t { char bytes[56]; long align; };
+int pthread_attr_init(pthread_attr_t*);
+int pthread_attr_setstacksize(pthread_attr_t*, unsigned long);
+int pthread_attr_destroy(pthread_attr_t*);
 }
 
 static u8* g_disk;
@@ -64,8 +68,9 @@ bool flush() { return true; }
 
 namespace orbital {
 void yield() { sched_yield(); }
-void yield_contended() { sched_yield(); }
-u64 self_token() { static thread_local char tag; return reinterpret_cast<u64>(&tag); }
+void mutex_wait(const u64*, u64) { sched_yield(); }
+void mutex_wake(const u64*) {}
+u64 self_token() { static thread_local u64 tag; return reinterpret_cast<u64>(&tag); }
 }
 
 namespace universe {
@@ -116,7 +121,7 @@ u32 read(u64& seq, char* out, u32 max) {
 }
 namespace orbital {
 
-bool WaitQueue::wait_until_for(bool (*ready)(void*), void* arg, u64 timeout_ms) {
+bool WaitQueue::wait_until_for(bool (*ready)(void*), void* arg, u64 timeout_ms, const void*) {
     u64 start = host_ms();
     for (;;) {
         if (ready(arg)) return true;
@@ -669,9 +674,19 @@ static void ops_data(const char* realm, Domain& d, Lens root) {
     CHECK(lens::resize(d, rw, 5).ok() && lens::sync(d, rw).ok(), "and back");
     CHECK(content_is(P("readme.txt"), "hello"), "resize written back");
     CHECK(lens::write(d, rw, 0, lens::ConstBytes()).ok(), "zero-length write is fine");
-    CHECK_L(lens::write(d, rw, nebula::MAX_FILE_BYTES, txt("x")), Status::TooLarge, "write beyond 16 MiB");
-    CHECK_L(lens::resize(d, rw, nebula::MAX_FILE_BYTES + 1), Status::TooLarge, "resize beyond 16 MiB");
+    u64 changed = lens::stat(d, rw).value().mtime_ms;
+    CHECK(lens::sync(d, rw).ok() && lens::stat(d, rw).value().mtime_ms == changed, "a sync with nothing new leaves the modification time alone");
+    CHECK(lens::resize(d, rw, 5).ok() && lens::sync(d, rw).ok() && lens::stat(d, rw).value().mtime_ms > changed && content_is(P("readme.txt"), "hello"), "a resize to the same size counts as a change");
+    CHECK_L(lens::write(d, rw, nebula::MAX_FILE_BYTES, txt("x")), Status::TooLarge, "write beyond 32 MiB");
+    CHECK_L(lens::resize(d, rw, nebula::MAX_FILE_BYTES + 1), Status::TooLarge, "resize beyond 32 MiB");
     CHECK(lens::sync(d, rw).ok() && lens::sync(d, rw).ok(), "sync twice");
+    CHECK(lens::set_time(d, rw, 111).ok() && lens::time_of(d, rw).value() == 111 && lens::stat(d, rw).value().mtime_ms != 111, "a time set on an open file waits with its data");
+    CHECK(lens::sync(d, rw).ok() && lens::stat(d, rw).value().mtime_ms == 111 && lens::time_of(d, rw).value() == 111 && content_is(P("readme.txt"), "hello"), "a sync stores it");
+    CHECK(lens::set_time(d, rw, 222).ok() && lens::write(d, rw, 0, txt("h")).ok() && lens::sync(d, rw).ok() && lens::stat(d, rw).value().mtime_ms != 222, "a write after it wins");
+    CHECK(lens::write(d, rw, 0, txt("h")).ok() && lens::set_time(d, rw, 333).ok() && lens::sync(d, rw).ok() && lens::stat(d, rw).value().mtime_ms == 333, "a write before it does not");
+    Lens blind = must_open(d, root, "readme.txt", Right::Read);
+    CHECK_L(lens::set_time(d, blind, 5), Status::Denied, "a time needs the write right");
+    CHECK(lens::close(d, blind).ok(), "close the reader");
 
     Lens rw2 = must_open(d, root, "readme.txt", Right::Write);
     CHECK_L(lens::write(d, rw2, 0, txt("x")), Status::Busy, "second writer on the same file");
@@ -828,7 +843,16 @@ static void ops_dirs(const char* realm, Domain& d, Lens root) {
     Lens busy = must_open(d, root, "readme.txt", Right::Write);
     CHECK(lens::write(d, busy, 0, txt("h")).ok(), "claim the writer slot");
     CHECK_L(lens::unlink(d, root, "readme.txt"), Status::Busy, "unlink a file that is being written");
-    CHECK_L(lens::rename(d, root, "readme.txt", root, "moved.txt"), Status::Busy, "rename a file that is being written");
+    CHECK_L(lens::rename(d, root, "readme.txt", root, "moved.txt", false, true), Status::Busy, "a rename that asks for a file nobody writes is refused");
+    CHECK(lens::rename(d, root, "readme.txt", root, "moved.txt").ok() && !present(P("readme.txt")) && present(P("moved.txt")), "a file that is being written can be renamed");
+    CHECK(lens::write(d, busy, 0, txt("j")).ok() && lens::sync(d, busy).ok() && content_is(P("moved.txt"), "jello lens"), "and its writer goes on writing to it under the new name");
+    put(P("target.txt"), "target");
+    Lens held = must_open(d, root, "target.txt", Right::Write);
+    CHECK(lens::write(d, held, 0, txt("T")).ok(), "claim another");
+    CHECK_L(lens::rename(d, root, "moved.txt", root, "target.txt", true), Status::Busy, "a file that is being written is not replaced by a rename");
+    lens::close(d, held);
+    CHECK(content_is(P("target.txt"), "Target") && lens::unlink(d, root, "target.txt").ok(), "it kept its data");
+    CHECK(lens::rename(d, root, "moved.txt", root, "readme.txt").ok(), "and the renamed file goes back");
     CHECK_L(lens::remove_tree(d, root, "readme.txt"), Status::Busy, "remove_tree on a busy file");
     lens::close(d, busy);
     CHECK(lens::unlink(d, root, "readme.txt").ok(), "after close it can go");
@@ -1824,6 +1848,22 @@ static void test_pipes() {
     while (lens::read(*d, rd, 0, lens::Bytes(got, sizeof(got))).ok() && false) {}
     lens::close_all(*d);
 
+    {
+        Lens pr, pw;
+        u8 seen[8] = {};
+        CHECK(lens::make_pipe(*d, 64, &pr, &pw).ok(), "a pipe to peek into");
+        CHECK_L(lens::read(*d, pr, lens::PEEK, lens::Bytes(seen, 8)), Status::NotReady, "peeking into an empty pipe");
+        u8 filler[60] = {};
+        CHECK(lens::write(*d, pw, 0, lens::ConstBytes(filler, 60)).ok() && lens::read(*d, pr, 0, lens::Bytes(filler, 60)).ok(), "move the pipe's ends along");
+        CHECK(lens::write(*d, pw, 0, txt("abcdefgh")).ok(), "eight bytes across the wrap");
+        CHECK(lens::read(*d, pr, lens::PEEK | 3, lens::Bytes(seen, 2)).value() == 2 && seen[0] == 'd' && seen[1] == 'e', "peeking skips and stops where asked");
+        CHECK(lens::read(*d, pr, lens::PEEK | 6, lens::Bytes(seen, 8)).value() == 2 && seen[0] == 'g' && seen[1] == 'h', "peeking stops at the end");
+        CHECK_L(lens::read(*d, pr, lens::PEEK | 8, lens::Bytes(seen, 8)), Status::NotReady, "nothing past the end to peek at");
+        CHECK_L(lens::read(*d, pr, ~0ull, lens::Bytes(seen, 8)), Status::NotReady, "an absurd skip is only empty");
+        CHECK(lens::read(*d, pr, 0, lens::Bytes(seen, 8)).value() == 8 && seen[0] == 'a' && seen[7] == 'h', "peeking took nothing");
+        CHECK(lens::close(*d, pw).ok() && lens::read(*d, pr, lens::PEEK, lens::Bytes(seen, 8)).value() == 0, "peeking at the end of a closed pipe");
+        (void)lens::close(*d, pr);
+    }
     CHECK(lens::make_pipe(*d, 1, &rd, &wr).ok(), "tiny pipe");
     CHECK(lens::write(*d, wr, 0, lens::ConstBytes(big, 200)).value() == 64, "smallest pipe holds 64 bytes");
     lens::close_all(*d);
@@ -1975,6 +2015,207 @@ static void test_pipe_shared_ends() {
     free(g_rig.doms[1]);
 }
 
+static lens::Readiness cord_ready(Domain& d, Lens l) {
+    lens::Wait w{ l, Ready::Readable | Ready::Writable, {} };
+    (void)lens::await(d, &w, 1, 0);
+    return w.got;
+}
+
+extern "C" usize __sanitizer_get_current_allocated_bytes();
+
+static void test_cords() {
+    Domain* d = new_domain();
+    Lens a, b;
+    u8 got[64];
+    const auto rd = [&](Lens l, usize n) { return lens::read(*d, l, 0, lens::Bytes(got, n)); };
+
+    CHECK(lens::make_cord(*d, 64, 0, &a, &b).ok() && lens::live_count(*d) == 2, "a cord has two ends");
+    CHECK(cord_ready(*d, a) == Ready::Writable && cord_ready(*d, b) == Ready::Writable, "a new cord can be written from both sides");
+    CHECK_L(rd(a, 4), Status::NotReady, "nothing to read yet");
+    CHECK(lens::write(*d, a, 0, txt("to b")).ok() && lens::write(*d, b, 0, txt("to a!")).ok(), "both ends write");
+    CHECK(lens::waiting_in(*d, a).value() == 5 && lens::waiting_in(*d, b).value() == 4, "each end counts what waits for it");
+    CHECK(lens::read(*d, b, lens::PEEK | 3, lens::Bytes(got, 9)).value() == 1 && got[0] == 'b', "looking ahead");
+    CHECK(read_exact(*d, b, "to b") && read_exact(*d, a, "to a!"), "each end reads what the other wrote");
+    CHECK(lens::finish_cord(*d, a, false).ok(), "one end has said everything");
+    CHECK_L(lens::write(*d, a, 0, txt("x")), Status::Closed, "and cannot write any more");
+    CHECK(rd(b, 4).ok() && rd(b, 4).value() == 0, "the other end reads the end");
+    CHECK(cord_ready(*d, b) == (Ready::Readable | Ready::Writable), "half finished is not hung up");
+    CHECK(lens::write(*d, b, 0, txt("still")).ok() && lens::finish_cord(*d, b, false).ok(), "the other direction still works");
+    CHECK(cord_ready(*d, a) == (Ready::Readable | Ready::Hangup) && cord_ready(*d, b) == (Ready::Readable | Ready::Hangup), "both finished is hung up");
+    CHECK(read_exact(*d, a, "still") && rd(a, 4).value() == 0, "what was said last is still there");
+    lens::close_all(*d);
+
+    CHECK(lens::make_cord(*d, 64, 0, &a, &b).ok() && lens::write(*d, a, 0, txt("cut")).ok() && lens::close(*d, a).ok(), "an end is dropped in the middle");
+    CHECK(read_exact(*d, b, "cut"), "what arrived can be read");
+    CHECK_L(rd(b, 4), Status::Closed, "then the break shows, which is not an end");
+    CHECK_L(lens::read(*d, b, lens::PEEK, lens::Bytes(got, 4)), Status::Closed, "also when looking ahead");
+    CHECK_L(lens::write(*d, b, 0, txt("x")), Status::Closed, "nobody is there to write to");
+    CHECK(cord_ready(*d, b) == (Ready::Readable | Ready::Hangup), "a broken cord wakes both kinds of waiter");
+    lens::close_all(*d);
+
+    CHECK(lens::make_cord(*d, 64, 0, &a, &b).ok() && lens::finish_cord(*d, a, false).ok() && lens::close(*d, a).ok(), "finished, then dropped");
+    CHECK(rd(b, 4).ok() && rd(b, 4).value() == 0, "is an end");
+    CHECK_L(lens::write(*d, b, 0, txt("x")), Status::Closed, "with nobody to write to");
+    lens::close_all(*d);
+
+    CHECK(lens::make_cord(*d, 64, lens::CORD_POLITE, &a, &b).ok() && lens::write(*d, a, 0, txt("bye")).ok() && lens::close(*d, a).ok(), "a polite cord");
+    CHECK(read_exact(*d, b, "bye") && rd(b, 4).ok() && rd(b, 4).value() == 0, "ends when an end is dropped");
+    CHECK(lens::fate_of(*d, b).value() == lens::STREAM_ENDED, "and that is an end and no break");
+    lens::close_all(*d);
+
+    CHECK(lens::make_cord(*d, 64, lens::CORD_POLITE, &a, &b).ok() && lens::write(*d, b, 0, txt("listen")).ok() && lens::write(*d, a, 0, txt("bye")).ok() && lens::close(*d, a).ok(), "a polite end that leaves without having heard everything");
+    CHECK(read_exact(*d, b, "bye") && lens::fate_of(*d, b).value() == lens::STREAM_BROKEN, "breaks the cord");
+    CHECK_L(rd(b, 4), Status::Closed, "which the other side is told");
+    lens::close_all(*d);
+
+    CHECK(lens::make_cord(*d, 64, lens::CORD_POLITE, &a, &b).ok() && lens::write(*d, a, 0, txt("bye")).ok() && lens::finish_cord(*d, a, true).ok(), "a polite cord broken on purpose");
+    CHECK(read_exact(*d, b, "bye"), "keeps what arrived");
+    CHECK_L(rd(b, 4), Status::Closed, "and shows the break there");
+    CHECK_L(rd(a, 4), Status::Closed, "and on its own side");
+    CHECK(lens::close(*d, a).ok(), "then dropped");
+    CHECK_L(rd(b, 4), Status::Closed, "and stays broken, however polite the end was");
+    lens::close_all(*d);
+
+    CHECK(lens::make_cord(*d, 64, lens::CORD_POLITE, &a, &b).ok() && lens::close(*d, b).ok(), "politeness of the first end");
+    CHECK_L(rd(a, 4), Status::Closed, "says nothing about the second");
+    lens::close_all(*d);
+    CHECK(lens::make_cord(*d, 64, lens::CORD_OTHER_POLITE, &a, &b).ok() && lens::close(*d, b).ok() && rd(a, 4).ok(), "a polite second end");
+    lens::close_all(*d);
+    CHECK(lens::make_cord(*d, 64, lens::CORD_OTHER_POLITE, &a, &b).ok() && lens::close(*d, a).ok(), "politeness of the second end");
+    CHECK_L(rd(b, 4), Status::Closed, "says nothing about the first");
+    lens::close_all(*d);
+
+    u8 fill[128] = {};
+    CHECK(lens::make_cord(*d, 64, lens::CORD_WHOLE, &a, &b).ok(), "a cord of whole messages");
+    CHECK_L(lens::write(*d, a, 0, lens::ConstBytes(fill, 33)), Status::TooLarge, "more than half its size never fits");
+    CHECK(lens::write(*d, a, 0, lens::ConstBytes(fill, 32)).value() == 32 && cord_ready(*d, a) == Ready::Writable, "half its size fits, and once more");
+    CHECK(lens::write(*d, a, 0, lens::ConstBytes(fill, 20)).value() == 20, "a smaller one too");
+    CHECK(!cord_ready(*d, a).any(), "not writable while the longest message has no room");
+    CHECK_L(lens::write(*d, a, 0, lens::ConstBytes(fill, 13)), Status::NotReady, "thirteen bytes do not fit in twelve");
+    CHECK(lens::waiting_in(*d, b).value() == 52, "and nothing of them went in");
+    CHECK(lens::write(*d, a, 0, lens::ConstBytes(fill, 12)).value() == 12, "twelve do");
+    lens::close_all(*d);
+
+    CHECK(lens::make_cord(*d, 64, 0, &a, &b).ok(), "rights");
+    Lens looks = lens::narrow(*d, a, Right::Read).value();
+    CHECK_L(lens::write(*d, looks, 0, txt("x")), Status::Denied, "a reading copy cannot write");
+    CHECK_L(lens::finish_cord(*d, looks, false), Status::Denied, "nor finish");
+    CHECK_L(lens::finish_cord(*d, looks, true), Status::Denied, "nor break");
+    CHECK(lens::close(*d, a).ok(), "the first copy goes");
+    CHECK_L(rd(b, 4), Status::NotReady, "a copy keeps the end alive");
+    CHECK(lens::close(*d, looks).ok(), "the last copy goes");
+    CHECK_L(rd(b, 4), Status::Closed, "now it is gone");
+    lens::close_all(*d);
+    Lens pr, pw;
+    CHECK(lens::make_pipe(*d, 64, &pr, &pw).ok(), "a pipe");
+    CHECK_L(lens::finish_cord(*d, pw, false), Status::Unsupported, "is not a cord");
+    CHECK_L(lens::finish_cord(*d, Lens(0x100000001ull), false), Status::StaleLens, "nor is a stale handle");
+    lens::close_all(*d);
+    CHECK_L(lens::finish_cord(*d, Lens(), false), Status::BadLens, "nor is nothing");
+
+    Lens many[lens::MAX_LENSES];
+    for (u32 i = 0; i < lens::MAX_LENSES - 1; ++i) many[i] = must_mint(*d, "ram:/", Right::Read);
+    CHECK_L(lens::make_cord(*d, 64, 0, &a, &b), Status::TableFull, "a cord needs two free slots");
+    CHECK(a.is_null() && b.is_null() && lens::live_count(*d) == lens::MAX_LENSES - 1, "and takes none");
+    lens::close_all(*d);
+
+    u32 seed = 0x1234567;
+    const auto next = [&](u32 below) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed % below; };
+    for (u32 flags = 0; flags <= lens::CORD_FLAGS; ++flags) {
+        CHECK(lens::make_cord(*d, 128, flags, &a, &b).ok(), "a cord to compare with a model");
+        const Lens end[2] = { a, b };
+        u64 sent[2] = {}, received[2] = {};
+        bool good = true;
+        for (u32 i = 0; i < 60000; ++i) {
+            const u32 side = next(2), n = 1 + next(80);
+            u8 data[80];
+            const u64 held = sent[side ^ 1] - received[side ^ 1], room = 128 - (sent[side] - received[side]);
+            if (next(2)) {
+                for (u32 k = 0; k < n; ++k) data[k] = static_cast<u8>((sent[side] + k) * 7 + side);
+                auto r = lens::write(*d, end[side], 0, lens::ConstBytes(data, n));
+                const bool whole = (flags & lens::CORD_WHOLE) != 0;
+                if (whole && n > 64) good = good && r.status() == Status::TooLarge;
+                else if (room == 0 || (whole && room < n)) good = good && r.status() == Status::NotReady;
+                else good = good && r.ok() && r.value() == (n < room ? n : room);
+                if (r.ok()) sent[side] += r.value();
+            } else {
+                auto r = lens::read(*d, end[side], 0, lens::Bytes(data, n));
+                if (!held) good = good && r.status() == Status::NotReady;
+                else good = good && r.ok() && r.value() == (n < held ? n : held);
+                for (usize k = 0; r.ok() && k < r.value(); ++k) good = good && data[k] == static_cast<u8>((received[side ^ 1] + k) * 7 + (side ^ 1));
+                if (r.ok()) received[side ^ 1] += r.value();
+            }
+        }
+        CHECK(good && sent[0] > 100000 && sent[1] > 100000, "60,000 random steps agree with the model in both directions");
+        lens::close_all(*d);
+    }
+
+    struct Rope {
+        Domain* d;
+        Lens end;
+        u8 mark;
+        bool good;
+    };
+    CHECK(lens::make_cord(*d, 256, 0, &a, &b).ok(), "a cord between threads");
+    Domain* other = new_domain();
+    Lens far = lens::delegate(*d, b, *other, Right::Read | Right::Write).value();
+    CHECK(lens::close(*d, b).ok(), "one end moves to another table");
+    Rope ropes[2] = { { d, a, 0, true }, { other, far, 1, true } };
+    const auto talk = [](void* p) -> void* {
+        constexpr u32 TOTAL = 400000;
+        Rope& r = *static_cast<Rope*>(p);
+        u32 out = 0, in = 0;
+        u8 chunk[97];
+        bool ended = false;
+        while (!ended) {
+            if (out < TOTAL) {
+                const u32 n = TOTAL - out < 61 ? TOTAL - out : 61;
+                for (u32 i = 0; i < n; ++i) chunk[i] = static_cast<u8>((out + i) * 5 + r.mark);
+                auto w = lens::write(*r.d, r.end, 0, lens::ConstBytes(chunk, n));
+                if (w.ok()) out += static_cast<u32>(w.value());
+                else if (w.status() != Status::NotReady) { r.good = false; break; }
+                if (out == TOTAL) (void)lens::finish_cord(*r.d, r.end, false);
+            }
+            auto g = lens::read(*r.d, r.end, 0, lens::Bytes(chunk, sizeof(chunk)));
+            if (g.ok()) {
+                ended = g.value() == 0;
+                for (usize i = 0; i < g.value(); ++i) r.good = r.good && chunk[i] == static_cast<u8>((in + i) * 5 + (r.mark ^ 1));
+                in += static_cast<u32>(g.value());
+            } else if (g.status() != Status::NotReady) { r.good = false; break; }
+            else sched_yield();
+        }
+        while (out < TOTAL && r.good) {
+            const u32 n = TOTAL - out < 61 ? TOTAL - out : 61;
+            for (u32 i = 0; i < n; ++i) chunk[i] = static_cast<u8>((out + i) * 5 + r.mark);
+            auto w = lens::write(*r.d, r.end, 0, lens::ConstBytes(chunk, n));
+            if (w.ok()) out += static_cast<u32>(w.value());
+            else if (w.status() != Status::NotReady) r.good = false;
+            else sched_yield();
+            if (out == TOTAL) (void)lens::finish_cord(*r.d, r.end, false);
+        }
+        r.good = r.good && in == TOTAL;
+        return nullptr;
+    };
+    pthread_t one, two;
+    pthread_create(&one, nullptr, talk, &ropes[0]);
+    pthread_create(&two, nullptr, talk, &ropes[1]);
+    pthread_join(one, nullptr);
+    pthread_join(two, nullptr);
+    CHECK(ropes[0].good && ropes[1].good, "two threads talk over a cord both ways at once and every byte arrives in order");
+    lens::close_all(*d);
+    const usize held = __sanitizer_get_current_allocated_bytes();
+    bool made = true;
+    for (u32 i = 0; i < 50; ++i) {
+        made = made && lens::make_cord(*d, 4096, i % 8, &a, &b).ok() && lens::write(*d, a, 0, txt("left")).ok() && lens::close(*d, i % 2 ? a : b).ok();
+        lens::close_all(*d);
+    }
+    CHECK(made && __sanitizer_get_current_allocated_bytes() == held, "nothing of fifty cords stays behind");
+    lens::close_all(*other);
+    free(other);
+    lens::close_all(*d);
+    free(d);
+}
+
 static orbital::Mutex g_owner_probe;
 
 static void test_mutex_ownership() {
@@ -2087,9 +2328,9 @@ static void test_console_stream_and_await() {
     CHECK_L(lens::await(*d, filew, 1, 0), Status::Unsupported, "readiness is for streams, not files");
     CHECK_L(lens::await(*d, nullptr, 1, 0), Status::InvalidPath, "no waits");
     CHECK_L(lens::await(*d, bad, 0, 0), Status::InvalidPath, "zero waits");
-    lens::Wait many[33];
+    lens::Wait many[lens::MAX_WAITS + 1];
     for (auto& m : many) m = lens::Wait{wr, Ready::Writable, {}};
-    CHECK_L(lens::await(*d, many, 33, 0), Status::InvalidPath, "too many waits");
+    CHECK_L(lens::await(*d, many, lens::MAX_WAITS + 1, 0), Status::InvalidPath, "too many waits");
 
     FakeConsole con2;
     Lens c2 = lens::mint_stream(*d, &con2, Right::Read | Right::Write).value();
@@ -2513,6 +2754,70 @@ static void test_channel_close_semantics() {
     CHECK(g_heap_live == before, "no leak from a discarded queue");
 }
 
+static u32 build_channel_chain(lens::Table& t, u32 depth, Lens* outer) {
+    Lens held;
+    u32 made = 0;
+    for (; made < depth; ++made) {
+        Lens a, b;
+        if (!lens::channel::create(t, &a, &b).ok()) break;
+        if (made && !lens::channel::send(t, a, lens::ConstBytes(nullptr, 0), &held, 1).ok()) break;
+        (void)lens::close(t.domain, a);
+        held = b;
+    }
+    *outer = held;
+    return made;
+}
+
+struct ChainClose {
+    lens::Table* table;
+    Lens outer;
+    bool closed;
+};
+
+static void* close_chain(void* p) {
+    ChainClose* c = static_cast<ChainClose*>(p);
+    c->closed = lens::close(c->table->domain, c->outer).ok();
+    return nullptr;
+}
+
+static void test_channel_nesting() {
+    lens::test_unseal();
+    long before = g_heap_live;
+    CHECK(lens::channel::live_channels() == 0, "no channel is alive before the nesting test");
+    lens::Table* t = new_table();
+    ChainClose job{ t, Lens(), false };
+    u32 depth = build_channel_chain(*t, lens::channel::MAX_CHANNELS, &job.outer);
+    CHECK(depth == lens::channel::MAX_CHANNELS && lens::channel::live_channels() == depth, "ends can be nested until the channel limit");
+    Lens x, y;
+    CHECK_L(lens::channel::create(*t, &x, &y), Status::NoMemory, "one channel past the limit is refused");
+    CHECK(x.is_null() && y.is_null() && lens::live_count(t->domain) == 1, "the refused create leaves no handle");
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 128 * 1024);
+    pthread_t closer;
+    CHECK(pthread_create(&closer, &attr, &close_chain, &job) == 0, "a thread with a 128 KiB stack closes the outermost end");
+    pthread_join(closer, nullptr);
+    pthread_attr_destroy(&attr);
+    CHECK(job.closed && lens::channel::live_channels() == 0, "closing the outermost end frees the whole chain without recursing");
+
+    Lens hub, far;
+    CHECK(lens::channel::create(*t, &hub, &far).ok(), "a channel to hold a wide tree");
+    for (u32 i = 0; i < lens::channel::QUEUE_DEPTH; ++i) {
+        Lens ends[lens::channel::MAX_HANDLES];
+        for (u32 k = 0; k < lens::channel::MAX_HANDLES; ++k) {
+            Lens a;
+            CHECK(lens::channel::create(*t, &a, &ends[k]).ok(), "a leaf channel");
+            CHECK(chan_send(*t, a, "leaf").ok(), "a message waits in the leaf");
+            (void)lens::close(t->domain, a);
+        }
+        CHECK(lens::channel::send(*t, hub, txt("branch"), ends, lens::channel::MAX_HANDLES).ok(), "a full message of leaves rides");
+    }
+    CHECK(lens::close(t->domain, far).ok() && lens::channel::live_channels() == 1, "closing the receiver frees every leaf");
+    drop_table(t);
+    CHECK(lens::channel::live_channels() == 0, "every channel is gone");
+    CHECK(g_heap_live == before, "no leak from nested channels");
+}
+
 static bool cancel_always(void*) { return true; }
 static int g_cancel_flag = 0;
 static bool cancel_flag(void*) { return __atomic_load_n(&g_cancel_flag, __ATOMIC_ACQUIRE) != 0; }
@@ -2655,10 +2960,83 @@ static void test_channel_stress() {
     CHECK(g_heap_live == before, "after four racing senders nothing leaks");
 }
 
+static void test_shared_files() {
+    lens::test_unseal();
+    Domain* d = new_domain();
+    Domain* other = new_domain();
+    Lens root = must_mint(*d, "ram:/", ALL);
+    char buf[64];
+    auto file = [&](const char* name) {
+        CHECK(lens::put(*d, root, name, txt("start")).ok(), "a file to share");
+        return must_open(*d, root, name, Right::Read | Right::Write | Right::Append | Right::Delegate);
+    };
+
+    Lens a = file("shared1");
+    Lens b = lens::narrow(*d, a, ALL).value();
+    CHECK(lens::write(*d, a, 0, txt("S")).ok() && read_text(*d, b, 0, buf, sizeof(buf)) && same(buf, "Start"), "a duplicate sees a write that is not in the realm yet");
+    CHECK(lens::append(*d, b, txt(" two")).ok() && lens::append(*d, a, txt(" three")).ok() && lens::size(*d, b).value() == 15, "both duplicates write, one after the other");
+    CHECK(content_is("ram:/shared1", "start"), "nothing is written back while both are open");
+    CHECK_L(lens::write(*d, must_open(*d, root, "shared1", Right::Write), 0, txt("x")), Status::Busy, "a separate open is still a second writer");
+    CHECK(lens::close(*d, a).ok() && content_is("ram:/shared1", "Start two three"), "closing one writer writes back what both wrote");
+    CHECK_L(lens::write(*d, must_open(*d, root, "shared1", Right::Write), 0, txt("x")), Status::Busy, "and the one that stays still holds the file");
+    CHECK(lens::write(*d, b, 0, txt("X")).ok() && lens::close(*d, b).ok() && content_is("ram:/shared1", "Xtart two three"), "the other goes on and writes back at its own close");
+    CHECK(lens::write(*d, must_open(*d, root, "shared1", Right::Write), 0, txt("Y")).ok(), "and then the file is free for another writer");
+
+    Lens w = file("shared2");
+    Lens r = lens::narrow(*d, w, Right::Read).value();
+    CHECK(read_text(*d, r, 0, buf, sizeof(buf)) && same(buf, "start") && lens::write(*d, w, 0, txt("Q")).ok() && read_text(*d, r, 0, buf, sizeof(buf)) && same(buf, "Qtart"), "a read-only duplicate that read first follows the writer");
+    CHECK_L(lens::write(*d, r, 0, txt("x")), Status::Denied, "but cannot write");
+    CHECK(lens::close(*d, w).ok() && content_is("ram:/shared2", "Qtart"), "the last writer writes back although a reader stays");
+    Lens next = must_open(*d, root, "shared2", Right::Write);
+    CHECK(lens::write(*d, next, 0, txt("R")).ok() && lens::close(*d, next).ok() && read_text(*d, r, 0, buf, sizeof(buf)) && same(buf, "Rtart"), "and the reader does not keep the next writer out or miss what it wrote");
+
+    Lens near = file("shared3");
+    Lens far = lens::delegate(*d, near, *other, Right::Read | Right::Append).value();
+    CHECK(lens::append(*other, far, txt("+far")).ok() && lens::append(*d, near, txt("+near")).ok() && lens::append(*other, far, txt("+far")).ok(), "two domains append to one open file");
+    lens::close_all(*other);
+    CHECK(content_is("ram:/shared3", "start+far+near+far") && lens::append(*d, near, txt("!")).ok() && lens::close(*d, near).ok() && content_is("ram:/shared3", "start+far+near+far!"), "a domain that goes away writes back and leaves the file to the first");
+
+    Lens kept = file("shared4");
+    Lens sent = lens::narrow(*d, kept, ALL).value();
+    lens::Parcel parcel{};
+    CHECK(lens::write(*d, kept, 0, txt("M")).ok() && lens::detach(*d, sent, Right::Read | Right::Write, &parcel).ok(), "a duplicate is moved while the file is being written");
+    CHECK(content_is("ram:/shared4", "start"), "a move that leaves writers behind does not write back early");
+    Lens arrived = lens::attach(*other, parcel).value();
+    CHECK(read_text(*other, arrived, 0, buf, sizeof(buf)) && same(buf, "Mtart") && lens::write(*other, arrived, 1, txt("O")).ok() && read_text(*d, kept, 0, buf, sizeof(buf)) && same(buf, "MOart"), "it arrives as the same open file");
+    CHECK(lens::close(*d, kept).ok() && lens::write(*other, arrived, 2, txt("V")).ok() && lens::close(*other, arrived).ok() && content_is("ram:/shared4", "MOVrt"), "and outlives the one it was made from");
+
+    Lens last = file("shared5");
+    Lens weak = lens::narrow(*d, last, ALL).value();
+    CHECK(lens::write(*d, last, 0, txt("1")).ok() && lens::close(*d, last).ok() && lens::write(*d, weak, 1, txt("2")).ok() && lens::detach(*d, weak, Right::Read, &parcel).ok(), "the last writer gives up writing as it moves");
+    CHECK(content_is("ram:/shared5", "12art") && lens::write(*d, must_open(*d, root, "shared5", Right::Write), 0, txt("3")).ok(), "so its bytes are written back and the file is free");
+    lens::discard(parcel);
+
+    Lens lost = file("shared6");
+    Lens gone = lens::narrow(*d, lost, ALL).value();
+    CHECK(lens::write(*d, lost, 0, txt("L")).ok() && lens::detach(*d, gone, Right::Read | Right::Write, &parcel).ok() && lens::close(*d, lost).ok(), "a moved writer that nobody receives");
+    lens::discard(parcel);
+    CHECK(content_is("ram:/shared6", "Ltart") && lens::write(*d, must_open(*d, root, "shared6", Right::Write), 0, txt("K")).ok(), "does not hold the file");
+    Lens stays = file("shared7");
+    Lens fades = lens::narrow(*d, stays, ALL).value();
+    CHECK(lens::write(*d, stays, 0, txt("F")).ok() && lens::detach(*d, fades, Right::Read, &parcel).ok() && lens::write(*d, stays, 1, txt("G")).ok() && lens::close(*d, stays).ok(), "one of two writers gives up writing as it moves, and the other closes");
+    CHECK(content_is("ram:/shared7", "FGart") && lens::write(*d, must_open(*d, root, "shared7", Right::Write), 0, txt("H")).ok(), "the reader that is still on its way does not hold the file");
+    lens::discard(parcel);
+
+    lens::close_all(*d);
+    root = must_mint(*d, "ram:/", ALL);
+    const char* const names[] = { "shared1", "shared2", "shared3", "shared4", "shared5", "shared6", "shared7" };
+    for (const char* name : names) CHECK(lens::unlink(*d, root, name).ok(), "the shared files are removed");
+    lens::close_all(*d);
+    lens::close_all(*other);
+    free(d);
+    free(other);
+}
+
 int main() {
     g_sectors = 131072;
     g_disk = static_cast<u8*>(calloc(g_sectors, 512));
     stellar::init(0);
+    stellar::set_clock(&clock::now_ms);
     CHECK(stellar::format(g_sectors), "format");
     nebula::disk_set_mounted(true);
     CHECK(nebula::register_realm(nebula::ram_realm()), "register ram");
@@ -2680,6 +3058,7 @@ int main() {
     test_rights_flow();
     printf("-- delegate\n");
     test_delegate();
+    test_shared_files();
     printf("-- stale lenses and table limits\n");
     test_stale();
     test_table_limits();
@@ -2700,6 +3079,7 @@ int main() {
     printf("-- pipes and streams\n");
     test_pipes();
     test_pipe_shared_ends();
+    test_cords();
     test_mutex_ownership();
     test_console_stream_and_await();
     printf("-- channels\n");
@@ -2707,6 +3087,7 @@ int main() {
     test_channel_handles();
     test_channel_across_tables();
     test_channel_close_semantics();
+    test_channel_nesting();
     test_channel_blocking();
     test_channel_stress();
     printf("-- cursor\n");

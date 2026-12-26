@@ -26,6 +26,8 @@ i64 sys_handle_info(idt::Frame* f) {
             if (type == lens::channel::STREAM_TYPE) subtype = handleabi::SUBTYPE_CHANNEL;
             else if (type == memobj::STREAM_TYPE) subtype = handleabi::SUBTYPE_MEMOBJ;
             else if (type == PROCESS_STREAM_TYPE) subtype = handleabi::SUBTYPE_PROCESS;
+            else if (type == LISTING_STREAM_TYPE) subtype = handleabi::SUBTYPE_LISTING;
+            else if (type == lens::CORD_TYPE) subtype = handleabi::SUBTYPE_CORD;
         }
     }
     return static_cast<i64>(handleabi::info_pack(r.value().bits, static_cast<u8>(k.value()), static_cast<u8>(subtype)));

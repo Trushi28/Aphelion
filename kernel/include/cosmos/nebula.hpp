@@ -7,7 +7,7 @@ namespace nebula {
 constexpr u32 NAME_BYTES = path::NAME_MAX;
 constexpr u32 MAX_REALMS = 8;
 constexpr u32 MAX_HANDLES = 16;
-constexpr u64 MAX_FILE_BYTES = 16ull << 20;
+constexpr u64 MAX_FILE_BYTES = 32ull << 20;
 constexpr u32 MAX_LIST_ENTRIES = 65536;
 constexpr u32 MAX_TREE_DEPTH = 16;
 constexpr u64 DYNAMIC_SLACK = 4096;
@@ -77,6 +77,8 @@ public:
     virtual Status make_dir(Node dir, const char* name, Node* out) = 0;
     virtual Status remove(Node dir, const char* name) = 0;
     virtual Status rename(Node from_dir, const char* from, Node to_dir, const char* to, bool replace) = 0;
+    virtual Status set_time(Node, u64) { return Status::Unsupported; }
+    virtual Status link(Node, const char*, Node) { return Status::Unsupported; }
     virtual bool transactional() const { return false; }
     virtual bool txn_begin() { return false; }
     virtual void txn_commit() {}
@@ -110,6 +112,8 @@ struct OpenFile {
     u64 capacity;
     bool dirty;
     bool ranged;
+    bool stamped;
+    u64 stamp;
     u64 version;
 };
 
@@ -179,6 +183,7 @@ Status remove_tree(Session& s, const char* text, u32* removed);
 constexpr u32 RENAME_REPLACE = 1u << 0;
 Status rename(Session& s, const char* from, const char* to, u32 flags);
 Status copy_file(Session& s, const char* from, const char* to);
+Status link(Session& s, const char* from, const char* to);
 Status copy_tree(Session& s, const char* from, const char* to, u32* copied);
 
 bool node_busy(Realm* realm, Node node);
@@ -187,6 +192,7 @@ Status file_read(OpenFile& f, u64 offset, void* buf, u64 length, u64* got);
 Status file_write(OpenFile& f, u64 offset, const void* data, u64 length);
 Status file_append(OpenFile& f, const void* data, u64 length);
 Status file_resize(OpenFile& f, u64 new_size);
+Status file_set_time(OpenFile& f, u64 mtime_ms);
 Status file_sync(OpenFile& f);
 Status file_close(OpenFile& f);
 Status list_node(Realm* realm, Node dir, Listing* out, bool with_info, bool sorted);

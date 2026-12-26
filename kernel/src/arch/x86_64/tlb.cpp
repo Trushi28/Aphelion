@@ -1,5 +1,6 @@
 #include <cosmos/tlb.hpp>
 #include <cosmos/apic.hpp>
+#include <cosmos/gdt.hpp>
 #include <cosmos/idt.hpp>
 #include <cosmos/cpu.hpp>
 #include <cosmos/serial.hpp>
@@ -37,16 +38,8 @@ static void flush_local(u64 addr, u64 bytes) {
     for (u64 a = start; a < end; a += PAGE) cpu::invlpg(a);
 }
 
-static u32 index_of(u32 apic_id) {
-    u32 n = __atomic_load_n(&g_registered, __ATOMIC_ACQUIRE);
-    for (u32 i = 0; i < n; ++i)
-        if (g_apic_id[i] == apic_id) return i;
-    return ~0u;
-}
-
 u32 core_index() {
-    if (!__atomic_load_n(&g_registered, __ATOMIC_ACQUIRE)) return ~0u;
-    return index_of(apic::id());
+    return gdt::local_slot_tag() - 1;
 }
 u64 online_mask() { return __atomic_load_n(&g_online, __ATOMIC_ACQUIRE); }
 
@@ -88,6 +81,11 @@ void init_core() {
         cpu::hang();
     }
     g_apic_id[slot] = id;
+    gdt::note_slot(slot);
+    if (!apic::id_is_true() || core_index() != slot) {
+        serial::writeln("[tlb] FATAL: a core's own record does not hold its APIC id");
+        cpu::hang();
+    }
     if (slot == 0) idt::set_handler(idt::VEC_TLB_SHOOTDOWN, &ipi_handler);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     cpu::write_cr3(cpu::read_cr3());
@@ -121,6 +119,16 @@ static void broadcast(u64 remote) {
             cpu::hang();
         }
     }
+}
+
+void signal(u64 core_mask, u8 vector) {
+    u64 flags = cpu::irq_save();
+    u32 me = core_index();
+    u64 remote = core_mask & online_mask();
+    if (me != ~0u) remote &= ~(1ull << me);
+    for (u32 i = 0; remote; ++i, remote >>= 1)
+        if (remote & 1) apic::send_ipi(g_apic_id[i], vector);
+    cpu::irq_restore(flags);
 }
 
 void flush(u64 core_mask, u64 addr, u64 bytes) {

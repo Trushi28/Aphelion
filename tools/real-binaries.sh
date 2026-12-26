@@ -73,8 +73,22 @@ expect "ninja -t targets all lists the targets of build.ninja" sh -c "'$HOST' --
 expect "ninja -t rules lists the rules" sh -c "'$HOST' --run '$WORK/ninja.exe' 'ninja.exe -t rules' --dlls '$WORK' 2>&1 | grep -q '^say'"
 expect "ninja -n plans the build by reading and statting files" sh -c "'$HOST' --run '$WORK/ninja.exe' 'ninja.exe -n' --dlls '$WORK' 2>&1 | grep -q '\[1/1\] echo hello'"
 expect "ninja -t commands prints the command line" sh -c "'$HOST' --run '$WORK/ninja.exe' 'ninja.exe -t commands' --dlls '$WORK' 2>&1 | grep -q 'echo hello'"
+
+PROJECT="$DEST/project"
+rm -rf "$PROJECT"
+"$ROOT/tools/pe-samples/ninja-project.sh" "$PROJECT"
+cp "$NINJA" "$PROJECT/ninja.exe"
+build() { "$HOST" --run "$PROJECT/ninja.exe" "ninja.exe $1" --dlls "$PROJECT" --work "$PROJECT" 2>&1; }
+says() { build "$1" > "$DEST/project.log" || true; grep -q "$2" "$DEST/project.log" && grep -q "exit status $3 " "$DEST/project.log"; }
 echo
-echo "known limit: a real build needs I/O completion ports, pipes and CreateProcess, which fail with ERROR_NOT_SUPPORTED:"
-run "" | sed -n '1,4p' || true
+echo "== building a project with the real ninja.exe"
+expect "nine commands run and the build succeeds" says "" '^\[9/9\] join.exe whole.txt @whole.txt.rsp' 0
+expect "the result holds the eight parts in order" sh -c "cat '$PROJECT'/p?.txt | cmp -s - '$PROJECT/whole.txt'"
+expect "a second run has nothing to do" says "" '^ninja: no work to do\.' 0
+expect "a command that fails is reported with its output and its exit code" says "broken" '^FAILED: \[code=3\] broken' 3
+sleep 1
+echo changed >> "$PROJECT/p3.txt"
+expect "after one part changes, two commands run" says "" '^\[2/2\] join.exe whole.txt' 0
+expect "and the result follows" sh -c "cat '$PROJECT'/p?.txt | cmp -s - '$PROJECT/whole.txt'"
 echo
 [ "$failures" -eq 0 ] && echo "all real-binary checks passed" || { echo "$failures real-binary check(s) failed"; exit 1; }

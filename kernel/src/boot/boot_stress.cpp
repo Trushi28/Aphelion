@@ -1,3 +1,5 @@
+#include <cosmos/hda.hpp>
+#include <cosmos/netcard.hpp>
 #include <cosmos/types.hpp>
 #include <cosmos/serial.hpp>
 #include <cosmos/framebuffer.hpp>
@@ -138,6 +140,11 @@ static void demo_worker(void* arg) {
     orbital::exit_current();
 }
 
+static volatile u32 g_suites_open = 0;
+static void suite_opened() { __atomic_add_fetch(&g_suites_open, 1u, __ATOMIC_SEQ_CST); }
+static void suite_closed() { __atomic_sub_fetch(&g_suites_open, 1u, __ATOMIC_SEQ_CST); }
+bool stress_done() { return __atomic_load_n(&g_suites_open, __ATOMIC_SEQ_CST) == 0; }
+
 constexpr u64 FS_STRESS_WORKERS = 4;
 constexpr u64 FS_STRESS_FILES = 25;
 static bool g_fs_stress_enabled = false;
@@ -208,6 +215,7 @@ static void fs_stress_finish() {
     serial::printf("[smp-fs] %lu workers created %lu files in one directory, moved each to a second directory and back, contended on one file, then verified and removed them: %u error(s)\n",
                     FS_STRESS_WORKERS, total, errors);
     serial::printf("[selftest] smp-fs: %s\n", errors == 0 ? "ok" : "MISMATCH");
+    suite_closed();
 }
 
 static void demo_fs_stress(void* arg) {
@@ -372,6 +380,7 @@ static void demo_mm_stress(void* arg) {
         serial::printf("[smp-mm] %lu workers ran %lu heap and page operations concurrently, heap %s: %u error(s)\n",
                         MM_WORKERS, g_mm_operations, balanced ? "balanced" : "UNBALANCED", errors);
         serial::printf("[selftest] smp-mm: %s\n", errors == 0 ? "ok" : "MISMATCH");
+        suite_closed();
     }
     orbital::exit_current();
 }
@@ -418,6 +427,7 @@ static void demo_blockdev_stress(void* arg) {
         serial::printf("[smp-blockdev] %lu workers ran %u rounds of batched and single-sector I/O on private regions: %u error(s)\n",
                         BD_WORKERS, BD_ROUNDS, errors);
         serial::printf("[selftest] smp-blockdev: %s\n", errors == 0 ? "ok" : "MISMATCH");
+        suite_closed();
     }
     orbital::exit_current();
 }
@@ -428,7 +438,25 @@ void arm_fs_stress(u64 dir, u64 alt) {
     g_fs_stress_enabled = true;
 }
 
+static void demo_sound(void*) {
+    serial::printf("[selftest] serial: %s\n", serial::selftest() ? "ok" : "MISMATCH");
+    if (!hda::present(hda::Side::Play) && !hda::present(hda::Side::Record)) serial::printf("[selftest] sound: skipped (%s)\n", hda::status());
+    else serial::printf("[selftest] sound: %s\n", hda::selftest() ? "ok" : "MISMATCH");
+}
+
+static void demo_net(void*) {
+    if (!netcard::card()) {
+        serial::printf("[selftest] network card: skipped (%s)\n", netcard::status());
+        return;
+    }
+    char why[80];
+    const bool ok = netcard::selftest(why, sizeof(why));
+    serial::printf("[selftest] network card: %s%s%s%s\n", ok ? "ok" : "MISMATCH", why[0] ? " (" : "", why, why[0] ? ")" : "");
+}
+
 void spawn_test_tasks() {
+    orbital::spawn("net-test", &demo_net, nullptr);
+    orbital::spawn("sound-test", &demo_sound, nullptr);
     orbital::spawn("alpha", &demo_cooperative, const_cast<char*>("alpha"));
     orbital::spawn("beta", &demo_cooperative_explicit_exit, const_cast<char*>("beta"));
     orbital::spawn("gamma-spinner", &demo_spinner, const_cast<char*>("gamma-spinner"));
@@ -442,6 +470,7 @@ void spawn_test_tasks() {
         if (fs_total + TEST_TAIL_SECTORS <= blockdev::capacity_sectors()) {
             g_bd_base = blockdev::capacity_sectors() - TEST_TAIL_SECTORS;
             g_bd_enabled = true;
+            suite_opened();
             for (u64 i = 0; i < BD_WORKERS; ++i)
                 orbital::spawn("bd-stress", &demo_blockdev_stress, reinterpret_cast<void*>(i));
         } else {
@@ -449,6 +478,7 @@ void spawn_test_tasks() {
         }
     }
     if (g_fs_stress_enabled) {
+        suite_opened();
         for (u64 i = 0; i < FS_STRESS_WORKERS; ++i)
             orbital::spawn("fs-stress", &demo_fs_stress, reinterpret_cast<void*>(i));
         fb::printf(0xC0FFC0, "[ok] %lu Satellites will hammer Stellar FS concurrently\n", FS_STRESS_WORKERS);
@@ -459,6 +489,7 @@ void spawn_test_tasks() {
 
 void spawn_mm_stress() {
     __atomic_store_n(&g_mm_heap_held, 0ull, __ATOMIC_SEQ_CST);
+    suite_opened();
     for (u64 i = 0; i < MM_WORKERS; ++i)
         orbital::spawn("mm-stress", &demo_mm_stress, reinterpret_cast<void*>(i));
 }

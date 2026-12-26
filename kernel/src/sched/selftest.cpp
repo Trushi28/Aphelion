@@ -206,6 +206,47 @@ void lock_contender(void*) {
     __atomic_store_n(&g_lock_rig.phase, 2u, __ATOMIC_SEQ_CST);
 }
 
+constexpr u32 MUTEX_WORKERS = 4;
+constexpr u32 MUTEX_ROUNDS = 250;
+constexpr u32 MUTEX_SAMPLES = 20;
+
+struct MutexRig {
+    Mutex lock;
+    volatile u32 inside;
+    volatile u32 overlaps;
+    volatile u32 finished;
+    volatile u32 total;
+    volatile u32 waiter_ring;
+    volatile u32 waiter_done;
+};
+
+MutexRig g_mutex;
+
+constexpr u64 QUIET_WAIT_MS = 90000;
+bool (*g_others_done)() = nullptr;
+
+void mutex_worker(void*) {
+    for (u32 i = 0; i < MUTEX_ROUNDS; ++i) {
+        g_mutex.lock.lock();
+        if (g_mutex.inside != 0) g_mutex.overlaps = g_mutex.overlaps + 1;
+        g_mutex.inside = 1;
+        g_mutex.lock.lock();
+        if ((i & 3) == 0) yield();
+        g_mutex.total = g_mutex.total + 1;
+        g_mutex.lock.unlock();
+        g_mutex.inside = 0;
+        g_mutex.lock.unlock();
+    }
+    __atomic_add_fetch(&g_mutex.finished, 1u, __ATOMIC_SEQ_CST);
+}
+
+void mutex_waiter(void*) {
+    g_mutex.lock.lock();
+    g_mutex.waiter_ring = static_cast<u32>(current_ring());
+    g_mutex.lock.unlock();
+    __atomic_store_n(&g_mutex.waiter_done, 1u, __ATOMIC_SEQ_CST);
+}
+
 void exit_with_arg(void* arg) { exit_with(static_cast<i32>(reinterpret_cast<u64>(arg))); }
 
 void sleepy_exit(void*) {
@@ -336,6 +377,35 @@ bool test_sleeplock() {
     serial::printf("[sched] sleep lock: try_lock refused, lock_for(30) gave up after %lu ms, hand-over on unlock worked\n",
                    g_lock_rig.timed_elapsed_ms);
     serial::printf("[selftest] sleeplock: %s\n", ok ? "ok" : "MISMATCH");
+    return ok;
+}
+
+bool test_mutex() {
+    bool ok = true;
+    u64 started = clock::uptime_ms();
+    for (u32 i = 0; i < MUTEX_WORKERS; ++i) ok = spawn("mutex-worker", &mutex_worker, nullptr) != nullptr && ok;
+    u64 end = clock::uptime_ms() + GIVE_UP_MS;
+    while (__atomic_load_n(&g_mutex.finished, __ATOMIC_SEQ_CST) < MUTEX_WORKERS && clock::uptime_ms() < end) sleep_ms(5);
+    ok = ok && g_mutex.finished == MUTEX_WORKERS && g_mutex.overlaps == 0 && g_mutex.total == MUTEX_WORKERS * MUTEX_ROUNDS;
+    serial::printf("[sched] mutex: %u of %u rounds by %u contending satellites in %lu ms, %u overlap(s)\n",
+                   g_mutex.total, MUTEX_WORKERS * MUTEX_ROUNDS, MUTEX_WORKERS, clock::uptime_ms() - started, g_mutex.overlaps);
+
+    g_mutex.lock.lock();
+    Satellite* waiter = spawn("mutex-waiter", &mutex_waiter, nullptr);
+    u32 blocked = 0;
+    sleep_ms(20);
+    for (u32 i = 0; waiter && i < MUTEX_SAMPLES; ++i) {
+        sleep_ms(1);
+        if (__atomic_load_n(&waiter->state, __ATOMIC_ACQUIRE) == State::Blocked) ++blocked;
+    }
+    ok = ok && blocked == MUTEX_SAMPLES && g_mutex.waiter_done == 0;
+    g_mutex.lock.unlock();
+    end = clock::uptime_ms() + GIVE_UP_MS;
+    while (!__atomic_load_n(&g_mutex.waiter_done, __ATOMIC_SEQ_CST) && clock::uptime_ms() < end) sleep_ms(5);
+    ok = ok && g_mutex.waiter_done == 1 && g_mutex.waiter_ring < static_cast<u32>(NUM_RINGS - 1);
+    serial::printf("[sched] mutex: a waiter was asleep in %u of %u samples and got the lock in ring %u\n",
+                   blocked, MUTEX_SAMPLES, g_mutex.waiter_ring);
+    serial::printf("[selftest] mutex: %s\n", ok ? "ok" : "MISMATCH");
     return ok;
 }
 
@@ -499,10 +569,17 @@ void orchestrator(void*) {
     ok = test_timed_wait() && ok;
     ok = test_semaphore() && ok;
     ok = test_sleeplock() && ok;
+    ok = test_mutex() && ok;
     ok = test_join() && ok;
     ok = lens::selftest() && ok;
     ok = test_fpu_isolation(&fpu_checked) && ok;
     ok = test_introspection() && ok;
+    u64 give_up = clock::uptime_ms() + QUIET_WAIT_MS;
+    while (g_others_done && !g_others_done() && clock::uptime_ms() < give_up) sleep_ms(20);
+    if (g_others_done && !g_others_done()) {
+        serial::writeln("[sched] FAIL: the other self-tests never finished, so wake latency has no quiet machine to measure");
+        ok = false;
+    }
     ok = test_wake_latency() && ok;
     u64 b = boosts();
     serial::printf("[sched] priority boosts performed: %lu\n", b);
@@ -512,7 +589,8 @@ void orchestrator(void*) {
 
 }
 
-void spawn_selftest() {
+void spawn_selftest(bool (*others_done)()) {
+    g_others_done = others_done;
     if (!spawn("sched-selftest", &orchestrator, nullptr)) serial::writeln("[sched] FAIL: could not start the scheduler self-test");
 }
 

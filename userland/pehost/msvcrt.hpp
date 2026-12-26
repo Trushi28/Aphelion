@@ -1,27 +1,15 @@
 #pragma once
+#include "cxx.hpp"
 #include "format.hpp"
-#include "threads.hpp"
+#include "pool.hpp"
+#include "streams.hpp"
 
 namespace pehost::msvcrt {
 
-constexpr i32 ERR_BADF = 9;
-constexpr i32 ERR_AGAIN = 11;
-constexpr i32 ERR_NOMEM = 12;
-constexpr i32 ERR_INVAL = 22;
-constexpr i32 ERR_RANGE = 34;
-constexpr i32 EOF_VALUE = -1;
 constexpr u32 MAX_ONEXIT = 32;
 constexpr u32 MAX_SIGNAL = 32;
-constexpr u32 ARG_STORAGE = 4096;
-constexpr u32 MAX_ARGS = 64;
 constexpr u32 EXIT_ABORT = 3;
 constexpr u32 EXIT_RUNTIME = 255;
-
-struct File {
-    u64 words[6];
-};
-
-static_assert(sizeof(File) == 48);
 
 struct LConv {
     const char* decimal_point;
@@ -45,24 +33,19 @@ struct LConv {
     const u16* w_negative_sign;
 };
 
-inline File g_iob[3];
-inline i32 g_errno = 0;
-inline i32& errno_ref() {
-    if (!sync::g_sync.multi) return g_errno;
-    return *reinterpret_cast<i32*>(&sync::teb_now()->crt_errno);
-}
-inline i32 g_fmode = 0;
 inline i32 g_commode = 0;
 inline i32 g_app_type = 0;
 inline char** g_initenv = nullptr;
-inline char* g_environment[1] = { nullptr };
-inline char g_arg_storage[ARG_STORAGE];
-inline char* g_argv[MAX_ARGS];
+inline char* g_nothing[1] = { nullptr };
+inline char** g_environment = g_nothing;
+inline bool g_environment_ready = false;
+inline char** g_argv = g_nothing;
 inline u32 g_argc = 0;
 inline bool g_args_ready = false;
 inline void* g_onexit[MAX_ONEXIT];
 inline u32 g_onexit_count = 0;
 inline void* g_signals[MAX_SIGNAL];
+inline u32 g_abort_behavior = 3;
 inline void* g_matherr = nullptr;
 inline const u16 g_wide_dot[] = { '.', 0 };
 inline const u16 g_wide_empty[] = { 0 };
@@ -73,13 +56,20 @@ inline LConv g_lconv = {
 };
 
 inline void reset() {
+    reset_streams();
+    seh::reset();
+    g_abort_behavior = 3;
+    pool::reset();
     g_errno = 0;
     g_fmode = 0;
     g_commode = 0;
     g_app_type = 0;
     g_initenv = nullptr;
     g_argc = 0;
+    g_argv = g_nothing;
     g_args_ready = false;
+    g_environment = g_nothing;
+    g_environment_ready = false;
     g_onexit_count = 0;
     g_matherr = nullptr;
     for (u32 i = 0; i < MAX_ONEXIT; ++i) g_onexit[i] = nullptr;
@@ -87,27 +77,6 @@ inline void reset() {
 }
 
 namespace detail {
-
-inline u32 stream_of(const File* fp) {
-    if (fp == &g_iob[1]) return 1;
-    if (fp == &g_iob[2]) return 2;
-    return 0;
-}
-
-inline void console_write(u32 stream, const char* data, u64 length) {
-    sync::Stdio guard;
-    while (length) {
-        u32 chunk = length > 4096 ? 4096 : static_cast<u32>(length);
-        g_runtime->write_console(stream, data, chunk);
-        data += chunk;
-        length -= chunk;
-    }
-}
-
-struct ConsoleSink {
-    u32 stream;
-    void put(const char* s, u64 n) { console_write(stream, s, n); }
-};
 
 struct BufferSink {
     char* at;
@@ -117,12 +86,6 @@ struct BufferSink {
         for (u64 i = 0; i < n && used < capacity; ++i) at[used++] = s[i];
     }
 };
-
-inline u64 length_of(const char* s) {
-    u64 n = 0;
-    while (s[n]) ++n;
-    return n;
-}
 
 inline void run_exit_handlers() {
     while (g_onexit_count) {
@@ -139,73 +102,27 @@ PEHOST_WINAPI inline File* __iob_func() { return g_iob; }
 
 PEHOST_WINAPI inline i32* _errno() { return &errno_ref(); }
 
-PEHOST_WINAPI inline u64 fwrite(const void* data, u64 size, u64 count, File* fp) {
-    u32 stream = detail::stream_of(fp);
-    if (stream == 0) {
-        errno_ref() = ERR_BADF;
-        return 0;
-    }
-    if (size == 0 || count == 0) return 0;
-    if (count > ~0ull / size) {
-        errno_ref() = ERR_INVAL;
-        return 0;
-    }
-    detail::console_write(stream, static_cast<const char*>(data), size * count);
-    return count;
-}
-
-PEHOST_WINAPI inline i32 fputc(i32 c, File* fp) {
-    u32 stream = detail::stream_of(fp);
-    if (stream == 0) {
-        errno_ref() = ERR_BADF;
-        return EOF_VALUE;
-    }
-    char ch = static_cast<char>(c);
-    detail::console_write(stream, &ch, 1);
-    return static_cast<u8>(ch);
-}
-
-PEHOST_WINAPI inline i32 fputs(const char* s, File* fp) {
-    u32 stream = detail::stream_of(fp);
-    if (stream == 0) {
-        errno_ref() = ERR_BADF;
-        return EOF_VALUE;
-    }
-    detail::console_write(stream, s, detail::length_of(s));
-    return 0;
-}
-
 PEHOST_WINAPI inline i32 puts(const char* s) {
-    sync::Stdio guard;
-    detail::console_write(1, s, detail::length_of(s));
-    detail::console_write(1, "\n", 1);
-    return 0;
+    detail::Held h(&g_iob[1]);
+    return h.put_many(s, detail::length_of(s)) && h.put_many("\n", 1) ? 0 : EOF_VALUE;
 }
 
-PEHOST_WINAPI inline i32 putchar(i32 c) {
-    char ch = static_cast<char>(c);
-    detail::console_write(1, &ch, 1);
-    return static_cast<u8>(ch);
-}
+PEHOST_WINAPI inline i32 putchar(i32 c) { return fputc(c, &g_iob[1]); }
 
-PEHOST_WINAPI inline i32 fflush(File* fp) {
-    if (fp == nullptr || detail::stream_of(fp) != 0 || fp == &g_iob[0]) return 0;
-    errno_ref() = ERR_BADF;
-    return EOF_VALUE;
-}
-
-PEHOST_WINAPI inline i32 vfprintf(File* fp, const char* f, fmt::VaList ap) {
-    u32 stream = detail::stream_of(fp);
-    if (stream == 0) {
-        errno_ref() = ERR_BADF;
+inline i32 print_to(File* fp, const char* f, fmt::VaList ap, fmt::Style style) {
+    detail::Held h(fp);
+    if (!h) return -1;
+    if (h.index == 0) {
+        h.refuse();
         return -1;
     }
-    sync::Stdio guard;
-    detail::ConsoleSink sink{ stream };
-    i64 r = fmt::format(sink, f, ap);
+    detail::StreamSink sink{ h };
+    i64 r = fmt::format(sink, f, ap, style);
     if (r < 0) errno_ref() = ERR_INVAL;
-    return static_cast<i32>(r);
+    return sink.ok ? static_cast<i32>(r) : -1;
 }
+
+PEHOST_WINAPI inline i32 vfprintf(File* fp, const char* f, fmt::VaList ap) { return print_to(fp, f, ap, fmt::Style::Legacy); }
 
 PEHOST_WINAPI inline i32 vprintf(const char* f, fmt::VaList ap) { return vfprintf(&g_iob[1], f, ap); }
 
@@ -234,6 +151,13 @@ PEHOST_WINAPI inline i32 _vsnprintf(char* buffer, u64 count, const char* f, fmt:
     }
     if (static_cast<u64>(r) < count) buffer[r] = 0;
     return static_cast<u64>(r) > count ? -1 : static_cast<i32>(r);
+}
+
+PEHOST_WINAPI inline i32 _vscprintf(const char* f, fmt::VaList ap) {
+    detail::BufferSink sink{ nullptr, 0, 0 };
+    i64 r = fmt::format(sink, f, ap);
+    if (r < 0) errno_ref() = ERR_INVAL;
+    return r < 0 ? -1 : static_cast<i32>(r);
 }
 
 PEHOST_WINAPI inline i32 _snprintf(char* buffer, u64 count, const char* f, ...) {
@@ -352,6 +276,67 @@ PEHOST_WINAPI inline u64 strcspn(const char* s, const char* reject) {
     return n;
 }
 
+PEHOST_WINAPI inline u16* wcscpy(u16* dst, const u16* src) {
+    for (u16* at = dst; (*at++ = *src++) != 0;) {}
+    return dst;
+}
+
+PEHOST_WINAPI inline u16* wcscat(u16* dst, const u16* src) {
+    wcscpy(dst + wcslen(dst), src);
+    return dst;
+}
+
+namespace detail {
+
+inline u16 lowered(u16 c) { return c >= 'A' && c <= 'Z' ? static_cast<u16>(c + 32) : c; }
+
+inline i32 compare_wide(const u16* a, const u16* b, u64 most, bool fold) {
+    for (u64 i = 0; i < most; ++i) {
+        const u16 x = fold ? lowered(a[i]) : a[i], y = fold ? lowered(b[i]) : b[i];
+        if (x != y) return x < y ? -1 : 1;
+        if (x == 0) return 0;
+    }
+    return 0;
+}
+
+inline u64 span_wide(const u16* s, const u16* set, bool inside) {
+    u64 n = 0;
+    for (; s[n]; ++n) {
+        const u16* at = set;
+        while (*at && *at != s[n]) ++at;
+        if ((*at != 0) != inside) break;
+    }
+    return n;
+}
+
+}
+
+PEHOST_WINAPI inline i32 wcscmp(const u16* a, const u16* b) { return detail::compare_wide(a, b, ~0ull, false); }
+PEHOST_WINAPI inline i32 wcsncmp(const u16* a, const u16* b, u64 n) { return detail::compare_wide(a, b, n, false); }
+PEHOST_WINAPI inline i32 _wcsicmp(const u16* a, const u16* b) { return detail::compare_wide(a, b, ~0ull, true); }
+PEHOST_WINAPI inline i32 _wcsnicmp(const u16* a, const u16* b, u64 n) { return detail::compare_wide(a, b, n, true); }
+PEHOST_WINAPI inline u64 wcsspn(const u16* s, const u16* set) { return detail::span_wide(s, set, true); }
+PEHOST_WINAPI inline u64 wcscspn(const u16* s, const u16* set) { return detail::span_wide(s, set, false); }
+
+PEHOST_WINAPI inline u16* wcspbrk(const u16* s, const u16* set) {
+    const u16* at = s + detail::span_wide(s, set, false);
+    return *at ? const_cast<u16*>(at) : nullptr;
+}
+
+PEHOST_WINAPI inline u16* wcsncpy(u16* dst, const u16* src, u64 n) {
+    u64 i = 0;
+    for (; i < n && src[i]; ++i) dst[i] = src[i];
+    for (; i < n; ++i) dst[i] = 0;
+    return dst;
+}
+
+PEHOST_WINAPI inline u16* wcsncat(u16* dst, const u16* src, u64 n) {
+    u16* at = dst + wcslen(dst);
+    for (; n && *src; --n) *at++ = *src++;
+    *at = 0;
+    return dst;
+}
+
 PEHOST_WINAPI inline i32 wcscpy_s(u16* dst, u64 size, const u16* src) {
     if (!dst || size == 0) {
         errno_ref() = ERR_INVAL;
@@ -441,6 +426,16 @@ PEHOST_WINAPI inline i32 strcmp(const char* a, const char* b) {
     return x == y ? 0 : (x < y ? -1 : 1);
 }
 
+PEHOST_WINAPI inline i32 _strnicmp(const char* a, const char* b, u64 n) {
+    auto lower = [](char c) { return static_cast<u8>(c >= 'A' && c <= 'Z' ? c + 32 : c); };
+    for (u64 i = 0; i < n; ++i) {
+        const u8 x = lower(a[i]), y = lower(b[i]);
+        if (x != y || x == 0) return x - y;
+    }
+    return 0;
+}
+PEHOST_WINAPI inline i32 _stricmp(const char* a, const char* b) { return _strnicmp(a, b, ~0ull); }
+
 PEHOST_WINAPI inline i32 strncmp(const char* a, const char* b, u64 n) {
     for (u64 i = 0; i < n; ++i) {
         u8 x = static_cast<u8>(a[i]), y = static_cast<u8>(b[i]);
@@ -498,7 +493,11 @@ PEHOST_WINAPI inline char* strstr(const char* hay, const char* needle) {
     return nullptr;
 }
 
-PEHOST_WINAPI inline char* getenv(const char*) { return nullptr; }
+PEHOST_WINAPI inline char* getenv(const char* name) {
+    sync::Host guard;
+    const EnvVar* e = win32::env_find(name);
+    return e ? const_cast<char*>(e->value()) : nullptr;
+}
 
 PEHOST_WINAPI inline const char* strerror(i32 code) {
     switch (code) {
@@ -523,10 +522,18 @@ PEHOST_WINAPI inline void* _onexit(void* fn) {
 
 PEHOST_WINAPI inline i32 atexit(void* fn) { return _onexit(fn) ? 0 : -1; }
 
-PEHOST_WINAPI inline void _cexit() { detail::run_exit_handlers(); }
+inline void* g_thread_exit = nullptr;
+
+PEHOST_WINAPI inline void _cexit() {
+    void* leaving = g_thread_exit;
+    g_thread_exit = nullptr;
+    if (leaving) reinterpret_cast<void(PEHOST_WINAPI*)(void*, u32, void*)>(leaving)(nullptr, 0, nullptr);
+    detail::run_exit_handlers();
+    detail::flush_all();
+}
 
 PEHOST_WINAPI inline void exit(i32 code) {
-    detail::run_exit_handlers();
+    _cexit();
     win32::end_process(static_cast<u32>(code));
     for (;;) asm volatile("ud2");
 }
@@ -537,7 +544,12 @@ PEHOST_WINAPI inline void _exit(i32 code) {
 }
 
 PEHOST_WINAPI inline void abort() {
-    detail::say("\nThis application has requested the Runtime to terminate it in an unusual way.\nPlease contact the application's support team for more information.\n");
+    u64 handler = reinterpret_cast<u64>(g_signals[22]);
+    if (handler > 1) {
+        g_signals[22] = nullptr;
+        reinterpret_cast<void(PEHOST_WINAPI*)(i32)>(handler)(22);
+    }
+    if (g_abort_behavior & 1) detail::say("\nThis application has requested the Runtime to terminate it in an unusual way.\nPlease contact the application's support team for more information.\n");
     g_runtime->exit_process(EXIT_ABORT);
     for (;;) asm volatile("ud2");
 }
@@ -560,16 +572,62 @@ PEHOST_WINAPI inline void _amsg_exit(i32 code) {
     for (;;) asm volatile("ud2");
 }
 
+PEHOST_WINAPI inline i32 control_event(u32 event) {
+    const i32 sig = event == 0 ? 2 : event == 1 ? 21 : 0;
+    void* handler = sig ? g_signals[sig] : nullptr;
+    if (!handler) return 0;
+    if (reinterpret_cast<u64>(handler) == 1) return 1;
+    g_signals[sig] = nullptr;
+    reinterpret_cast<void(PEHOST_WINAPI*)(i32)>(handler)(sig);
+    return 1;
+}
+
 PEHOST_WINAPI inline void* signal(i32 sig, void* handler) {
     bool valid = sig == 2 || sig == 4 || sig == 8 || sig == 11 || sig == 15 || sig == 21 || sig == 22;
     if (!valid) {
         errno_ref() = ERR_INVAL;
         return reinterpret_cast<void*>(~0ull);
     }
+    if (sig == 2 || sig == 21) {
+        sync::Host guard;
+        void* const ours = reinterpret_cast<void*>(&control_event);
+        bool watching = false;
+        for (void* h : g_extra.control_handlers) watching = watching || h == ours;
+        if (!watching && !win32::SetConsoleCtrlHandler(ours, 1)) {
+            errno_ref() = ERR_NOMEM;
+            return reinterpret_cast<void*>(~0ull);
+        }
+    }
     void* old = g_signals[sig];
     g_signals[sig] = handler;
     return old;
 }
+
+inline i32 ask_signals(u32 code, seh::Pointers* p) {
+    i32 sig = 0;
+    i32 detail = 0;
+    switch (code) {
+        case seh::STATUS_ACCESS_VIOLATION: sig = 11; break;
+        case seh::STATUS_ILLEGAL_INSTRUCTION: case seh::STATUS_PRIVILEGED: sig = 4; break;
+        case seh::STATUS_FLOAT_INVALID: sig = 8; detail = 0x81; break;
+        case seh::STATUS_FLOAT_DENORMAL: sig = 8; detail = 0x82; break;
+        case seh::STATUS_FLOAT_DIVIDE: sig = 8; detail = 0x83; break;
+        case seh::STATUS_FLOAT_OVERFLOW: sig = 8; detail = 0x84; break;
+        case seh::STATUS_FLOAT_UNDERFLOW: sig = 8; detail = 0x85; break;
+        case seh::STATUS_FLOAT_INEXACT: sig = 8; detail = 0x86; break;
+        case seh::STATUS_FLOAT_STACK: sig = 8; detail = 0x8A; break;
+        default: return 0;
+    }
+    (void)p;
+    u64 handler = reinterpret_cast<u64>(g_signals[sig]);
+    if (handler == 0) return 0;
+    if (handler == 1) return seh::FILTER_RESUME;
+    g_signals[sig] = nullptr;
+    reinterpret_cast<void(PEHOST_WINAPI*)(i32, i32)>(handler)(sig, detail);
+    return seh::FILTER_RESUME;
+}
+
+PEHOST_WINAPI inline i32 _XcptFilter(u32 code, seh::Pointers* p) { return ask_signals(code, p); }
 
 PEHOST_WINAPI inline void __set_app_type(i32 type) { g_app_type = type; }
 
@@ -594,11 +652,49 @@ PEHOST_WINAPI inline i32 _initterm_e(void** first, void** last) {
     return 0;
 }
 
-PEHOST_WINAPI inline i32 __getmainargs(i32* argc, char*** argv, char*** envp, i32, void*) {
-    if (!g_args_ready) {
-        if (!cmdline::parse(g_world.command_line, g_arg_storage, ARG_STORAGE, g_argv, MAX_ARGS, &g_argc)) return -1;
-        g_args_ready = true;
+inline bool prepare_arguments() {
+    if (g_args_ready) return true;
+    const char* line = win32::GetCommandLineA();
+    u64 length = detail::length_of(line);
+    u64 slots = length / 2 + 3;
+    char** list = static_cast<char**>(g_world.heap.alloc(slots * sizeof(char*) + 2 * length + 2));
+    if (!list) return false;
+    if (!cmdline::parse(line, reinterpret_cast<char*>(list + slots), static_cast<u32>(2 * length + 2), list, static_cast<u32>(slots), &g_argc)) {
+        g_world.heap.free(list);
+        return false;
     }
+    g_argv = list;
+    g_args_ready = true;
+    return true;
+}
+
+inline bool prepare_environment() {
+    sync::Host guard;
+    if (g_environment_ready) return true;
+    u64 count = 0;
+    u64 bytes = 0;
+    for (const EnvVar& e : g_extra.env) {
+        if (!e.used()) continue;
+        ++count;
+        bytes += detail::length_of(e.text) + 1;
+    }
+    char** list = static_cast<char**>(g_world.heap.alloc((count + 1) * sizeof(char*) + bytes));
+    if (!list) return false;
+    char* at = reinterpret_cast<char*>(list + count + 1);
+    u64 n = 0;
+    for (const EnvVar& e : g_extra.env) {
+        if (!e.used()) continue;
+        list[n++] = at;
+        for (const char* c = e.text; (*at++ = *c) != 0; ++c) {}
+    }
+    list[n] = nullptr;
+    g_environment = list;
+    g_environment_ready = true;
+    return true;
+}
+
+PEHOST_WINAPI inline i32 __getmainargs(i32* argc, char*** argv, char*** envp, i32, void*) {
+    if (!prepare_arguments() || !prepare_environment()) return -1;
     *argc = static_cast<i32>(g_argc);
     *argv = g_argv;
     *envp = g_environment;
@@ -663,8 +759,6 @@ PEHOST_WINAPI inline u32 ___lc_codepage_func() { return 0; }
 
 PEHOST_WINAPI inline i32 ___mb_cur_max_func() { return 1; }
 
-PEHOST_WINAPI inline i32 __C_specific_handler(void*, void*, void*, void*) { return 1; }
-
 }
 
 namespace pehost {
@@ -674,20 +768,28 @@ inline const ImportTable* msvcrt_table() {
 #define PEHOST_DATA(name, object) { "msvcrt.dll", #name, reinterpret_cast<void*>(&msvcrt::object) }
     static const Import items[] = {
         PEHOST_FN(__iob_func), PEHOST_FN(_errno), PEHOST_FN(fwrite), PEHOST_FN(fputc), PEHOST_FN(fputs), PEHOST_FN(puts),
-        PEHOST_FN(putchar), PEHOST_FN(fflush), PEHOST_FN(vfprintf), PEHOST_FN(vprintf), PEHOST_FN(printf), PEHOST_FN(fprintf),
-        PEHOST_FN(_vsnprintf), PEHOST_FN(_snprintf), PEHOST_FN(vsprintf), PEHOST_FN(sprintf), PEHOST_FN(malloc), PEHOST_FN(calloc),
+        PEHOST_FN(putchar), PEHOST_FN(fflush), PEHOST_FN(setvbuf), PEHOST_FN(fopen), PEHOST_FN(_wfopen), PEHOST_FN(fopen_s),
+        PEHOST_FN(_fsopen), PEHOST_FN(_wfsopen), PEHOST_FN(fclose), PEHOST_FN(fread), PEHOST_FN(fgetc), PEHOST_FN(getchar), PEHOST_FN(fgets),
+        { "msvcrt.dll", "getc", reinterpret_cast<void*>(&msvcrt::fgetc) }, { "msvcrt.dll", "putc", reinterpret_cast<void*>(&msvcrt::fputc) },
+        PEHOST_FN(ungetc), PEHOST_FN(fseek), PEHOST_FN(_fseeki64), PEHOST_FN(ftell), PEHOST_FN(_ftelli64), PEHOST_FN(fgetpos), PEHOST_FN(fsetpos),
+        PEHOST_FN(rewind), PEHOST_FN(feof), PEHOST_FN(ferror), PEHOST_FN(clearerr), PEHOST_FN(vfprintf), PEHOST_FN(vprintf), PEHOST_FN(printf), PEHOST_FN(fprintf),
+        PEHOST_FN(_vsnprintf), PEHOST_FN(_vscprintf), PEHOST_FN(wcscpy), PEHOST_FN(wcscat), PEHOST_FN(_snprintf), PEHOST_FN(vsprintf), PEHOST_FN(sprintf), PEHOST_FN(malloc), PEHOST_FN(calloc),
         PEHOST_FN(free), PEHOST_FN(realloc), PEHOST_FN(memcpy), PEHOST_FN(memmove), PEHOST_FN(memset), PEHOST_FN(memcmp),
-        PEHOST_FN(strlen), PEHOST_FN(wcslen), PEHOST_FN(strcmp), PEHOST_FN(strncmp), PEHOST_FN(strcpy), PEHOST_FN(strncpy),
+        PEHOST_FN(strlen), PEHOST_FN(wcslen), PEHOST_FN(wcscmp), PEHOST_FN(wcsncmp), PEHOST_FN(_wcsicmp), PEHOST_FN(_wcsnicmp), PEHOST_FN(wcsspn), PEHOST_FN(wcscspn), PEHOST_FN(wcspbrk), PEHOST_FN(wcsncpy), PEHOST_FN(wcsncat), PEHOST_FN(strcmp), PEHOST_FN(strncmp), PEHOST_FN(_stricmp), PEHOST_FN(_strnicmp), PEHOST_FN(strcpy), PEHOST_FN(strncpy),
         PEHOST_FN(strcat), PEHOST_FN(strchr), PEHOST_FN(strrchr), PEHOST_FN(strstr), PEHOST_FN(getenv), PEHOST_FN(strerror),
         PEHOST_FN(localeconv), PEHOST_FN(_onexit), PEHOST_FN(atexit), PEHOST_FN(_cexit), PEHOST_FN(exit), PEHOST_FN(_exit),
         PEHOST_FN(abort), PEHOST_FN(_amsg_exit), PEHOST_FN(signal), PEHOST_FN(__set_app_type), PEHOST_FN(__setusermatherr),
         PEHOST_FN(_initterm), PEHOST_FN(_initterm_e), PEHOST_FN(__getmainargs), PEHOST_FN(_lock), PEHOST_FN(_unlock), PEHOST_FN(_beginthreadex), PEHOST_FN(_endthreadex), PEHOST_FN(_beginthread), PEHOST_FN(_endthread),
-        PEHOST_FN(___lc_codepage_func), PEHOST_FN(___mb_cur_max_func), PEHOST_FN(__C_specific_handler),
+        PEHOST_FN(___lc_codepage_func), PEHOST_FN(___mb_cur_max_func), PEHOST_FN(__C_specific_handler), PEHOST_FN(_XcptFilter), PEHOST_FN(longjmp),
+        { "msvcrt.dll", "_setjmp", reinterpret_cast<void*>(&SetJumpEntry) }, { "msvcrt.dll", "_setjmpex", reinterpret_cast<void*>(&SetJumpEntry) },
+        { "msvcrt.dll", "_CxxThrowException", reinterpret_cast<void*>(&_CxxThrowExceptionEntry) }, { "msvcrt.dll", "__CxxFrameHandler", reinterpret_cast<void*>(&vcrt::__CxxFrameHandler3) },
+        { "msvcrt.dll", "__CxxFrameHandler3", reinterpret_cast<void*>(&vcrt::__CxxFrameHandler3) },
+
         PEHOST_DATA(_fmode, g_fmode), PEHOST_DATA(_commode, g_commode), PEHOST_DATA(__initenv, g_initenv),
     };
 #undef PEHOST_FN
 #undef PEHOST_DATA
-    static const ImportTable table{ items, sizeof(items) / sizeof(items[0]), kernel32t_table() };
+    static const ImportTable table{ items, sizeof(items) / sizeof(items[0]), kernel32p_table() };
     return &table;
 }
 

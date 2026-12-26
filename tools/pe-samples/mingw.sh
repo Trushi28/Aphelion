@@ -2,6 +2,7 @@
 set -e
 cd "$(dirname "$0")"
 CC="${MINGW_CC:-x86_64-w64-mingw32-gcc} -Wl,--no-insert-timestamp"
+if printf "" | $CC -mcrtdll=msvcrt-os -E - >/dev/null 2>&1; then CC="$CC -mcrtdll=msvcrt-os"; fi
 OUT="${1:-../../build/pe-mingw}"
 PEINFO="${PEINFO:-../../build/peinfo}"
 mkdir -p "$OUT"
@@ -60,7 +61,7 @@ int main(int argc, char **argv) {
         check(z != NULL && n == 0, "calloc returns zeroed memory");
         free(a);
         free(z);
-        check(malloc(64u << 20) == NULL, "an allocation past the heap cap fails");
+        check(malloc(128u << 20) == NULL, "an allocation past the heap cap fails");
     }
 
     n = sprintf(text, "%5d|%-5d|%05d|%x|%X|%#x|%s|%c|%%|%ld|%I64d", 42, 42, 42, 255, 255, 255, "str", 'c', -7L, 123456789012LL);
@@ -176,7 +177,7 @@ int main(int argc, char **argv) {
         check(z != NULL && n == 0, "calloc returns zeroed memory");
         free(a);
         free(z);
-        check(malloc(64u << 20) == NULL, "an allocation past the heap cap fails");
+        check(malloc(128u << 20) == NULL, "an allocation past the heap cap fails");
     }
 
     n = sprintf(text, "%5d|%-5d|%05d|%x|%X|%#x|%s|%c|%%|%ld|%lld", 42, 42, 42, 255, 255, 255, "str", 'c', -7L, 123456789012LL);
@@ -701,6 +702,10 @@ int main(void) {
     SetLastError(0);
     check(!MoveFileA("ftest\\new.txt", "ftest\\pos.bin") && GetLastError() == ERROR_ALREADY_EXISTS && is_file("ftest\\new.txt"), "moving onto an existing file is ERROR_ALREADY_EXISTS");
     check(MoveFileExA("ftest\\new.txt", "ftest\\pos.bin", MOVEFILE_REPLACE_EXISTING) && !is_file("ftest\\new.txt") && get("ftest\\pos.bin", back, sizeof(back)) == 3, "MOVEFILE_REPLACE_EXISTING replaces it");
+    h = CreateFileA("ftest\\open.txt", GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+    SetLastError(0);
+    check(h != INVALID_HANDLE_VALUE && WriteFile(h, "abc", 3, &n, NULL) && !MoveFileA("ftest\\open.txt", "ftest\\other.txt") && GetLastError() == ERROR_SHARING_VIOLATION, "moving a file that is being written is ERROR_SHARING_VIOLATION");
+    check(CloseHandle(h) && MoveFileA("ftest\\open.txt", "ftest\\other.txt") && get("ftest\\other.txt", back, sizeof(back)) == 3 && DeleteFileA("ftest\\other.txt"), "and it moves once it is closed");
     check(MoveFileA("ftest\\a", "ftest\\renamed") && !is_dir("ftest\\a") && get("ftest\\renamed\\b\\moved.txt", back, sizeof(back)) == 13, "a directory is renamed with what is in it");
 
     check(CopyFileA("ftest\\renamed\\b\\moved.txt", "ftest\\copy.txt", TRUE) && get("ftest\\copy.txt", back, sizeof(back)) == 13 && is_file("ftest\\renamed\\b\\moved.txt"), "CopyFile copies and keeps the source");
@@ -752,6 +757,64 @@ int main(void) {
     check(!CreateDirectoryA("A:\\made", NULL) && GetLastError() == ERROR_ACCESS_DENIED, "nor given new directories");
     check(open_error("D:\\x", GENERIC_READ, OPEN_EXISTING, 0) == ERROR_PATH_NOT_FOUND, "another drive is ERROR_PATH_NOT_FOUND");
 
+    {
+        FILE_BASIC_INFO basic;
+        FILE_STANDARD_INFO standard;
+        FILE_ATTRIBUTE_TAG_INFO tag;
+        FILE_DISPOSITION_INFO gone;
+        FILE_DISPOSITION_INFO_EX gone_ex;
+        FILE_END_OF_FILE_INFO end;
+        CREATEFILE2_EXTENDED_PARAMETERS more;
+        COPYFILE2_EXTENDED_PARAMETERS copy;
+        WCHAR name[8];
+        memset(&more, 0, sizeof(more));
+        more.dwSize = sizeof(more);
+        more.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+        h = CreateFile2(L"ftest\\ex.bin", GENERIC_READ | GENERIC_WRITE | DELETE, 0, CREATE_NEW, &more);
+        check(h != INVALID_HANDLE_VALUE && WriteFile(h, "0123456789", 10, &got, NULL) && got == 10, "CreateFile2 creates a file");
+        check(GetFileInformationByHandleEx(h, FileStandardInfo, &standard, sizeof(standard)) && standard.EndOfFile.QuadPart == 10 && standard.AllocationSize.QuadPart == 512 && standard.NumberOfLinks == 1 && !standard.Directory && !standard.DeletePending, "its standard information");
+        check(GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)) && basic.FileAttributes == FILE_ATTRIBUTE_NORMAL && basic.LastWriteTime.QuadPart > 0 && basic.ChangeTime.QuadPart == basic.LastWriteTime.QuadPart, "its basic information");
+        check(GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) && tag.FileAttributes == FILE_ATTRIBUTE_NORMAL && tag.ReparseTag == 0, "its attributes and no reparse tag");
+        SetLastError(0);
+        check(!GetFileInformationByHandleEx(h, FileStandardInfo, &standard, 8) && GetLastError() == ERROR_BAD_LENGTH, "a short buffer is ERROR_BAD_LENGTH");
+        {
+            FILETIME when = { 0xE6A2C000u, 0x01D5A9C0u }, none = { 0, 0 }, seen;
+            FILE_BASIC_INFO other = basic;
+            check(SetFileTime(h, NULL, NULL, &when) && GetFileTime(h, NULL, NULL, &seen) && seen.dwHighDateTime == when.dwHighDateTime && seen.dwLowDateTime / 10000 * 10000 == when.dwLowDateTime / 10000 * 10000, "its last write time is set");
+            check(SetFileTime(h, &none, &none, &none) && SetFileTime(h, NULL, NULL, NULL) && GetFileTime(h, NULL, NULL, &seen) && seen.dwHighDateTime == when.dwHighDateTime, "a zero time leaves it alone");
+            other.LastWriteTime.QuadPart = 132000000000000000LL;
+            check(SetFileInformationByHandle(h, FileBasicInfo, &other, sizeof(other)) && GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)) && basic.LastWriteTime.QuadPart == other.LastWriteTime.QuadPart, "and set through its basic information");
+            other.FileAttributes = FILE_ATTRIBUTE_HIDDEN;
+            SetLastError(0);
+            check(!SetFileInformationByHandle(h, FileBasicInfo, &other, sizeof(other)) && GetLastError() == ERROR_NOT_SUPPORTED, "an attribute that is not kept is refused");
+        }
+        end.EndOfFile.QuadPart = 4;
+        check(SetFileInformationByHandle(h, FileEndOfFileInfo, &end, sizeof(end)) && GetFileSize(h, NULL) == 4 && SetFilePointer(h, 0, NULL, FILE_CURRENT) == 10, "its end is moved and its position is not");
+        CloseHandle(h);
+        memset(&copy, 0, sizeof(copy));
+        copy.dwSize = sizeof(copy);
+        copy.dwCopyFlags = COPY_FILE_FAIL_IF_EXISTS;
+        check(CopyFile2(L"ftest\\ex.bin", L"ftest\\ey.bin", &copy) == S_OK && CopyFile2(L"ftest\\ex.bin", L"ftest\\ey.bin", &copy) == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) && CopyFile2(L"ftest\\ex.bin", L"ftest\\ey.bin", NULL) == S_OK, "CopyFile2 copies, refuses an existing target when told to and replaces it otherwise");
+        h = CreateFile2(L"ftest\\ex.bin", DELETE, 0, OPEN_EXISTING, NULL);
+        gone.DeleteFile = TRUE;
+        check(SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof(gone)) && GetFileInformationByHandleEx(h, FileStandardInfo, &standard, sizeof(standard)) && standard.DeletePending, "a file is marked for deletion");
+        gone.DeleteFile = FALSE;
+        check(SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof(gone)) && CloseHandle(h) && is_file("ftest\\ex.bin"), "and unmarked again");
+        h = CreateFile2(L"ftest\\ex.bin", DELETE, 0, OPEN_EXISTING, NULL);
+        gone_ex.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS;
+        check(SetFileInformationByHandle(h, FileDispositionInfoEx, &gone_ex, sizeof(gone_ex)) && CloseHandle(h) && !is_file("ftest\\ex.bin"), "a marked file is gone when its handle closes");
+        more.dwFileFlags = FILE_FLAG_BACKUP_SEMANTICS;
+        gone.DeleteFile = TRUE;
+        h = CreateFile2(L"ftest", DELETE, 0, OPEN_EXISTING, &more);
+        SetLastError(0);
+        check(!SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof(gone)) && GetLastError() == ERROR_DIR_NOT_EMPTY && CloseHandle(h), "a directory with entries is not marked");
+        check(CreateDirectoryA("ftest\\gone", NULL), "an empty directory");
+        h = CreateFile2(L"ftest\\gone", DELETE, 0, OPEN_EXISTING, &more);
+        check(SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof(gone)) && CloseHandle(h) && !is_dir("ftest\\gone"), "is, and goes the same way");
+        check(DeleteFileA("ftest\\ey.bin"), "the copy is deleted");
+        check(GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SDECIMAL, name, 8) == 2 && name[0] == '.' && GetLocaleInfoEx(L"xx-YY", LOCALE_SDECIMAL, name, 8) == 0, "locale facts are looked up by name");
+    }
+
     check(DeleteFileA("ftest\\pos.bin") && DeleteFileA("ftest\\big.bin") && DeleteFileA("ftest\\copy.txt"), "clean up");
     check(list("ftest\\*", NULL) == -1 && RemoveDirectoryA("ftest") && !is_dir("ftest"), "the test directory is empty and removed");
 
@@ -768,8 +831,12 @@ __declspec(dllimport) HANDLE __stdcall GetStdHandle(DWORD);
 __declspec(dllimport) BOOL __stdcall WriteFile(HANDLE, const void*, DWORD, DWORD*, void*);
 __declspec(dllimport) void __stdcall ExitProcess(unsigned int);
 
+static volatile DWORD written_at_start = 7;
+static DWORD written;
+
 void entry(void) {
-    DWORD written = 0;
+    written_at_start = 0;
+    written = written_at_start;
     HANDLE out = GetStdHandle((DWORD)-11);
     WriteFile(out, "Hello World\n", 12, &written, 0);
     ExitProcess(written == 12 ? 0 : 1);
@@ -778,17 +845,13 @@ C
 
 cat > "$OUT/gaps.c" <<'C'
 #include <stdio.h>
-#include <stdlib.h>
-#include <time.h>
-
-static int order(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+#include <conio.h>
+#include <process.h>
 
 int main(void) {
-    int v[3] = { 3, 1, 2 };
-    qsort(v, 3, sizeof(int), order);
-    FILE *f = fopen("x.txt", "r");
-    printf("%d %ld %p\n", v[0], strtol("12", NULL, 10), (void *)f);
-    return (int)time(NULL) & 1;
+    FILE *f = _popen("x", "r");
+    printf("%d %p\n", _kbhit(), (void *)f);
+    return (int)_spawnl(_P_WAIT, "x.exe", "x.exe", (char *)NULL);
 }
 C
 
@@ -797,6 +860,8 @@ cat > "$OUT/threads.c" <<'C'
 #include <process.h>
 #include <stdio.h>
 #include <errno.h>
+
+#define MOST 31
 
 static int failures;
 
@@ -916,6 +981,165 @@ static DWORD WINAPI mark_started(LPVOID p) {
     return 9;
 }
 
+static volatile LONG pool_count, pool_now, pool_most, pool_result;
+static HANDLE pool_event;
+
+static VOID CALLBACK pool_work(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work) {
+    LONG now = InterlockedIncrement(&pool_now), most;
+    (void)instance;
+    (void)work;
+    while (now > (most = pool_most) && InterlockedCompareExchange(&pool_most, now, most) != most) {}
+    Sleep((DWORD)(size_t)context);
+    InterlockedDecrement(&pool_now);
+    InterlockedIncrement(&pool_count);
+}
+
+static volatile LONG gate_open, gated_done;
+
+static VOID CALLBACK pool_gated(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work) {
+    (void)instance;
+    (void)context;
+    (void)work;
+    while (!gate_open) Sleep(5);
+    Sleep(50);
+    InterlockedIncrement(&gated_done);
+}
+
+static DWORD WINAPI gate_opener(LPVOID p) {
+    Sleep((DWORD)(size_t)p);
+    gate_open = 1;
+    return 0;
+}
+
+static VOID CALLBACK pool_meet(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work) {
+    (void)work;
+    (void)context;
+    if (InterlockedIncrement(&pool_count) == 3) SetEventWhenCallbackReturns(instance, pool_event);
+    else WaitForSingleObject(pool_event, 10000);
+}
+
+static VOID CALLBACK pool_tick(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_TIMER timer) {
+    (void)instance;
+    (void)timer;
+    if (InterlockedIncrement((volatile LONG *)context) == 3) SetEvent(pool_event);
+}
+
+static VOID CALLBACK pool_waited(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WAIT wait, TP_WAIT_RESULT result) {
+    (void)instance;
+    (void)context;
+    (void)wait;
+    pool_result = (LONG)result + 1000;
+    SetEvent(pool_event);
+}
+
+static VOID CALLBACK pool_free(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work) {
+    (void)work;
+    FreeLibraryWhenCallbackReturns(instance, (HMODULE)context);
+}
+
+static void set_after(LARGE_INTEGER *t, LONG ms) { t->QuadPart = -10000LL * ms; }
+
+static void pool_checks(void) {
+    PTP_WORK work, gated;
+    HANDLE opener;
+    PTP_TIMER timer;
+    PTP_WAIT wait;
+    LARGE_INTEGER when;
+    HANDLE signal = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HMODULE dll;
+    ULONGLONG start;
+    TP_CALLBACK_ENVIRON environment;
+    int i;
+    pool_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+
+    work = CreateThreadpoolWork(pool_work, (PVOID)20, NULL);
+    check(work != NULL, "a pool work item is created");
+    for (i = 0; i < 24; i++) SubmitThreadpoolWork(work);
+    WaitForThreadpoolWorkCallbacks(work, FALSE);
+    check(pool_count == 24 && pool_now == 0 && pool_most > 1, "24 submissions run once each, several at a time, and can be waited for");
+    pool_count = 0;
+    gated = CreateThreadpoolWork(pool_gated, NULL, NULL);
+    for (i = 0; i < 200; i++) SubmitThreadpoolWork(gated);
+    opener = CreateThread(NULL, 0, gate_opener, (LPVOID)100, 0, NULL);
+    WaitForThreadpoolWorkCallbacks(gated, TRUE);
+    i = gated_done;
+    Sleep(60);
+    if (i >= 200 || gated_done != i) printf("cancel: %d ran, then %ld\n", i, gated_done);
+    check(i < 200 && gated_done == i, "cancelling drops what has not started and waits for what has");
+    WaitForSingleObject(opener, INFINITE);
+    CloseHandle(opener);
+    CloseThreadpoolWork(gated);
+    CloseThreadpoolWork(work);
+
+    pool_count = 0;
+    work = CreateThreadpoolWork(pool_meet, NULL, NULL);
+    for (i = 0; i < 3; i++) SubmitThreadpoolWork(work);
+    WaitForThreadpoolWorkCallbacks(work, FALSE);
+    check(pool_count == 3 && WaitForSingleObject(pool_event, 0) == WAIT_OBJECT_0, "callbacks that wait for one another all get a thread, and an event is set after the last returns");
+    CloseThreadpoolWork(work);
+    ResetEvent(pool_event);
+
+    pool_count = 0;
+    timer = CreateThreadpoolTimer(pool_tick, (PVOID)&pool_count, NULL);
+    set_after(&when, 30);
+    start = GetTickCount64();
+    SetThreadpoolTimer(timer, (PFILETIME)&when, 0, 0);
+    Sleep(120);
+    check(pool_count == 1, "a timer without a period fires once");
+    set_after(&when, 10);
+    SetThreadpoolTimer(timer, (PFILETIME)&when, 20, 0);
+    check(WaitForSingleObject(pool_event, 5000) == WAIT_OBJECT_0 && GetTickCount64() - start >= 140, "a periodic timer goes on firing");
+    SetThreadpoolTimer(timer, NULL, 0, 0);
+    WaitForThreadpoolTimerCallbacks(timer, TRUE);
+    i = pool_count;
+    Sleep(80);
+    check(pool_count == i, "a stopped timer is silent");
+    ResetEvent(pool_event);
+
+    pool_count = 0;
+    work = CreateThreadpoolWork(pool_work, (PVOID)1500, NULL);
+    SubmitThreadpoolWork(work);
+    set_after(&when, 20);
+    SetThreadpoolTimer(timer, (PFILETIME)&when, 20, 0);
+    check(WaitForSingleObject(pool_event, 1200) == WAIT_OBJECT_0, "a timer fires while another callback is still busy");
+    CloseThreadpoolTimer(timer);
+    WaitForThreadpoolWorkCallbacks(work, FALSE);
+    CloseThreadpoolWork(work);
+    ResetEvent(pool_event);
+
+    wait = CreateThreadpoolWait(pool_waited, NULL, NULL);
+    SetThreadpoolWait(wait, signal, NULL);
+    Sleep(50);
+    check(pool_result == 0, "a wait callback does not run before its object is signalled");
+    SetEvent(signal);
+    check(WaitForSingleObject(pool_event, 5000) == WAIT_OBJECT_0 && pool_result == 1000 + (LONG)WAIT_OBJECT_0 && WaitForSingleObject(signal, 0) == WAIT_TIMEOUT, "it runs when it is, and uses up the signal");
+    ResetEvent(pool_event);
+    set_after(&when, 30);
+    SetThreadpoolWait(wait, signal, (PFILETIME)&when);
+    check(WaitForSingleObject(pool_event, 5000) == WAIT_OBJECT_0 && pool_result == 1000 + (LONG)WAIT_TIMEOUT, "and with WAIT_TIMEOUT when the time is up");
+    SetThreadpoolWait(wait, signal, NULL);
+    SetThreadpoolWait(wait, NULL, NULL);
+    ResetEvent(pool_event);
+    SetEvent(signal);
+    check(WaitForSingleObject(pool_event, 60) == WAIT_TIMEOUT, "a cancelled wait does not run");
+    CloseThreadpoolWait(wait);
+
+    dll = LoadLibraryA("dllmath.dll");
+    work = CreateThreadpoolWork(pool_free, dll, NULL);
+    SubmitThreadpoolWork(work);
+    WaitForThreadpoolWorkCallbacks(work, FALSE);
+    CloseThreadpoolWork(work);
+    for (i = 0; i < 100 && GetModuleHandleA("dllmath.dll"); i++) Sleep(10);
+    check(dll != NULL && GetModuleHandleA("dllmath.dll") == NULL, "a library is freed after the callback that asked for it");
+
+    InitializeThreadpoolEnvironment(&environment);
+    SetThreadpoolCallbackPool(&environment, (PTP_POOL)1);
+    SetLastError(0);
+    check(CreateThreadpoolWork(pool_work, NULL, &environment) == NULL && GetLastError() == ERROR_NOT_SUPPORTED, "a private pool is refused, not ignored");
+    CloseHandle(signal);
+    CloseHandle(pool_event);
+}
+
 static DWORD WINAPI wait_gate(LPVOID p) {
     (void)p;
     WaitForSingleObject(gate, INFINITE);
@@ -936,7 +1160,7 @@ static unsigned __stdcall via_crt(void *p) {
 static void __cdecl legacy_thread(void *p) { InterlockedExchange((volatile long *)p, 77); }
 
 int main(void) {
-    HANDLE h, many[3], held[8];
+    HANDLE h, many[3], held[MOST];
     DWORD code, id, main_id = GetCurrentThreadId();
     int i;
     unsigned crt_id;
@@ -1026,18 +1250,18 @@ int main(void) {
         if (WaitForSingleObject(h, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(h, &code) || code != (DWORD)(i + 5)) break;
         CloseHandle(h);
     }
-    check(i == 40, "forty threads one after another run, though the kernel only creates sixteen");
+    check(i == 40, "forty threads one after another run, each in the place the last one left");
 
-    for (i = 0; i < 7; i++) held[i] = CreateThread(NULL, 0, wait_gate, NULL, 0, NULL);
-    for (i = 0; i < 7; i++) {
+    for (i = 0; i < MOST; i++) held[i] = CreateThread(NULL, 0, wait_gate, NULL, 0, NULL);
+    for (i = 0; i < MOST; i++) {
         if (held[i] == NULL) break;
     }
-    check(i == 7, "seven threads can wait at once next to the main thread");
+    check(i == MOST, "31 threads can wait at once next to the main thread");
     h = CreateThread(NULL, 0, return_code, NULL, 0, NULL);
-    check(h == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY, "an eighth extra thread is refused with ERROR_NOT_ENOUGH_MEMORY");
+    check(h == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY, "one more is refused with ERROR_NOT_ENOUGH_MEMORY");
     SetEvent(gate);
-    check(WaitForMultipleObjects(7, held, TRUE, 5000) == WAIT_OBJECT_0, "releasing the gate lets all seven finish");
-    for (i = 0; i < 7; i++) CloseHandle(held[i]);
+    check(WaitForMultipleObjects(MOST, held, TRUE, 10000) == WAIT_OBJECT_0, "releasing the gate lets all 31 finish");
+    for (i = 0; i < MOST; i++) CloseHandle(held[i]);
     h = CreateThread(NULL, 0, return_code, (LPVOID)1, 0, NULL);
     check(h != NULL && WaitForSingleObject(h, 5000) == WAIT_OBJECT_0, "a finished thread's place can be used again");
     CloseHandle(h);
@@ -1062,6 +1286,8 @@ int main(void) {
             check(local(1) == 107, "the main thread's copy was not disturbed");
         }
     }
+
+    pool_checks();
 
     printf("threads done failures=%d\n", failures);
     return failures ? 1 : 0;
@@ -1091,6 +1317,488 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
 }
 C
 
+cat > "$OUT/gnucxx.cpp" <<'C'
+#include <windows.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdexcept>
+#include <stdio.h>
+#include <string>
+#include <typeinfo>
+#include <vector>
+
+static int failures;
+static int alive;
+
+static void check(bool ok, const char *what) {
+    if (!ok) {
+        failures++;
+        printf("FAIL %s\n", what);
+    }
+}
+
+struct Thing {
+    int v;
+    Thing(int x) : v(x) { alive++; }
+    Thing(const Thing &t) : v(t.v) { alive++; }
+    ~Thing() { alive--; }
+};
+
+__attribute__((noinline)) static void toss(int which) {
+    Thing t(which);
+    if (which == 1) throw 7;
+    if (which == 2) throw std::runtime_error("run");
+    if (which == 3) throw Thing(33);
+    if (which == 4) std::vector<int>().at(3);
+    if (which == 5) dynamic_cast<std::string &>(*(std::exception *)0);
+}
+
+__attribute__((noinline)) static int catching(int which) {
+    try {
+        Thing t(0);
+        toss(which);
+    } catch (int v) {
+        return v;
+    } catch (std::out_of_range &) {
+        return 40;
+    } catch (std::exception &e) {
+        return e.what()[0];
+    } catch (Thing &t) {
+        try {
+            throw;
+        } catch (Thing &u) {
+            return u.v + (&t == &u);
+        }
+    }
+    return 0;
+}
+
+static jmp_buf jump;
+__attribute__((noinline)) static void leap(int v) { longjmp(jump, v); }
+
+static void cdecl_throw(void) { throw 55; }
+
+typedef void (__cdecl *step)(void);
+extern "C" __declspec(dllimport) void __cdecl _initterm(step *, step *);
+
+static LONG CALLBACK fix(EXCEPTION_POINTERS *p) {
+    if (p->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
+    p->ContextRecord->Rip += 2;
+    p->ContextRecord->Rax = 99;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static DWORD WINAPI worker(LPVOID) {
+    int sum = 0;
+    for (int i = 0; i < 200; i++) sum += catching(1 + i % 4);
+    return (DWORD)sum;
+}
+
+static LONG WINAPI last(EXCEPTION_POINTERS *p) {
+    printf("gnucxx filter %08lx\n", p->ExceptionRecord->ExceptionCode);
+    fflush(stdout);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+int main() {
+    check(catching(0) == 0 && catching(1) == 7 && catching(2) == 'r' && catching(3) == 34 && catching(4) == 40 && alive == 0, "GNU C++ exceptions of five kinds");
+    volatile int turns = 0;
+    int v = setjmp(jump);
+    turns++;
+    if (v == 0) leap(3);
+    check(v == 3 && turns == 2, "setjmp and longjmp");
+    int got = 0;
+    step list[] = { cdecl_throw };
+    try {
+        _initterm(list, list + 1);
+    } catch (int x) {
+        got = x;
+    }
+    check(got == 55, "an exception through a C runtime callback");
+    PVOID h = AddVectoredExceptionHandler(1, fix);
+    unsigned long long r = 1;
+    __asm__ volatile("ud2" : "+a"(r));
+    check(r == 99 && RemoveVectoredExceptionHandler(h), "a vectored handler steps over an instruction");
+    HANDLE t[3];
+    for (int i = 0; i < 3; i++) t[i] = CreateThread(NULL, 0, worker, NULL, 0, NULL);
+    for (int i = 0; i < 3; i++) {
+        DWORD code = 0;
+        WaitForSingleObject(t[i], 60000);
+        GetExitCodeThread(t[i], &code);
+        check(code == 50 * (7 + 'r' + 34 + 40), "a thread catches two hundred exceptions");
+        CloseHandle(t[i]);
+    }
+    printf("gnucxx done failures=%d\n", failures);
+    fflush(stdout);
+    if (failures) return 1;
+    SetUnhandledExceptionFilter(last);
+    *(volatile int *)0x70 = 1;
+    return 2;
+}
+C
+
+cat > "$OUT/dlldata.c" <<'C'
+#include <windows.h>
+int shared_table[16] = { 5, 6, 7, 8 };
+int shared_count = 4;
+__declspec(dllexport) int data_sum(void) {
+    int i, sum = 0;
+    for (i = 0; i < shared_count; i++) sum += shared_table[i];
+    return sum;
+}
+BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
+    (void)self;
+    (void)reason;
+    (void)reserved;
+    return TRUE;
+}
+C
+
+cat > "$OUT/dlldata.def" <<'D'
+LIBRARY dlldata.dll
+EXPORTS
+    shared_table DATA
+    shared_count DATA
+    data_sum
+D
+
+cat > "$OUT/dlllate.c" <<'C'
+#include <windows.h>
+int late_twice(int v) { return v * 2; }
+int late_next(int v) { return v + 1; }
+BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
+    (void)self;
+    (void)reason;
+    (void)reserved;
+    return TRUE;
+}
+C
+
+cat > "$OUT/dlllate.def" <<'D'
+LIBRARY dlllate.dll
+EXPORTS
+    late_twice
+    late_next
+D
+
+cat > "$OUT/memory.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+
+extern int shared_table[16];
+extern int shared_count;
+int data_sum(void);
+int late_twice(int v);
+int late_next(int v);
+
+static int failures;
+static int *const table_third = &shared_table[2];
+
+__attribute__((section(".s00"), used)) volatile int part00 = 1000;
+__attribute__((section(".s01"), used)) const volatile int part01 = 1001;
+__attribute__((section(".s02"), used)) volatile int part02 = 1002;
+__attribute__((section(".s03"), used)) const volatile int part03 = 1003;
+__attribute__((section(".s04"), used)) volatile int part04 = 1004;
+__attribute__((section(".s05"), used)) const volatile int part05 = 1005;
+__attribute__((section(".s06"), used)) volatile int part06 = 1006;
+__attribute__((section(".s07"), used)) const volatile int part07 = 1007;
+__attribute__((section(".s08"), used)) volatile int part08 = 1008;
+__attribute__((section(".s09"), used)) const volatile int part09 = 1009;
+__attribute__((section(".s10"), used)) volatile int part10 = 1010;
+__attribute__((section(".s11"), used)) const volatile int part11 = 1011;
+__attribute__((section(".s12"), used)) volatile int part12 = 1012;
+__attribute__((section(".s13"), used)) const volatile int part13 = 1013;
+__attribute__((section(".s14"), used)) volatile int part14 = 1014;
+__attribute__((section(".s15"), used)) const volatile int part15 = 1015;
+__attribute__((section(".s16"), used)) volatile int part16 = 1016;
+__attribute__((section(".s17"), used)) const volatile int part17 = 1017;
+__attribute__((section(".s18"), used)) volatile int part18 = 1018;
+__attribute__((section(".s19"), used)) const volatile int part19 = 1019;
+__attribute__((section(".s20"), used)) volatile int part20 = 1020;
+__attribute__((section(".s21"), used)) const volatile int part21 = 1021;
+__attribute__((section(".s22"), used)) volatile int part22 = 1022;
+__attribute__((section(".s23"), used)) const volatile int part23 = 1023;
+__attribute__((section(".s24"), used)) volatile int part24 = 1024;
+__attribute__((section(".s25"), used)) const volatile int part25 = 1025;
+__attribute__((section(".s26"), used)) volatile int part26 = 1026;
+__attribute__((section(".s27"), used)) const volatile int part27 = 1027;
+__attribute__((section(".s28"), used)) volatile int part28 = 1028;
+__attribute__((section(".s29"), used)) const volatile int part29 = 1029;
+__attribute__((section(".s30"), used)) volatile int part30 = 1030;
+__attribute__((section(".s31"), used)) const volatile int part31 = 1031;
+__attribute__((section(".s32"), used)) volatile int part32 = 1032;
+__attribute__((section(".s33"), used)) const volatile int part33 = 1033;
+__attribute__((section(".s34"), used)) volatile int part34 = 1034;
+__attribute__((section(".s35"), used)) const volatile int part35 = 1035;
+__attribute__((section(".s36"), used)) volatile int part36 = 1036;
+__attribute__((section(".s37"), used)) const volatile int part37 = 1037;
+__attribute__((section(".s38"), used)) volatile int part38 = 1038;
+__attribute__((section(".s39"), used)) const volatile int part39 = 1039;
+__attribute__((section(".s40"), used)) volatile int part40 = 1040;
+__attribute__((section(".s41"), used)) const volatile int part41 = 1041;
+__attribute__((section(".s42"), used)) volatile int part42 = 1042;
+__attribute__((section(".s43"), used)) const volatile int part43 = 1043;
+__attribute__((section(".s44"), used)) volatile int part44 = 1044;
+__attribute__((section(".s45"), used)) const volatile int part45 = 1045;
+__attribute__((section(".s46"), used)) volatile int part46 = 1046;
+__attribute__((section(".s47"), used)) const volatile int part47 = 1047;
+
+static const volatile int *const parts[48] = { &part00, &part01, &part02, &part03, &part04, &part05, &part06, &part07, &part08, &part09, &part10, &part11, &part12, &part13, &part14, &part15, &part16, &part17, &part18, &part19, &part20, &part21, &part22, &part23, &part24, &part25, &part26, &part27, &part28, &part29, &part30, &part31, &part32, &part33, &part34, &part35, &part36, &part37, &part38, &part39, &part40, &part41, &part42, &part43, &part44, &part45, &part46, &part47 };
+
+static void check(int ok, const char *what) {
+    if (!ok) {
+        failures++;
+        printf("FAIL %s (error %lu)\n", what, (unsigned long)GetLastError());
+    }
+}
+
+static BYTE *lazy;
+static SIZE_T lazy_bytes;
+static volatile LONG lazy_faults, guard_faults;
+static BYTE *recover_at;
+
+static LONG CALLBACK on_fault(EXCEPTION_POINTERS *p) {
+    EXCEPTION_RECORD *r = p->ExceptionRecord;
+    if (r->ExceptionCode == EXCEPTION_GUARD_PAGE) {
+        InterlockedIncrement(&guard_faults);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters == 2) {
+        BYTE *at = (BYTE *)r->ExceptionInformation[1];
+        if (lazy && at >= lazy && at < lazy + lazy_bytes) {
+            InterlockedIncrement(&lazy_faults);
+            return VirtualAlloc((void *)((ULONG_PTR)at & ~(ULONG_PTR)4095), 4096, MEM_COMMIT, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+        }
+        if (recover_at) {
+            p->ContextRecord->Rip = (DWORD64)recover_at;
+            recover_at = NULL;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void reservations(void) {
+    MEMORY_BASIC_INFORMATION q;
+    SIZE_T i;
+    int zero = 1, kept = 1;
+    BYTE *p = VirtualAlloc(NULL, (SIZE_T)8 << 30, MEM_RESERVE, PAGE_READWRITE);
+    check(p != NULL && ((ULONG_PTR)p & 0xFFFF) == 0, "8 GiB of addresses are reserved on a 64 KiB boundary");
+    check(VirtualQuery(p + 12345, &q, sizeof q) == sizeof q && q.State == MEM_RESERVE && q.AllocationBase == p && q.RegionSize >= ((SIZE_T)8 << 30) - 16384 && q.Type == MEM_PRIVATE, "and reported as reserved");
+    check(VirtualAlloc(p + 0x5000, 0x3000, MEM_COMMIT, PAGE_READWRITE) == p + 0x5000, "part of it is committed");
+    for (i = 0; i < 0x3000; i++) zero = zero && p[0x5000 + i] == 0;
+    memset(p + 0x5000, 0x5A, 0x3000);
+    check(zero, "new memory is zero");
+    check(VirtualAlloc(p + 0x4000, 0x5000, MEM_COMMIT, PAGE_READWRITE) == p + 0x4000, "committing around it again succeeds");
+    for (i = 0; i < 0x3000; i++) kept = kept && p[0x5000 + i] == 0x5A;
+    check(kept && p[0x4000] == 0 && p[0x8FFF] == 0, "and keeps what was written");
+    check(VirtualFree(p + 0x6000, 0x1000, MEM_DECOMMIT) && VirtualQuery(p + 0x5000, &q, sizeof q) && q.State == MEM_COMMIT && q.RegionSize == 0x1000, "one page is decommitted");
+    check(VirtualAlloc(p + 0x6000, 0x1000, MEM_COMMIT, PAGE_READWRITE) && p[0x6000] == 0 && p[0x5FFF] == 0x5A && p[0x7000] == 0x5A, "it comes back as zeroes and its neighbours are untouched");
+    check(VirtualFree(p, 0, MEM_RELEASE) && VirtualQuery(p, &q, sizeof q) && q.State == MEM_FREE, "released addresses are free");
+    check(!VirtualFree(p, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_ADDRESS, "and cannot be released twice");
+    check(VirtualQuery(&i, &q, sizeof q) && q.State == MEM_COMMIT && q.Protect == PAGE_READWRITE && q.Type == MEM_PRIVATE, "the stack is known memory");
+    check(VirtualQuery((void *)&reservations, &q, sizeof q) && q.Type == MEM_IMAGE && q.Protect == PAGE_EXECUTE_READ && q.AllocationBase == (void *)GetModuleHandleA(NULL), "so is the program's code");
+    check(VirtualQuery((void *)GetModuleHandleA("dlldata.dll"), &q, sizeof q) && q.Type == MEM_IMAGE && q.AllocationBase == (void *)GetModuleHandleA("dlldata.dll"), "and a DLL's");
+    for (i = 0; i < 200; i++) {
+        BYTE *r = VirtualAlloc(NULL, 0x20000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!r) break;
+        r[0] = r[0x1FFFF] = 1;
+        if (!VirtualFree(r, 0, MEM_RELEASE)) break;
+    }
+    check(i == 200, "200 allocations in turn do not run out of anything");
+}
+
+static void on_demand(void) {
+    SIZE_T i;
+    int ok = 1;
+    BYTE *g;
+    lazy_bytes = 1 << 20;
+    lazy = VirtualAlloc(NULL, lazy_bytes, MEM_RESERVE, PAGE_READWRITE);
+    for (i = 0; i < lazy_bytes; i += 4096) lazy[i + 7] = (BYTE)(i >> 12);
+    for (i = 0; i < lazy_bytes; i += 4096) ok = ok && lazy[i + 7] == (BYTE)(i >> 12);
+    check(ok && lazy_faults == 256, "256 pages are committed from an exception handler as they are touched");
+    VirtualFree(lazy, 0, MEM_RELEASE);
+    lazy = NULL;
+    g = VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD);
+    g[0x1000] = 3;
+    g[0x1001] = 4;
+    check(guard_faults == 1 && g[0x1000] == 3 && g[0x1001] == 4, "a guard page raises once and then works");
+    g[0] = 1;
+    check(guard_faults == 2, "the next page has its own guard");
+    VirtualFree(g, 0, MEM_RELEASE);
+}
+
+typedef int (*made_code)(void);
+
+static void put_code(BYTE *at, int value) {
+    at[0] = 0xB8;
+    memcpy(at + 1, &value, 4);
+    at[5] = 0xC3;
+}
+
+static volatile LONG code_errors;
+
+static DWORD WINAPI code_thread(LPVOID raw) {
+    BYTE *at = raw;
+    int i;
+    for (i = 0; i < 300; i++) {
+        put_code(at, i * 3);
+        if (((made_code)at)() != i * 3) InterlockedIncrement(&code_errors);
+    }
+    return 0;
+}
+
+static void code(void) {
+    BYTE *p = VirtualAlloc(NULL, 0x4000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    MEMORY_BASIC_INFORMATION q;
+    HANDLE t[4];
+    DWORD old = 0, got = 0;
+    HANDLE f;
+    BYTE self[] = { 0xC6, 0x05, 0xF9, 0xFF, 0xFF, 0xFF, 0x90, 0xC3 };
+    int i, ok = 1;
+    for (i = 0; i < 500; i++) {
+        put_code(p + (i % 3) * 0x1000 + 64, i);
+        ok = ok && ((made_code)(p + (i % 3) * 0x1000 + 64))() == i;
+    }
+    check(ok, "code written into executable memory runs, 500 times over");
+    check(VirtualQuery(p, &q, sizeof q) && q.Protect == PAGE_EXECUTE_READWRITE && q.RegionSize == 0x4000, "the memory is one writable and executable region throughout");
+    for (i = 0; i < 4; i++) t[i] = CreateThread(NULL, 0, code_thread, p + 0x2000 + i * 256, 0, NULL);
+    WaitForMultipleObjects(4, t, TRUE, INFINITE);
+    for (i = 0; i < 4; i++) CloseHandle(t[i]);
+    check(code_errors == 0, "four threads write and run code in the same page");
+    f = CreateFileA("memcode.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    put_code(p, 77);
+    WriteFile(f, p, 6, &got, NULL);
+    put_code(p, 78);
+    ok = ((made_code)p)() == 78;
+    SetFilePointer(f, 0, NULL, FILE_BEGIN);
+    check(ok && ReadFile(f, p, 6, &got, NULL) && got == 6 && ((made_code)p)() == 77, "a file is read straight into memory that was just running");
+    CloseHandle(f);
+    check(VirtualProtect(p, 0x1000, PAGE_EXECUTE_READ, &old) && old == PAGE_EXECUTE_READWRITE && ((made_code)p)() == 77, "and can be made read-only");
+    memcpy(p + 0x3000, self, sizeof self);
+    recover_at = p + 0x3007;
+    ((void (*)(void))(p + 0x3000))();
+    check(recover_at == NULL, "an instruction that overwrites its own page is reported as a fault, not repeated for ever");
+    VirtualFree(p, 0, MEM_RELEASE);
+}
+
+static void views(void) {
+    HANDLE f, m, m2;
+    BYTE *v, *w, *c;
+    DWORD n = 0;
+    LARGE_INTEGER size;
+    BYTE buffer[64];
+    MEMORY_BASIC_INFORMATION q;
+    f = CreateFileA("mapped.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    check(CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, 0, NULL) == NULL && GetLastError() == ERROR_FILE_INVALID, "an empty file cannot be mapped");
+    WriteFile(f, "0123456789", 10, &n, NULL);
+    m = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, 0x18000, "aphelion-map");
+    check(m != NULL && GetFileSizeEx(f, &size) && size.QuadPart == 0x18000, "a larger mapping grows the file");
+    v = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    check(v && !memcmp(v, "0123456789\0", 11) && v[0x17FFF] == 0, "the view shows the file");
+    m2 = OpenFileMappingA(FILE_MAP_READ, FALSE, "aphelion-map");
+    w = MapViewOfFile(m2, FILE_MAP_READ, 0, 0x10000, 0x8000);
+    c = MapViewOfFile(m2, FILE_MAP_COPY, 0, 0, 4096);
+    v[0x10005] = 'w';
+    v[3] = 'V';
+    c[4] = 'C';
+    check(w && w[5] == 'w', "two views of one mapping see each other's writes");
+    check(c && c[3] == '3' && c[4] == 'C' && v[4] == '4', "a copy-on-write view does not");
+    check(VirtualQuery(w, &q, sizeof q) && q.Type == MEM_MAPPED && q.Protect == PAGE_READONLY && q.RegionSize == 0x8000, "a view is mapped memory");
+    check(!VirtualProtect(w, 4096, PAGE_READWRITE, &n), "a read-only view cannot be made writable");
+    check(!MapViewOfFile(m, FILE_MAP_READ, 0, 4096, 0) && GetLastError() == ERROR_MAPPED_ALIGNMENT, "an offset off the 64 KiB grid is refused");
+    check(!MapViewOfFile(m, FILE_MAP_READ, 0, 0x20000, 0) && GetLastError() == ERROR_ACCESS_DENIED, "so is one past the end");
+    check(FlushViewOfFile(v, 4096), "a view is flushed");
+    SetFilePointer(f, 0, NULL, FILE_BEGIN);
+    check(ReadFile(f, buffer, 10, &n, NULL) && n == 10 && !memcmp(buffer, "012V456789", 10), "and the file has the change");
+    CloseHandle(m);
+    CloseHandle(m2);
+    CloseHandle(f);
+    v[0] = 'Z';
+    check(UnmapViewOfFile(w) && UnmapViewOfFile(c) && UnmapViewOfFile(v) && !UnmapViewOfFile(v), "views outlive their handles and are unmapped once");
+    f = CreateFileA("mapped.bin", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    check(ReadFile(f, buffer, 10, &n, NULL) && !memcmp(buffer, "Z12V456789", 10), "the last write reaches the file");
+    check(CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, 0, NULL) == NULL && GetLastError() == ERROR_ACCESS_DENIED, "a file opened for reading cannot be mapped for writing");
+    CloseHandle(f);
+    DeleteFileA("mapped.bin");
+    f = CreateFileA("later.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    WriteFile(f, "later", 5, &n, NULL);
+    m = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, 0, NULL);
+    m2 = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, 0, NULL);
+    CloseHandle(f);
+    v = MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0);
+    CloseHandle(m);
+    check(v && !memcmp(v, "later", 5) && GetFileAttributesA("later.bin") != INVALID_FILE_ATTRIBUTES, "a mapping keeps a file open after its handle is closed");
+    UnmapViewOfFile(v);
+    check(GetFileAttributesA("later.bin") != INVALID_FILE_ATTRIBUTES, "a second mapping still holds it");
+    CloseHandle(m2);
+    check(GetFileAttributesA("later.bin") == INVALID_FILE_ATTRIBUTES, "and the last one to go deletes it, as asked when it was opened");
+    m = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 100000, NULL);
+    v = MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0);
+    w = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    check(v && w && v != w, "memory without a file is mapped twice");
+    v[99999] = 9;
+    check(w[99999] == 9 && w[0] == 0, "both are the same memory");
+    UnmapViewOfFile(v);
+    UnmapViewOfFile(w);
+    CloseHandle(m);
+}
+
+static void machine(void) {
+    SYSTEM_INFO info;
+    MEMORYSTATUSEX status;
+    SYSTEMTIME now, back;
+    FILETIME a, b, last;
+    int i, forward = 1, fine = 0;
+    GetSystemInfo(&info);
+    check(info.dwPageSize == 4096 && info.dwAllocationGranularity == 65536 && info.dwNumberOfProcessors >= 1 && info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64, "the system information describes this machine");
+    status.dwLength = sizeof status;
+    check(GlobalMemoryStatusEx(&status) && status.ullTotalPhys >= 64u << 20 && status.ullAvailPhys <= status.ullTotalPhys, "the memory status is filled in");
+    GetSystemTimePreciseAsFileTime(&last);
+    for (i = 0; i < 20000; i++) {
+        ULARGE_INTEGER x, y;
+        GetSystemTimePreciseAsFileTime(&a);
+        x.LowPart = a.dwLowDateTime, x.HighPart = a.dwHighDateTime;
+        y.LowPart = last.dwLowDateTime, y.HighPart = last.dwHighDateTime;
+        if (CompareFileTime(&a, &last) < 0) forward = 0;
+        if (x.QuadPart - y.QuadPart > 0 && x.QuadPart - y.QuadPart < 9000) fine = 1;
+        last = a;
+    }
+    check(forward && fine, "the precise clock moves forward in steps below a millisecond");
+    GetSystemTime(&now);
+    check(SystemTimeToFileTime(&now, &a) && FileTimeToSystemTime(&a, &back) && !memcmp(&now, &back, sizeof now) && now.wYear >= 1970, "calendar time converts both ways");
+    GetSystemTimeAsFileTime(&b);
+    check(CompareFileTime(&last, &b) <= 0 || last.dwLowDateTime - b.dwLowDateTime < 1000000, "the two clocks agree");
+}
+
+static void loading(void) {
+    int i, right = 1, other;
+    for (i = 0; i < 48; i++) right = right && *parts[i] == 1000 + i;
+    part00 = 5;
+    part46 = 6;
+    check(right && part00 == 5 && part46 == 6 && part47 == 1047, "48 sections, read-only and writable in turn, are all in place");
+    check(shared_table[0] == 5 && *table_third == 7 && shared_count == 4 && data_sum() == 26, "data exported by a DLL is reached without an import declaration");
+    shared_table[3] = 100;
+    check(data_sum() == 118, "and is the DLL's own copy");
+    check(GetModuleHandleA("dlllate.dll") == NULL, "a delay-loaded DLL is not loaded at the start");
+    other = late_twice(21);
+    check(other == 42 && GetModuleHandleA("dlllate.dll") != NULL && late_next(1) == 2 && late_twice(4) == 8, "its first call loads it");
+}
+
+int main(void) {
+    AddVectoredExceptionHandler(1, on_fault);
+    loading();
+    reservations();
+    on_demand();
+    code();
+    views();
+    machine();
+    printf("memory done failures=%d\n", failures);
+    return failures ? 1 : 14;
+}
+C
+
 cat > "$OUT/argv.c" <<'C'
 #include <windows.h>
 #include <stdio.h>
@@ -1110,7 +1818,7 @@ int main(int argc, char **argv) {
     printf("SHELL=<%s>\n", n ? text : "unset");
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     unsigned total = 0;
-    char data[512];
+    char data[2048];
     for (;;) {
         DWORD got = 0;
         if (!ReadFile(in, data + total, (DWORD)(sizeof(data) - 1 - total), &got, NULL) || got == 0) break;
@@ -1136,9 +1844,20 @@ $CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 "$OUT/dyn.c" "$OUT/dllchain.dll" -o "$OUT/
 $CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 "$OUT/sysio.c" -o "$OUT/sysio.exe"
 $CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 "$OUT/files.c" -o "$OUT/files.exe"
 $CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 "$OUT/argv.c" -o "$OUT/argv.exe"
+"${MINGW_CXX:-x86_64-w64-mingw32-g++}" -Wl,--no-insert-timestamp -O1 -s -D__USE_MINGW_ANSI_STDIO=0 -static "$OUT/gnucxx.cpp" -o "$OUT/gnucxx.exe"
 $CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 -static-libgcc -shared "$OUT/thrdll.c" -o "$OUT/thrdll.dll"
 $CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 "$OUT/threads.c" -o "$OUT/threads.exe"
-$CC -O2 -Wl,--no-dynamicbase -Wl,--disable-reloc-section "$OUT/stdio.c" -o "$OUT/stdio-fixed.exe"
+$CC -O1 -s -shared "$OUT/dlldata.c" "$OUT/dlldata.def" -o "$OUT/dlldata.dll"
+$CC -O1 -s -shared "$OUT/dlllate.c" "$OUT/dlllate.def" -o "$OUT/dlllate.dll"
+"${MINGW_DLLTOOL:-x86_64-w64-mingw32-dlltool}" -d "$OUT/dlldata.def" -l "$OUT/libdlldata.a"
+"${MINGW_DLLTOOL:-x86_64-w64-mingw32-dlltool}" -d "$OUT/dlllate.def" -y "$OUT/libdlllate.a"
+$CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 -Wl,--enable-auto-import "$OUT/memory.c" "$OUT/libdlldata.a" "$OUT/libdlllate.a" -o "$OUT/memory.exe" -ldelayimp
+$CC -O1 -s -Wall -D__USE_MINGW_ANSI_STDIO=0 procs.c -o "$OUT/procs.exe"
+$CC -O1 -s -Wall -D__USE_MINGW_ANSI_STDIO=0 join.c -o "$OUT/join.exe"
+$CC -O1 -s -Wall -D__USE_MINGW_ANSI_STDIO=0 typing.c -o "$OUT/typing.exe"
+$CC -O1 -s -Wall -D__USE_MINGW_ANSI_STDIO=0 song.c -o "$OUT/song.exe" -lwinmm
+$CC -O1 -s -Wall -D__USE_MINGW_ANSI_STDIO=0 net.c -o "$OUT/net.exe" -lws2_32
+$CC -O2 -Wl,--disable-dynamicbase -Wl,--disable-reloc-section "$OUT/stdio.c" -o "$OUT/stdio-fixed.exe"
 $CC -O2 -s "$OUT/stdio.c" -o "$OUT/stdio-stripped.exe"
 $CC -O2 -ffreestanding -fno-stack-protector -nostdlib -Wl,-e,entry -Wl,--subsystem,console "$OUT/k32.c" -o "$OUT/k32.exe" -lkernel32
 

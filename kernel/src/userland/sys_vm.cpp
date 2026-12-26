@@ -136,7 +136,7 @@ i64 sys_vm_protect(idt::Frame* f) {
 
 }
 
-static_assert(vmregion::PTE_WRITABLE == constellation::WRITABLE && vmregion::PTE_NO_EXECUTE == constellation::NO_EXECUTE,
+static_assert(vmregion::PTE_WRITABLE == constellation::WRITABLE && vmregion::PTE_NO_ACCESS == constellation::NO_ACCESS && vmregion::PTE_NO_EXECUTE == constellation::NO_EXECUTE,
               "the region table's page flags must match the VMM");
 
 static_assert(userabi::USER_LIMIT == constellation::USER_LIMIT, "the native ABI and the VMM must agree on the user limit");

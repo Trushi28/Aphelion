@@ -1,0 +1,9 @@
+greet
+greet a "b c"
+universal
+arm
+missing
+missing x
+suite
+suite-old
+go-mac a b

@@ -1,5 +1,6 @@
 #pragma once
 #include <cosmos/lens_types.hpp>
+#include <cosmos/mutex.hpp>
 #include <cosmos/nebula.hpp>
 
 namespace lens {
@@ -27,6 +28,13 @@ struct Lens {
 
 class Stream;
 
+struct SharedFile {
+    orbital::Mutex lock;
+    u32 refs;
+    u32 writers;
+    nebula::OpenFile buffer;
+};
+
 struct Slot {
     bool used;
     bool read_only;
@@ -38,7 +46,7 @@ struct Slot {
     nebula::Realm* realm;
     nebula::Node node;
     nebula::Node root;
-    nebula::OpenFile buffer;
+    SharedFile* file;
     Stream* stream;
     char label[nebula::NAME_BYTES + 1];
 };
@@ -67,6 +75,8 @@ void close_all(Domain& d);
 
 Result<Rights> rights_of(Domain& d, Lens l);
 Result<NodeKind> kind_of(Domain& d, Lens l);
+Result<u64> waiting_in(Domain& d, Lens l);
+Result<u32> fate_of(Domain& d, Lens l);
 Result<bool> read_only_of(Domain& d, Lens l);
 Result<u32> depth_of(Domain& d, Lens l);
 Result<nebula::Info> stat(Domain& d, Lens l);
@@ -75,12 +85,15 @@ Result<u32> label_of(Domain& d, Lens l, char* out, u32 cap);
 bool is_live(Domain& d, Lens l);
 u32 live_count(const Domain& d);
 
+constexpr u64 PEEK = 1ull << 63;
 Result<usize> read(Domain& d, Lens l, u64 offset, Bytes dst);
 Result<usize> write(Domain& d, Lens l, u64 offset, ConstBytes src);
-Done append(Domain& d, Lens l, ConstBytes src);
+Result<usize> append(Domain& d, Lens l, ConstBytes src);
 Done resize(Domain& d, Lens l, u64 new_size);
 Done sync(Domain& d, Lens l);
 Result<u64> size(Domain& d, Lens l);
+Done set_time(Domain& d, Lens l, u64 mtime_ms);
+Result<u64> time_of(Domain& d, Lens l);
 
 using VisitFn = bool (*)(void* ctx, const nebula::Entry& entry);
 struct EnumSummary {
@@ -97,7 +110,7 @@ Result<Lens> create(Domain& d, Lens dir, const char* rel, Rights rights);
 Done mkdir(Domain& d, Lens dir, const char* rel, bool parents = false);
 Done unlink(Domain& d, Lens dir, const char* rel);
 Done remove_tree(Domain& d, Lens dir, const char* rel, u32* removed = nullptr);
-Done rename(Domain& d, Lens from_dir, const char* from, Lens to_dir, const char* to, bool replace = false);
+Done rename(Domain& d, Lens from_dir, const char* from, Lens to_dir, const char* to, bool replace = false, bool only_unwritten = false);
 Done copy(Domain& d, Lens src, Lens dst_dir, const char* dst_rel);
 Done copy_tree(Domain& d, Lens src, Lens dst_dir, const char* dst_rel, u32* copied = nullptr);
 
@@ -115,8 +128,11 @@ class Stream {
 public:
     virtual const char* name() const = 0;
     virtual Result<usize> read(Bytes dst) = 0;
+    virtual Result<usize> peek(Bytes, u64) { return Result<usize>::fail(Status::Unsupported); }
     virtual Result<usize> write(ConstBytes src) = 0;
     virtual Readiness ready() = 0;
+    virtual u64 waiting() const { return 0; }
+    virtual u32 fate() const { return 0; }
 
     virtual void retain() = 0;
     virtual void release() = 0;
@@ -129,6 +145,9 @@ Result<Lens> mint_stream(Domain& d, Stream* stream, Rights rights);
 
 Done make_pipe(Domain& d, usize capacity, Lens* read_end, Lens* write_end);
 
+Done make_cord(Domain& d, usize capacity, u32 flags, Lens* a, Lens* b);
+Done finish_cord(Domain& d, Lens end, bool broken);
+
 struct Wait {
     Lens lens;
     Readiness want;
@@ -139,7 +158,7 @@ Result<u32> await(Domain& d, Wait* waits, u32 count, u64 timeout_ms);
 
 using CancelFn = bool (*)(void* ctx);
 
-constexpr u32 MAX_WAITS = 32;
+constexpr u32 MAX_WAITS = 128;
 
 Result<u32> acquire(Domain& d, Wait* waits, u32 count, Stream** streams);
 void unpin(Stream** streams, u32 count);
@@ -151,6 +170,7 @@ struct Parcel {
     Rights rights;
     nebula::Realm* realm;
     nebula::Node node;
+    SharedFile* file;
     Stream* stream;
     char label[nebula::NAME_BYTES + 1];
 };
@@ -191,6 +211,27 @@ private:
 };
 
 Status from_nebula(nebula::Status s);
+
+class FileAccess {
+public:
+    explicit FileAccess(Slot* s);
+    ~FileAccess() {
+        if (file_) file_->lock.unlock();
+    }
+    FileAccess(const FileAccess&) = delete;
+    FileAccess& operator=(const FileAccess&) = delete;
+
+    Status open(bool for_write);
+    void forget() {
+        if (file_ && file_->buffer.used) (void)nebula::file_close(file_->buffer);
+    }
+    bool writing() const { return file_ && file_->buffer.used && (file_->buffer.flags & nebula::OPEN_WRITE); }
+    nebula::OpenFile& buffer() { return file_->buffer; }
+
+private:
+    Slot* slot_;
+    SharedFile* file_;
+};
 
 Result<Slot*> slot_of(Domain& d, Lens l);
 

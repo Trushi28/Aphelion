@@ -26,6 +26,15 @@ using Interrupted = bool (*)(void* ctx);
 
 constexpr u32 MAX_INPUT = 65536;
 
+enum class Press : u8 { None, Bytes, Stop };
+
+struct Terminal {
+    u16 columns;
+    u16 rows;
+    Press (*next)(void* ctx, u8* out, u32 cap, u32* length);
+    void (*unread)(void* ctx, u32 bytes);
+};
+
 struct Request {
     const char* name = nullptr;
     const char* const* args = nullptr;
@@ -36,6 +45,10 @@ struct Request {
     u32 input_length = 0;
     lens::Domain* work_domain = nullptr;
     lens::Lens work;
+    lens::Domain* folder_domain = nullptr;
+    lens::Lens folder;
+    const Terminal* terminal = nullptr;
+    bool alone = false;
     Emit emit = nullptr;
     Interrupted interrupted = nullptr;
     void* ctx = nullptr;
@@ -43,6 +56,7 @@ struct Request {
 
 bool install();
 bool exists(const char* name);
+bool runnable(const u8* head, usize bytes);
 Report run(const Request& request);
 Report run(const char* name, Emit emit, Interrupted interrupted, void* ctx);
 

@@ -1,4 +1,5 @@
 #include <cosmos/apic.hpp>
+#include <cosmos/gdt.hpp>
 #include <cosmos/cpu.hpp>
 
 namespace apic {
@@ -41,6 +42,11 @@ u64 probe_mmio_phys_base() {
 static inline u32 xapic_read(u32 off) { return g_xapic_mmio[off / 4]; }
 static inline void xapic_write(u32 off, u32 val) { g_xapic_mmio[off / 4] = val; }
 
+static u32 hardware_id() {
+    if (g_use_x2apic) return static_cast<u32>(cpu::rdmsr(MSR_X2APIC_ID));
+    return xapic_read(REG_ID) >> 24;
+}
+
 void start_timer_stopwatch(u8 divide_pow2) {
     static const u8 div_encoding[8] = {0xB, 0x0, 0x1, 0x2, 0x3, 0x8, 0x9, 0xA};
     u8 enc = div_encoding[divide_pow2 & 7];
@@ -82,11 +88,14 @@ void init(u64 hhdm_offset) {
         g_xapic_mmio = reinterpret_cast<volatile u32*>(hhdm_offset + g_xapic_phys_base);
         xapic_write(REG_SVR, 0x1FF);
     }
+    gdt::note_apic_id(hardware_id());
 }
 
+bool id_is_true() { return gdt::local_apic_tag() != 0 && id() == hardware_id(); }
+
 u32 id() {
-    if (g_use_x2apic) return static_cast<u32>(cpu::rdmsr(MSR_X2APIC_ID));
-    return xapic_read(REG_ID) >> 24;
+    u32 tag = gdt::local_apic_tag();
+    return tag ? tag - 1 : hardware_id();
 }
 
 void eoi() {

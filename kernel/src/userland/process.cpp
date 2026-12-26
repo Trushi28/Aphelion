@@ -2,6 +2,7 @@
 #include <cosmos/handleabi.hpp>
 #include <cosmos/cpu.hpp>
 #include <cosmos/serial.hpp>
+#include <cosmos/tlb.hpp>
 
 extern "C" NORETURN void user_enter(u64 rip, u64 rsp, u64 arg, u64 arg2);
 
@@ -12,12 +13,6 @@ namespace impl {
 Process g_procs[MAX_PROCESSES];
 
 cpu::Spinlock g_table_lock;
-
-cpu::Spinlock g_console_lock;
-
-ConsoleFn g_console = nullptr;
-
-void* g_console_ctx = nullptr;
 
 volatile u32 g_next_pid = 0;
 
@@ -49,16 +44,19 @@ void announce_dying(Process* p) {
     p->events.wake_all();
     p->futex.wake_all();
     lens::stream_event();
+    tlb::signal(constellation::space_cpumask(p->space), idt::VEC_RESCHED);
 }
 
 NORETURN void leave_thread(Process* p, Thread* t, i32 own) {
     t->status = own;
+    (void)orbital::settle_meter();
     __atomic_store_n(&t->done, 1u, __ATOMIC_RELEASE);
     p->events.wake_all();
     procgroup::Leave l = procgroup::leave(&p->group, own);
     if (l.last) {
         close_handles(p);
         p->status = l.status;
+        (void)orbital::settle_meter();
         __atomic_store_n(&p->exited, 1u, __ATOMIC_RELEASE);
         p->done.wake_all();
         lens::stream_event();
@@ -104,12 +102,15 @@ Process* acquire_slot() {
     for (auto& t : found->threads) t = Thread{};
     new (&found->handles) lens::Table();
     new (&found->vm) orbital::Mutex();
+    new (&found->slots) orbital::Mutex();
     new (&found->regions) vmregion::Map<>();
     found->roster.reset();
     found->group = 0;
     found->exited = 0;
     found->status = 0;
     found->core_mask = 0;
+    found->trap_entry = found->trap_base = found->trap_bytes = found->trap_wants = 0;
+    found->meter = orbital::Meter{};
     return found;
 }
 
@@ -159,14 +160,16 @@ bool build(Process* p, const Image& img) {
     p->space = constellation::create_space();
     if (!p->space) return false;
     u32 code_pages = static_cast<u32>((img.code_bytes + PAGE - 1) / PAGE);
-    if (!map_fresh(p, userabi::CODE_BASE, code_pages, 0, img.code, img.code_bytes)) return false;
+    const u64 code_base = img.high ? userabi::HIGH_CODE_BASE : userabi::CODE_BASE;
+    if (img.high) p->regions.open_low();
+    if (!map_fresh(p, code_base, code_pages, 0, img.code, img.code_bytes)) return false;
     if (img.data_pages &&
-        !map_fresh(p, userabi::DATA_BASE, img.data_pages, constellation::WRITABLE | constellation::NO_EXECUTE, img.data, img.data_bytes))
+        !map_fresh(p, code_base + userabi::DATA_DISTANCE, img.data_pages, constellation::WRITABLE | constellation::NO_EXECUTE, img.data, img.data_bytes))
         return false;
     u64 stack_bottom = userabi::STACK_TOP - static_cast<u64>(userabi::STACK_PAGES) * PAGE;
     if (!map_fresh(p, stack_bottom, userabi::STACK_PAGES, constellation::WRITABLE | constellation::NO_EXECUTE, nullptr, 0))
         return false;
-    p->threads[0] = Thread{ p, 0, 0, 0, userabi::CODE_BASE + img.entry_offset, userabi::STACK_TOP - 16, 0, 0 };
+    p->threads[0] = Thread{ p, 0, 0, 0, false, 0, code_base + img.entry_offset, userabi::STACK_TOP - 16, 0, 0, 0, 0, false };
     (void)p->roster.reserve();
     return true;
 }
@@ -210,8 +213,11 @@ bool teardown(Process* p) {
 void thread_main(void* arg) {
     Thread* t = static_cast<Thread*>(arg);
     Process* p = t->proc;
-    orbital::current()->owner = p;
+    orbital::Satellite* self = orbital::current();
+    self->owner = p;
+    orbital::share_meter(&p->meter);
     die_if_killed();
+    orbital::enter_user(self);
     user_enter(t->rip, t->rsp, t->arg, t->arg2);
 }
 
@@ -230,14 +236,6 @@ bool user_write(Process* p, u64 uva, const void* src, u64 n) {
 }
 
 bool group_dying(void* arg) { return procgroup::dying(procgroup::load(&static_cast<Process*>(arg)->group)); }
-
-void console_write(const char* text, u32 length) {
-    u64 fl = cpu::irq_save();
-    g_console_lock.lock();
-    if (g_console) g_console(g_console_ctx, text, length);
-    g_console_lock.unlock();
-    cpu::irq_restore(fl);
-}
 
 void set_supported() { g_supported = true; }
 
@@ -306,15 +304,6 @@ Process* launch(const char* name, const Image& image) { return launch_impl(name,
 
 Process* launch_with(const char* name, const Image& image, lens::Table& from, lens::Lens handle) {
     return launch_impl(name, image, &from, handle, lens::Lens());
-}
-
-void set_console(ConsoleFn fn, void* ctx) {
-    u64 fl = cpu::irq_save();
-    g_console_lock.lock();
-    g_console = fn;
-    g_console_ctx = ctx;
-    g_console_lock.unlock();
-    cpu::irq_restore(fl);
 }
 
 u32 sweep_detached() {

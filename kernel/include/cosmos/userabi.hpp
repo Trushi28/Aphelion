@@ -42,7 +42,16 @@ constexpr u64 SYS_FUTEX_WAKE = 35;
 constexpr u64 SYS_FILE_UNLINK = 36;
 constexpr u64 SYS_FILE_RENAME = 37;
 constexpr u64 SYS_FILE_RESIZE = 38;
-constexpr u64 SYS_COUNT = 39;
+constexpr u64 SYS_DIR_LIST = 39;
+constexpr u64 SYS_CLOCK_NS = 40;
+constexpr u64 SYS_TRAP_HOST = 41;
+constexpr u64 SYS_TRAP_THREAD = 42;
+constexpr u64 SYS_TRAP_RETURN = 43;
+constexpr u64 SYS_FILE_SET_TIME = 44;
+constexpr u64 SYS_PROCESS_USAGE = 45;
+constexpr u64 SYS_CORD_CREATE = 46;
+constexpr u64 SYS_CORD_FINISH = 47;
+constexpr u64 SYS_COUNT = 48;
 
 constexpr i64 ERR_NOSYS = -1;
 constexpr i64 ERR_FAULT = -2;
@@ -55,7 +64,17 @@ constexpr u64 FUTEX_FOREVER = ~0ull;
 
 constexpr u64 CLOCK_WALL_VALID = 1;
 constexpr u64 CLOCK_TSC_USABLE = 2;
+constexpr u64 CLOCK_CORES_SHIFT = 8;
+constexpr u64 CLOCK_CORES_MASK = 0xFF;
 constexpr u64 CLOCK_FLAGS_ALL = CLOCK_WALL_VALID | CLOCK_TSC_USABLE;
+
+struct UsageRecord {
+    u64 user_ns;
+    u64 kernel_ns;
+    u64 thread_user_ns;
+    u64 thread_kernel_ns;
+};
+static_assert(sizeof(UsageRecord) == 32, "the usage record is part of the user ABI");
 
 struct ClockRecord {
     u64 uptime_ms;
@@ -77,21 +96,34 @@ constexpr u64 fault_vector(i32 status) { return static_cast<u64>(FAULT_STATUS_BA
 
 constexpr i32 STATUS_KILLED = -512;
 
-constexpr u32 MAX_LIVE_THREADS = 8;
-constexpr u32 MAX_THREADS_TOTAL = 16;
+constexpr u32 MAX_LIVE_THREADS = 40;
+constexpr u32 MAX_THREAD_SLOTS = 64;
 
 constexpr u64 USER_LIMIT = 0x0000800000000000ull;
 constexpr bool futex_address_ok(u64 address) { return address != 0 && (address & 3) == 0 && address <= USER_LIMIT - 4; }
 
 constexpr u64 CODE_BASE = 0x0000000000400000ull;
 constexpr u64 DATA_BASE = 0x0000000000800000ull;
+constexpr u64 HIGH_CODE_BASE = 0x00007F8000000000ull;
+constexpr u64 DATA_DISTANCE = DATA_BASE - CODE_BASE;
+constexpr u64 HIGH_DATA_BASE = HIGH_CODE_BASE + DATA_DISTANCE;
 constexpr u64 STACK_TOP = 0x00007FFFFFF00000ull;
 constexpr u32 STACK_PAGES = 8;
-constexpr u32 MAX_CODE_PAGES = 64;
-constexpr u32 MAX_DATA_PAGES = 64;
+constexpr u32 MAX_CODE_PAGES = 512;
+constexpr u32 MAX_DATA_PAGES = 512;
 
 constexpr u64 SELECTOR_USER_DATA = 0x1B;
 constexpr u64 SELECTOR_USER_CODE = 0x23;
+constexpr u64 SELECTOR_KERNEL_CODE = 0x08;
+constexpr u64 STAR_SYSRET_BASE = 0x13;
+constexpr u64 STAR_VALUE = (STAR_SYSRET_BASE << 48) | (SELECTOR_KERNEL_CODE << 32);
+
+constexpr u64 sysret_stack_selector(u64 star) { return ((star >> 48) + 8) & 0xFFFF; }
+constexpr u64 sysret_code_selector(u64 star) { return (((star >> 48) + 16) & 0xFFFF) | 3; }
+
+static_assert(sysret_stack_selector(STAR_VALUE) == SELECTOR_USER_DATA, "AMD loads SS from STAR without setting its privilege bits");
+static_assert(sysret_code_selector(STAR_VALUE) == SELECTOR_USER_CODE, "sysret must return to the user code selector");
+
 constexpr u64 SYSCALL_FMASK = 0x47700;
 constexpr u64 SYSRET_RFLAGS_KEEP = 0xCD5;
 constexpr u64 USER_RFLAGS_INITIAL = 0x202;

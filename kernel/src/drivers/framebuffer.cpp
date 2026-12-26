@@ -59,6 +59,9 @@ u32 enable_scrollback() {
     if (!mem) return 0;
     u32 got = cornea::enable_scrollback(static_cast<term::Cell*>(mem), lines * per_line);
     if (got == 0) kheap::free(mem);
+    const cornea::Metrics m = cornea::metrics();
+    void* second = kheap::alloc(static_cast<usize>(m.rows) * per_line);
+    if (second && !cornea::enable_second_screen(static_cast<term::Cell*>(second), static_cast<usize>(m.rows) * per_line)) kheap::free(second);
     return got;
 }
 

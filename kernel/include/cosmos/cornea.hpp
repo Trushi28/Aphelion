@@ -32,6 +32,7 @@ bool enable_backbuffer(u32* memory, usize bytes);
 usize backbuffer_bytes_needed();
 usize scrollback_bytes_per_line();
 u32 enable_scrollback(term::Cell* memory, usize bytes);
+bool enable_second_screen(term::Cell* memory, usize bytes);
 bool scroll_view(i32 lines);
 bool snap_to_live();
 u32 scrollback_lines();

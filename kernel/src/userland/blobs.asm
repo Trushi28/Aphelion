@@ -1,6 +1,7 @@
 bits 64
 default rel
 
+%define LIVE_THREADS 40
 %define SYS_EXIT 0
 %define SYS_YIELD 1
 %define SYS_GETTID 2
@@ -1080,7 +1081,7 @@ BLOB threadlimit
     mov rdi, r13
     mov rsi, r12
     shl rsi, 8
-    add rsi, STK0
+    add rsi, DATA + 0x1100
     xor edx, edx
     mov eax, SYS_THREAD_CREATE
     syscall
@@ -1088,7 +1089,7 @@ BLOB threadlimit
     jle .filled
     mov [r15 + 0x10 + r12 * 8], rax
     inc r12
-    cmp r12, 12
+    cmp r12, LIVE_THREADS + 7
     jb .fill
     EXIT 1
 .filled:
@@ -1096,10 +1097,10 @@ BLOB threadlimit
     je .refused
     EXIT 2
 .refused:
-    cmp r12, 7
-    je .seven
+    cmp r12, LIVE_THREADS - 1
+    je .full
     EXIT 3
-.seven:
+.full:
     mov qword [r15], 1
     xor ebx, ebx
 .joinall:
@@ -1111,17 +1112,19 @@ BLOB threadlimit
     EXIT 4
 .joined:
     inc rbx
-    cmp rbx, 7
+    cmp rbx, LIVE_THREADS - 1
     jb .joinall
     xor r12d, r12d
 .more:
     mov rdi, r13
-    mov rsi, STK0
+    mov rsi, DATA + 0x1100
     xor edx, edx
     mov eax, SYS_THREAD_CREATE
     syscall
     test rax, rax
-    jle .exhausted
+    jg .created
+    EXIT 6
+.created:
     mov rdi, rax
     mov eax, SYS_THREAD_JOIN
     syscall
@@ -1130,18 +1133,8 @@ BLOB threadlimit
     EXIT 5
 .again:
     inc r12
-    cmp r12, 20
+    cmp r12, 100
     jb .more
-    EXIT 6
-.exhausted:
-    cmp rax, -4
-    je .limit
-    EXIT 7
-.limit:
-    cmp r12, 8
-    je .done
-    EXIT 8
-.done:
     EXIT 0
 .waiter:
     mov rax, DATA
@@ -1186,8 +1179,12 @@ BLOB clockcall
     rdtsc
     mov rbx, [r15]
     mov rax, [r15 + 24]
-    test rax, -4
-    jz .flags_ok
+    test rax, ~0xFF03
+    jz .flags_known
+    EXIT 2
+.flags_known:
+    test eax, 0xFF00
+    jnz .flags_ok
     EXIT 2
 .flags_ok:
     test al, 2
@@ -1462,7 +1459,7 @@ BLOB chanlimits
     EXPECT rax, INFO_END, 5
     SC SYS_CHANNEL_SEND, r14, DATA+0x500, 257, 0, 0, 0
     EXPECT rax, -9, 6
-    SC SYS_CHANNEL_SEND, r14, DATA+0x500, 0, DATA+0x210, 6, 0
+    SC SYS_CHANNEL_SEND, r14, DATA+0x500, 0, DATA+0x210, 13, 0
     EXPECT rax, -9, 7
     mov [r15 + 0x210], r14
     SC SYS_CHANNEL_SEND, r14, DATA+0x500, 1, DATA+0x210, 1, 0
@@ -1626,7 +1623,7 @@ BLOB vmbasic
     mov r15, DATA
     SC SYS_VMO_CREATE, 0, 0, DATA+0x300, 0, 0, 0
     EXPECT rax, -3, 1
-    SC SYS_VMO_CREATE, 4097, 0, DATA+0x300, 0, 0, 0
+    SC SYS_VMO_CREATE, 16385, 0, DATA+0x300, 0, 0, 0
     EXPECT rax, -9, 2
     SC SYS_VMO_CREATE, 4, 1, DATA+0x300, 0, 0, 0
     EXPECT rax, -3, 3
@@ -1669,8 +1666,19 @@ BLOB vmbasic
     EXPECT rax, -7, 15
     SC SYS_VM_MAP, r14, 0, 0, 1, 2, 0
     EXPECT rax, -3, 16
-    SC SYS_VM_MAP, r14, 0, 0, 1, 0, 0
-    EXPECT rax, -3, 17
+    SC SYS_VM_MAP, r14, WIN+0x30000, 0, 1, 0, 0
+    EXPECT rax, WIN+0x30000, 17
+    SC SYS_CHANNEL_CREATE, WIN+0x30000, 0, 0, 0, 0, 0
+    EXPECT rax, -2, 61
+    SC SYS_VM_PROTECT, WIN+0x30000, 1, 3, 0, 0, 0
+    EXPECT rax, 0, 62
+    mov rax, WIN+0x30000
+    cmp [rax], rbx
+    je .open
+    EXIT 63
+.open:
+    SC SYS_VM_UNMAP, WIN+0x30000, 1, 0, 0, 0, 0
+    EXPECT rax, 0, 64
     SC SYS_VM_MAP, r14, 0, 0, 1, 8, 0
     EXPECT rax, -3, 18
     SC SYS_VM_MAP, r14, 0, 3, 2, 1, 0
@@ -1793,6 +1801,20 @@ BLOB vmnx
 ENDBLOB vmnx
 
 align 16
+BLOB vmnone
+    mov r15, DATA
+    VMOMK 1, r14, 1
+    SC SYS_VM_MAP, r14, 0, 0, 1, 3, 0
+    EXPECT rax, WIN, 2
+    mov r13, rax
+    mov qword [r13], 0x42
+    SC SYS_VM_PROTECT, r13, 1, 0, 0, 0, 0
+    EXPECT rax, 0, 3
+    mov rax, [r13]
+    EXIT 4
+ENDBLOB vmnone
+
+align 16
 BLOB vmwro
     mov r15, DATA
     VMOMK 1, r14, 1
@@ -1851,11 +1873,11 @@ BLOB vmlimits
     EXIT 2
 .placed:
     inc r12
-    cmp r12, 100
+    cmp r12, 600
     jb .fill
     EXIT 3
 .full:
-    cmp r12, 64
+    cmp r12, 512
     je .exact
     EXIT 4
 .exact:
@@ -1874,22 +1896,25 @@ BLOB vmlimits
     SC SYS_VM_UNMAP, rbx, 1, 0, 0, 0, 0
     EXPECT rax, 0, 7
     inc r12
-    cmp r12, 64
+    cmp r12, 512
     jb .drain
     SC SYS_VM_UNMAP, WIN, 1, 0, 0, 0, 0
     EXPECT rax, -13, 8
-    VMOMK 4096, r13, 9
-    SC SYS_VM_MAP, r13, 0, 0, 4096, 3, 0
+    VMOMK 16384, r13, 9
+    SC SYS_VM_MAP, r13, 0, 0, 16384, 3, 0
     EXPECT rax, WIN, 10
     mov rbp, rax
     mov rbx, 0x600D600D
-    mov [rbp + 0xFFFFF8], rbx
-    VMOMK 4096, r12, 11
-    SC SYS_VM_MAP, r12, 0, 0, 4096, 1, 0
-    EXPECT rax, WIN+0x1000000, 12
+    mov [rbp + 0x3FFFFF8], rbx
+    SC SYS_VM_MAP, r13, 0, 0, 16384, 1, 0
+    EXPECT rax, WIN+0x4000000, 11
+    cmp [rax + 0x3FFFFF8], rbx
+    je .shared
+    EXIT 12
+.shared:
     SC SYS_VM_MAP, r14, 0, 0, 1, 1, 0
     EXPECT rax, -4, 13
-    SC SYS_VM_UNMAP, rbp, 4096, 0, 0, 0, 0
+    SC SYS_VM_UNMAP, rbp, 16384, 0, 0, 0, 0
     EXPECT rax, 0, 14
     SC SYS_VM_MAP, r14, 0, 0, 1, 1, 0
     EXPECT rax, WIN, 15

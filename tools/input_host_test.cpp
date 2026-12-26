@@ -1,3 +1,4 @@
+#include <cosmos/ttyline.hpp>
 #include <cosmos/keymap.hpp>
 #include <cosmos/klog.hpp>
 #include <stdio.h>
@@ -115,6 +116,17 @@ static void ansi_tests() {
     expect(only(ansi(d, "\x1b[3~"), sym_key(Sym::Delete)) && only(ansi(d, "\x1b[5~"), sym_key(Sym::PageUp)), "ansi: tilde sequences");
     expect(only(ansi(d, "\x1b[15~"), sym_key(Sym::F5)) && only(ansi(d, "\x1b[24~"), sym_key(Sym::F12)), "ansi: function keys");
     expect(only(ansi(d, "\x1b[1;5C"), sym_key(Sym::Right, MOD_CTRL)), "ansi: modified arrows carry the modifier");
+    expect(only(ansi(d, "\x1c"), text_key('\\', MOD_CTRL)) && only(ansi(d, "\x1d"), text_key(']', MOD_CTRL)) && only(ansi(d, "\x1e"), text_key('^', MOD_CTRL)) && only(ansi(d, "\x1f"), text_key('_', MOD_CTRL)),
+           "ansi: the control bytes past Z become their own keys");
+    expect(only(ansi(d, "\x1b\x02"), text_key('b', MOD_ALT | MOD_CTRL)) && only(ansi(d, "\x1b\t"), sym_key(Sym::Tab, MOD_ALT)), "ansi: Escape before a control byte adds the Alt modifier");
+    bool round = true;
+    for (u32 b = 1; b < 0x20; ++b) {
+        if (b == 0x08 || b == '\t' || b == '\n' || b == '\r' || b == 0x1B) continue;
+        Key k[2];
+        u8 back[16];
+        round = round && d.feed(static_cast<u8>(b), k) == 1 && ttyline::encode_key(k[0].cp, 0, 0, k[0].shift(), k[0].alt(), k[0].ctrl(), false, back) == 1 && back[0] == b;
+    }
+    expect(round, "ansi: every control byte reaches a program as the byte that was typed");
     expect(only(ansi(d, "\x1b[1;3D"), sym_key(Sym::Left, MOD_ALT)) && only(ansi(d, "\x1b[1;2A"), sym_key(Sym::Up, MOD_SHIFT)), "ansi: alt and shift modifiers");
     expect(only(ansi(d, "\x1b[Z"), sym_key(Sym::Tab, MOD_SHIFT)), "ansi: back tab");
     expect(only(ansi(d, "\x1bx"), text_key('x', MOD_ALT)), "ansi: escape then a letter is alt plus the letter");

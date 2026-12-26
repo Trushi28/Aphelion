@@ -209,6 +209,8 @@ private:
     enum class State : u8 { Ground, Escape, Csi, Ss3 };
     static constexpr u32 MAX_PARAMS = 4;
 
+    static constexpr u32 control_letter(u8 b) { return b <= 26 ? 'a' + b - 1 : '@' + b; }
+
     u32 ground(u8 b, Key out[2]) {
         if (utf8_.pending() && (b & 0xC0) != 0x80) {
             u32 n = 0;
@@ -229,7 +231,7 @@ private:
         if (b == '\t') { out[0] = sym_key(Sym::Tab); return 1; }
         if (b == 0x7F || b == 0x08) { out[0] = sym_key(Sym::Backspace); return 1; }
         if (b == 0) return 0;
-        if (b < 0x20) { out[0] = text_key('a' + b - 1, MOD_CTRL); return 1; }
+        if (b < 0x20) { out[0] = text_key(control_letter(b), MOD_CTRL); return 1; }
         u32 cps[2];
         u32 k = utf8_.feed(b, cps);
         u32 n = 0;
@@ -245,6 +247,7 @@ private:
         if (b == 0x7F || b == 0x08) { out[0] = sym_key(Sym::Backspace, MOD_ALT); return 1; }
         if (b == '\r' || b == '\n') { out[0] = sym_key(Sym::Enter, MOD_ALT); return 1; }
         if (b >= 0x20 && b < 0x7F) { out[0] = text_key(b, MOD_ALT); return 1; }
+        if (b != 0 && b < 0x20) { out[0] = b == '\t' ? sym_key(Sym::Tab, MOD_ALT) : text_key(control_letter(b), MOD_ALT | MOD_CTRL); return 1; }
         return 0;
     }
 

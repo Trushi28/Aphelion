@@ -1,6 +1,7 @@
 #include <cosmos/clock.hpp>
 #include <cosmos/civil.hpp>
 #include <cosmos/cpu.hpp>
+#include <cosmos/nsclock.hpp>
 #include <cosmos/serial.hpp>
 
 namespace clock {
@@ -94,7 +95,9 @@ void sync() {
 }
 
 void tick(u32 apic_id) {
-    if (apic_id == g_bsp_id) __atomic_fetch_add(&g_ticks, 1, __ATOMIC_RELAXED);
+    if (apic_id != g_bsp_id) return;
+    __atomic_fetch_add(&g_ticks, 1, __ATOMIC_RELAXED);
+    nsclock::poll();
 }
 
 bool wall_valid() { return __atomic_load_n(&g_wall_valid, __ATOMIC_RELAXED); }

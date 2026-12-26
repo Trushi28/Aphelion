@@ -9,6 +9,7 @@
 #include <cosmos/apic.hpp>
 #include <cosmos/orbital.hpp>
 #include <cosmos/dma.hpp>
+#include <cosmos/iowake.hpp>
 
 namespace virtioblk {
 
@@ -91,6 +92,7 @@ static bool g_slot_ok[MAX_INFLIGHT];
 static volatile u32* g_msix_table = nullptr;
 static bool g_msix_ready = false;
 static u32 g_irq_count = 0;
+static iowake::Halt g_halt;
 static bool g_flush_ok = false;
 
 static orbital::Mutex g_dev_lock;
@@ -111,7 +113,7 @@ static bool map_bar_region(u64 phys_base) {
 
 static void* alloc_pages(u64 bytes) { return dma::alloc(bytes).virt; }
 static u64 virt_to_phys(void* v, u64 len = 1) { return dma::phys(v, len); }
-static u8* bounce_for(u32 slot) { return g_bounce_pool + static_cast<u64>(slot) * 512; }
+static u8* bounce_for(u32 slot) { return g_bounce_pool + static_cast<u64>(slot) * blockdev::REQUEST_BYTES; }
 
 static pci::Device g_found{};
 static bool g_found_flag = false;
@@ -136,6 +138,7 @@ u32 irq_count() { return __atomic_load_n(&g_irq_count, __ATOMIC_SEQ_CST); }
 static void completion_isr(idt::Frame*) {
     apic::eoi();
     __atomic_fetch_add(&g_irq_count, 1, __ATOMIC_SEQ_CST);
+    g_halt.completed();
 }
 
 static void notify_device() {
@@ -144,7 +147,7 @@ static void notify_device() {
     *notify = 0;
 }
 
-static void submit(u32 slot, u64 sector, bool write) {
+static void submit(u32 slot, u64 sector, u32 sectors, bool write) {
     g_hdrs[slot].type = write ? BLK_T_OUT : BLK_T_IN;
     g_hdrs[slot].reserved = 0;
     g_hdrs[slot].sector = sector;
@@ -153,7 +156,7 @@ static void submit(u32 slot, u64 sector, bool write) {
 
     u16 base = static_cast<u16>(slot * 3);
     g_desc[base + 0] = { virt_to_phys(&g_hdrs[slot]), sizeof(BlkReqHeader), DESC_F_NEXT, static_cast<u16>(base + 1) };
-    g_desc[base + 1] = { virt_to_phys(bounce_for(slot)), 512,
+    g_desc[base + 1] = { virt_to_phys(bounce_for(slot)), sectors * blockdev::SECTOR_BYTES,
                           static_cast<u16>(DESC_F_NEXT | (write ? 0 : DESC_F_WRITE)), static_cast<u16>(base + 2) };
     g_desc[base + 2] = { virt_to_phys(&g_status_arr[slot]), 1, DESC_F_WRITE, 0 };
 
@@ -187,7 +190,7 @@ static bool drain(u32 pending) {
     u64 irq_flags = cpu::irq_save();
     while (pending > 0) {
         if (used_idx() == g_used_seen) {
-            if (g_msix_ready) { cpu::sti_halt(); cpu::cli(); } else cpu::io_wait();
+            if (g_msix_ready) { g_halt.until_interrupt([] { return used_idx() != g_used_seen; }); } else cpu::io_wait();
             if (++waits > 20000000ull) {
                 cpu::irq_restore(irq_flags);
                 serial::writeln("[virtio-blk] request batch timed out");
@@ -345,7 +348,7 @@ bool init(u64 hhdm_offset) {
 
     g_hdrs = static_cast<BlkReqHeader*>(alloc_pages(sizeof(BlkReqHeader) * MAX_INFLIGHT));
     g_status_arr = static_cast<u8*>(alloc_pages(MAX_INFLIGHT));
-    g_bounce_pool = static_cast<u8*>(alloc_pages(512ull * MAX_INFLIGHT));
+    g_bounce_pool = static_cast<u8*>(alloc_pages(static_cast<u64>(blockdev::REQUEST_BYTES) * MAX_INFLIGHT));
     for (auto& d : g_slot_done) d = false;
     for (auto& o : g_slot_ok) o = false;
 
@@ -356,10 +359,10 @@ bool init(u64 hhdm_offset) {
     return true;
 }
 
-static bool run_batch(u64 start_sector, u64 count, bool write) {
+static bool run_batch(u64 start_sector, u32 sectors, bool write) {
     if (!g_present) return false;
-    u32 n = static_cast<u32>(count);
-    for (u32 i = 0; i < n; ++i) submit(i, start_sector + i, write);
+    const u32 n = blockdev::requests_for(sectors);
+    for (u32 i = 0; i < n; ++i) submit(i, start_sector + i * blockdev::REQUEST_SECTORS, blockdev::request_sectors(sectors, i), write);
     notify_device();
     if (!drain(n)) return false;
     bool ok = true;
@@ -371,11 +374,10 @@ bool HalDevice::read_sectors(u64 start_sector, u64 count, void* buf) {
     DevGuard guard;
     u8* dst = static_cast<u8*>(buf);
     while (count > 0) {
-        u64 batch = count < g_max_inflight ? count : g_max_inflight;
+        const u32 batch = blockdev::batch_sectors(count, g_max_inflight);
         if (!run_batch(start_sector, batch, false)) return false;
-        for (u64 i = 0; i < batch; ++i)
-            __builtin_memcpy(dst + i * 512, bounce_for(static_cast<u32>(i)), 512);
-        dst += batch * 512;
+        __builtin_memcpy(dst, bounce_for(0), static_cast<u64>(batch) * 512);
+        dst += static_cast<u64>(batch) * 512;
         start_sector += batch;
         count -= batch;
     }
@@ -386,11 +388,10 @@ bool HalDevice::write_sectors(u64 start_sector, u64 count, const void* buf) {
     DevGuard guard;
     const u8* src = static_cast<const u8*>(buf);
     while (count > 0) {
-        u64 batch = count < g_max_inflight ? count : g_max_inflight;
-        for (u64 i = 0; i < batch; ++i)
-            __builtin_memcpy(bounce_for(static_cast<u32>(i)), src + i * 512, 512);
+        const u32 batch = blockdev::batch_sectors(count, g_max_inflight);
+        __builtin_memcpy(bounce_for(0), src, static_cast<u64>(batch) * 512);
         if (!run_batch(start_sector, batch, true)) return false;
-        src += batch * 512;
+        src += static_cast<u64>(batch) * 512;
         start_sector += batch;
         count -= batch;
     }

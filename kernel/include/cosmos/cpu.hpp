@@ -6,6 +6,9 @@ namespace cpu {
 ALWAYS_INLINE void out8(u16 port, u8 val) {
     asm volatile("outb %0, %1" :: "a"(val), "Nd"(port) : "memory");
 }
+ALWAYS_INLINE void out8_string(u16 port, const void* data, u64 count) {
+    asm volatile("rep outsb" : "+S"(data), "+c"(count) : "d"(port) : "memory");
+}
 ALWAYS_INLINE u8 in8(u16 port) {
     u8 v; asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port) : "memory"); return v;
 }
@@ -35,6 +38,8 @@ ALWAYS_INLINE void wrmsr(u32 msr, u64 val) {
     asm volatile("wrmsr" :: "a"(lo), "d"(hi), "c"(msr) : "memory");
 }
 
+ALWAYS_INLINE void lfence() { asm volatile("lfence" ::: "memory"); }
+ALWAYS_INLINE void pause() { asm volatile("pause" ::: "memory"); }
 ALWAYS_INLINE u64 rdtsc() {
     u32 lo, hi;
     asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
@@ -59,7 +64,12 @@ ALWAYS_INLINE u64 irq_save() {
 ALWAYS_INLINE void irq_restore(u64 flags) {
     if (flags & (1ull << 9)) asm volatile("sti" ::: "memory");
 }
-NORETURN ALWAYS_INLINE void hang() { for (;;) { cli(); halt(); } }
+inline constinit void (*g_last_words)() = nullptr;
+
+NORETURN ALWAYS_INLINE void hang() {
+    if (g_last_words) g_last_words();
+    for (;;) { cli(); halt(); }
+}
 
 ALWAYS_INLINE u64 read_cr3() {
     u64 v; asm volatile("mov %%cr3, %0" : "=r"(v)); return v;
@@ -98,13 +108,30 @@ ALWAYS_INLINE void invlpg(u64 addr) {
 ALWAYS_INLINE void set_gs_base(u64 v) { wrmsr(0xC0000101, v); }
 ALWAYS_INLINE u64  get_gs_base()      { return rdmsr(0xC0000101); }
 
+inline constinit u64 g_open_lock = 0;
+
+ALWAYS_INLINE void note_open_lock() {
+    u64 flags, here;
+    asm volatile("pushfq; pop %0; lea 0(%%rip), %1" : "=r"(flags), "=r"(here) :: "memory");
+    if (__builtin_expect(flags & (1ull << 9), 0)) __atomic_store_n(&g_open_lock, here, __ATOMIC_RELAXED);
+}
+
 struct Spinlock {
     volatile int locked = 0;
     void lock() {
+        note_open_lock();
         while (__atomic_exchange_n(&locked, 1, __ATOMIC_ACQUIRE))
             while (locked) asm volatile("pause");
     }
     void unlock() { __atomic_store_n(&locked, 0, __ATOMIC_RELEASE); }
 };
+
+inline bool invariant_tsc() {
+    u32 a, b, c, d;
+    cpuid(0x80000000u, 0, &a, &b, &c, &d);
+    if (a < 0x80000007u) return false;
+    cpuid(0x80000007u, 0, &a, &b, &c, &d);
+    return (d & (1u << 8)) != 0;
+}
 
 }

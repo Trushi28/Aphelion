@@ -9,6 +9,7 @@ namespace {
 struct Channel;
 
 struct Message {
+    Message* next;
     u32 bytes;
     u32 handles;
     u8 data[MAX_BYTES];
@@ -27,6 +28,7 @@ public:
     Readiness ready() override;
     void retain() override { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release() override;
+    void drop(Message** pending);
     u32 type() const override { return STREAM_TYPE; }
 };
 
@@ -62,27 +64,56 @@ Readiness End::ready() {
     return r;
 }
 
-void drop_message(Message* m) {
-    for (u32 i = 0; i < m->handles; ++i) discard(m->parcels[i]);
-    kheap::free(m);
+u32 g_live = 0;
+
+bool claim_channel() {
+    if (__atomic_add_fetch(&g_live, 1, __ATOMIC_ACQ_REL) <= MAX_CHANNELS) return true;
+    __atomic_sub_fetch(&g_live, 1, __ATOMIC_ACQ_REL);
+    return false;
 }
 
-void End::release() {
+void free_channel(Channel* c) {
+    kheap::free(c);
+    __atomic_sub_fetch(&g_live, 1, __ATOMIC_ACQ_REL);
+}
+
+void End::drop(Message** pending) {
     if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) != 0) return;
     Channel* c = ch;
-    Message* doomed[QUEUE_DEPTH];
-    u32 n = 0;
     {
         Guard hold(c->mu);
         store(&c->closed[side], 1);
         u32 count = c->count[side];
-        for (u32 i = 0; i < count; ++i) doomed[n++] = c->slots[side][(c->head[side] + i) % QUEUE_DEPTH];
+        for (u32 i = 0; i < count; ++i) {
+            Message* m = c->slots[side][(c->head[side] + i) % QUEUE_DEPTH];
+            m->next = *pending;
+            *pending = m;
+        }
         c->head[side] = 0;
         store(&c->count[side], 0);
     }
     stream_event();
-    for (u32 i = 0; i < n; ++i) drop_message(doomed[i]);
-    if (__atomic_sub_fetch(&c->open_ends, 1, __ATOMIC_ACQ_REL) == 0) kheap::free(c);
+    if (__atomic_sub_fetch(&c->open_ends, 1, __ATOMIC_ACQ_REL) == 0) free_channel(c);
+}
+
+void End::release() {
+    Message* pending = nullptr;
+    drop(&pending);
+    while (pending) {
+        Message* m = pending;
+        pending = m->next;
+        for (u32 i = 0; i < m->handles; ++i) {
+            Parcel& p = m->parcels[i];
+            if (p.valid && p.stream && p.stream->type() == STREAM_TYPE) {
+                End* inner = static_cast<End*>(p.stream);
+                p = Parcel{};
+                inner->drop(&pending);
+            } else {
+                discard(p);
+            }
+        }
+        kheap::free(m);
+    }
 }
 
 struct Pin {
@@ -102,13 +133,19 @@ Result<End*> resolve(Domain& d, Lens l, Right need) {
 
 }
 
+u32 live_channels() { return load(&g_live); }
+
 Done create(Table& t, Lens* a, Lens* b) {
     *a = Lens();
     *b = Lens();
     Guard guard(t.lock);
     if (free_slots(t.domain) < 2) return Done::fail(Status::TableFull);
+    if (!claim_channel()) return Done::fail(Status::NoMemory);
     Channel* c = static_cast<Channel*>(kheap::alloc_zeroed(sizeof(Channel)));
-    if (!c) return Done::fail(Status::NoMemory);
+    if (!c) {
+        __atomic_sub_fetch(&g_live, 1, __ATOMIC_ACQ_REL);
+        return Done::fail(Status::NoMemory);
+    }
     new (&c->mu) orbital::Mutex();
     c->open_ends = 2;
     for (u32 i = 0; i < 2; ++i) {
@@ -119,13 +156,13 @@ Done create(Table& t, Lens* a, Lens* b) {
     }
     Result<Lens> ra = alloc_slot(t.domain, nullptr, nebula::Node{0, 0}, nebula::Node{0, 0}, END_RIGHTS, false, 0, "channel", &c->ends[0]);
     if (!ra.ok()) {
-        kheap::free(c);
+        free_channel(c);
         return Done::fail(ra.status());
     }
     Result<Lens> rb = alloc_slot(t.domain, nullptr, nebula::Node{0, 0}, nebula::Node{0, 0}, END_RIGHTS, false, 0, "channel", &c->ends[1]);
     if (!rb.ok()) {
         (void)close(t.domain, ra.value());
-        if (__atomic_sub_fetch(&c->open_ends, 1, __ATOMIC_ACQ_REL) == 0) kheap::free(c);
+        if (__atomic_sub_fetch(&c->open_ends, 1, __ATOMIC_ACQ_REL) == 0) free_channel(c);
         return Done::fail(rb.status());
     }
     *a = ra.value();

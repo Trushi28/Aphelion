@@ -1,0 +1,121 @@
+suite-static
+suite-dynamic
+suite-pie
+cxx-dynamic
+cxx-static
+cat words.txt
+sort words.txt
+sort -rn nums.txt
+sort --parallel=4 -S 1M big.txt -o sorted.txt
+sha256sum big.txt sorted.txt words.txt
+md5sum words.txt
+wc big.txt words.txt
+uniq -c words.txt
+seq 1 7 100
+seq -f %05.2f 1 0.5 4
+head -n 3 words.txt
+cut -d: -f2 table.txt
+tac words.txt
+factor 1234567890 9999999967 18446744073709551615
+ls
+ls -a missing
+grep -n an words.txt
+grep -P "(?<=b)an" words.txt
+grep -c zzz words.txt
+sed s/a/A/g words.txt
+sed -i s/apple/pear/ edit.txt
+cat edit.txt
+gawk -F: "{t+=$3} END {print t, NR; exit 3}" table.txt
+xz -k -T2 big.txt
+xz -l big.txt.xz
+xz -dc words.xz
+zstd -q -T4 -19 big.txt -o big.zst
+zstd -q -d big.zst -o big.out
+diff big.out big.txt
+diff words.txt edit.txt
+gzip -9 -n big.out
+sha256sum big.out.gz
+sqlite3 -init /dev/null t.db ".read q.sql"
+sqlite3 -init /dev/null t.db "select count(*),min(a) from t where b > 5"
+lua -e "print(string.rep([[ab]],3),2^10,#arg)"
+lua t.lua
+bash -c "echo $((6*7)); exit 5"
+bash t.sh
+jq ".a[1].b, (.a|length)" t.json
+bc -q t.bc
+find . -name "*.txt" -newer nothing
+find . -name "w*" -type f -size -4
+make -f t.mk
+make -f t.mk clean
+ninja --version
+go-hello
+rust-hello
+terminal ls
+terminal ls -d --color=auto tmp
+terminal grep --color=auto -n an words.txt
+terminal seq 3
+terminal tty -s
+terminal sqlite3 -init /dev/null t.db "select count(*),min(a) from t where b > 5"
+terminal bash -c "[ -t 0 ] && [ -t 1 ] && echo typed; echo $COLUMNS; stty -a | head -n 1"
+terminal diff --color=auto words.txt edit.txt
+lua -i
+		> 
+	print(6*7)\r	[\r\n]42\r\n.*> 
+	x = {}\r	> $
+	print(#x + 1)\r	[\r\n]1\r\n
+	\x04	
+sqlite3 -init /dev/null
+		-> 
+	select 40+2;\r	42.*-> 
+	.quit\r	
+cat
+	abx\x7fc\r	abc\r\n
+	\x04	
+bash --norc -i
+		\$ 
+	echo $((6*7)) | cat\r	[\r\n]42\r\n.*\$ 
+	for i in a b; do echo $i$i; done\r	[\r\n]aa\r\nbb\r\n.*\$ 
+	sleep 30\r	sleep 30\r\n
+	\x03	\^C.*\$ 
+	exit 3\r	
+less words.txt
+		apple
+	q	
+bc -q
+	2^64\r	18446744073709551616\r\n
+	quit\r	
+vim -u NONE -i NONE -n new.txt
+		new\.txt
+	ityped here	typed here
+	\x1b:wq\r	
+cat new.txt
+bash --norc --noprofile -i
+		\$ 
+	sleep 30\r	sleep 30\r\n
+	\x03	\^C.*\$ 
+	echo $((10+4))\r	[\r\n]14\r\n.*\$ 
+	sleep 30\r	sleep 30\r\n
+	\x03	\^C.*\$ 
+	echo $((20+4))\r	[\r\n]24\r\n.*\$ 
+	sleep 30\r	sleep 30\r\n
+	\x03	\^C.*\$ 
+	echo $((30+4))\r	[\r\n]34\r\n.*\$ 
+	sleep 30\r	sleep 30\r\n
+	\x03	\^C.*\$ 
+	echo $((40+4))\r	[\r\n]44\r\n.*\$ 
+	sleep 30\r	sleep 30\r\n
+	\x03	\^C.*\$ 
+	echo $((50+4))\r	[\r\n]54\r\n.*\$ 
+	sleep 30\r	sleep 30\r\n
+	\x03	\^C.*\$ 
+	echo $((60+4))\r	[\r\n]64\r\n.*\$ 
+	sleep 30\r	sleep 30\r\n
+	\x03	\^C.*\$ 
+	echo $((70+4))\r	[\r\n]74\r\n.*\$ 
+	sleep 30\r	sleep 30\r\n
+	\x03	\^C.*\$ 
+	echo $((80+4))\r	[\r\n]84\r\n.*\$ 
+	while :; do sleep 5; done\r	done\r\n
+	\x03	\^C.*\$ 
+	echo $((40+2))\r	[\r\n]42\r\n.*\$ 
+	exit 4\r	

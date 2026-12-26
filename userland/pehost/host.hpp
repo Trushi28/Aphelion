@@ -127,6 +127,7 @@ i64 load(P& p, const u8* file, usize size, const ImportTable& imports, Prepared*
     u8* raw = reinterpret_cast<u8*>(out);
     for (usize i = 0; i < sizeof(*out); ++i) raw[i] = 0;
     modules::reset(&imports);
+    memory::reset();
     pe::Status st = pe::parse(file, size, &out->image);
     if (st != pe::Status::Ok) return refuse(p, STATUS_INVALID_IMAGE_FORMAT, "image refused", pe::status_name(st));
     const pe::Image& img = out->image;

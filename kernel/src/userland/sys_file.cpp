@@ -1,6 +1,9 @@
 #include "internal.hpp"
+#include <cosmos/clock.hpp>
 #include <cosmos/handleabi.hpp>
 #include <cosmos/fileabi.hpp>
+#include <cosmos/timemath.hpp>
+#include <cosmos/timesrc.hpp>
 #include <cosmos/lens_channel.hpp>
 
 namespace userland::impl {
@@ -13,6 +16,19 @@ i64 fetch_path(Process* p, u64 uva, u64 len, char (&dst)[fileabi::MAX_PATH + 1])
     dst[len] = 0;
     if (!fileabi::path_text_ok(dst, len)) return userabi::ERR_INVAL;
     return 0;
+}
+
+void fill_entry(const nebula::Entry& e, fileabi::DirEntry* out) {
+    out->size = e.size;
+    out->mtime_ms = e.mtime_ms;
+    out->kind = e.kind == nebula::Kind::Dir ? fileabi::KIND_DIRECTORY : fileabi::KIND_FILE;
+    u32 n = 0;
+    while (e.name[n] && n + 1 < fileabi::NAME_CAP) {
+        out->name[n] = e.name[n];
+        ++n;
+    }
+    out->name[n] = 0;
+    out->name_len = n;
 }
 
 struct DirPick {
@@ -29,22 +45,64 @@ bool dir_pick(void* ctx, const nebula::Entry& e) {
         return true;
     }
     d->found = true;
-    d->entry.size = e.size;
-    d->entry.mtime_ms = e.mtime_ms;
-    d->entry.kind = e.kind == nebula::Kind::Dir ? fileabi::KIND_DIRECTORY : fileabi::KIND_FILE;
-    u32 n = 0;
-    while (e.name[n] && n + 1 < fileabi::NAME_CAP) {
-        d->entry.name[n] = e.name[n];
-        ++n;
-    }
-    d->entry.name[n] = 0;
-    d->entry.name_len = n;
+    fill_entry(e, &d->entry);
     return false;
 }
+
+volatile u32 g_listings = 0;
+volatile u32 g_listed_entries = 0;
+
+class ListingObj final : public lens::Stream {
+public:
+    nebula::Listing listing;
+    u32 refs;
+
+    const char* name() const override { return "listing"; }
+    lens::Result<usize> read(lens::Bytes) override { return lens::Result<usize>::fail(lens::Status::Unsupported); }
+    lens::Result<usize> write(lens::ConstBytes) override { return lens::Result<usize>::fail(lens::Status::Unsupported); }
+    lens::Readiness ready() override { return lens::Ready::Readable; }
+    void retain() override { __atomic_add_fetch(&refs, 1u, __ATOMIC_ACQ_REL); }
+    void release() override {
+        if (__atomic_sub_fetch(&refs, 1u, __ATOMIC_ACQ_REL) == 0) destroy();
+    }
+    u32 type() const override { return LISTING_STREAM_TYPE; }
+    void destroy() {
+        __atomic_sub_fetch(&g_listed_entries, listing.count, __ATOMIC_ACQ_REL);
+        nebula::release(listing);
+        __atomic_sub_fetch(&g_listings, 1u, __ATOMIC_RELAXED);
+        kheap::free(this);
+    }
+};
+
+i64 listed_entry(lens::Slot* s, DirPick* pick) {
+    if (s->stream->type() != LISTING_STREAM_TYPE) return fileabi::ERR_WRONGTYPE;
+    if (!s->rights.has(lens::Right::Enumerate)) return handleabi::ERR_DENIED;
+    const nebula::Listing& l = static_cast<ListingObj*>(s->stream)->listing;
+    if (pick->index >= l.count) return 0;
+    pick->found = true;
+    fill_entry(l.items[pick->index], &pick->entry);
+    return 0;
+}
+
+struct Bounce {
+    u8 small[fileabi::SMALL_IO];
+    u8* data;
+
+    explicit Bounce(u64 bytes) : data(small) {
+        if (bytes > sizeof(small)) data = static_cast<u8*>(kheap::alloc(static_cast<usize>(bytes)));
+    }
+    ~Bounce() {
+        if (data && data != small) kheap::free(data);
+    }
+    Bounce(const Bounce&) = delete;
+    Bounce& operator=(const Bounce&) = delete;
+};
 
 static_assert(nebula::NAME_BYTES + 1 <= fileabi::NAME_CAP, "a directory entry name must fit the user record");
 
 }
+
+u32 live_listings() { return __atomic_load_n(&g_listings, __ATOMIC_RELAXED); }
 
 i64 sys_file_open(idt::Frame* f) {
     Process* p = current_process();
@@ -69,28 +127,32 @@ i64 sys_file_read(idt::Frame* f) {
     Process* p = current_process();
     u64 n = fileabi::clamp_io(f->r10);
     if (n == 0) return 0;
-    u8 bounce[fileabi::MAX_IO] = {};
-    if (!user_write(p, f->rdx, bounce, n)) return userabi::ERR_FAULT;
+    Bounce bounce(n);
+    if (!bounce.data) return userabi::ERR_LIMIT;
+    __builtin_memset(bounce.data, 0, n);
+    if (!user_write(p, f->rdx, bounce.data, n)) return userabi::ERR_FAULT;
     usize got = 0;
     {
         TableGuard guard(p->handles.lock);
-        lens::Result<usize> r = lens::read(p->handles.domain, lens::Lens(f->rdi), f->rsi, lens::Bytes(bounce, n));
+        lens::Result<usize> r = lens::read(p->handles.domain, lens::Lens(f->rdi), f->rsi, lens::Bytes(bounce.data, n));
         if (!r.ok()) return fileabi::error_of(r.status());
         got = r.value();
     }
     if (got > n) return userabi::ERR_INVAL;
-    if (got && !user_write(p, f->rdx, bounce, got)) return userabi::ERR_FAULT;
+    if (got && !user_write(p, f->rdx, bounce.data, got)) return userabi::ERR_FAULT;
     return static_cast<i64>(got);
 }
 
 i64 sys_file_write(idt::Frame* f) {
     Process* p = current_process();
     u64 n = fileabi::clamp_io(f->r10);
-    if (n == 0) return 0;
-    u8 bounce[fileabi::MAX_IO];
-    if (!user_read(p, f->rdx, bounce, n)) return userabi::ERR_FAULT;
+    Bounce bounce(n ? n : 1);
+    if (!bounce.data) return userabi::ERR_LIMIT;
+    if (n && !user_read(p, f->rdx, bounce.data, n)) return userabi::ERR_FAULT;
     TableGuard guard(p->handles.lock);
-    lens::Result<usize> r = lens::write(p->handles.domain, lens::Lens(f->rdi), f->rsi, lens::ConstBytes(bounce, n));
+    const lens::Lens file(f->rdi);
+    const lens::ConstBytes data(bounce.data, n);
+    lens::Result<usize> r = f->rsi == fileabi::AT_END ? lens::append(p->handles.domain, file, data) : lens::write(p->handles.domain, file, f->rsi, data);
     if (!r.ok()) return fileabi::error_of(r.status());
     if (r.value() > n) return userabi::ERR_INVAL;
     return static_cast<i64>(r.value());
@@ -107,6 +169,10 @@ i64 sys_file_stat(idt::Frame* f) {
         if (!k.ok()) return fileabi::error_of(k.status());
         if (k.value() == lens::NodeKind::Stream) {
             st.kind = fileabi::KIND_STREAM;
+            lens::Result<u64> held = lens::waiting_in(p->handles.domain, l);
+            if (held.ok()) st.size = held.value();
+            lens::Result<u32> fate = lens::fate_of(p->handles.domain, l);
+            if (fate.ok()) st.flags = fate.value();
         } else {
             lens::Result<nebula::Info> info = lens::stat(p->handles.domain, l);
             if (!info.ok()) return fileabi::error_of(info.status());
@@ -116,7 +182,8 @@ i64 sys_file_stat(idt::Frame* f) {
                 lens::Result<u64> live = lens::size(p->handles.domain, l);
                 if (live.ok()) st.size = live.value();
             }
-            st.mtime_ms = info.value().mtime_ms;
+            lens::Result<u64> when = lens::time_of(p->handles.domain, l);
+            st.mtime_ms = when.ok() ? when.value() : info.value().mtime_ms;
             st.links = info.value().links;
             st.flags = fileabi::stat_flags(info.value().read_only, info.value().dynamic);
         }
@@ -183,7 +250,7 @@ i64 sys_file_rename(idt::Frame* f) {
     if (e) return e;
     TableGuard guard(p->handles.lock);
     lens::Lens dir(f->rdi);
-    lens::Done d = lens::rename(p->handles.domain, dir, from, dir, to, (flags & fileabi::RENAME_REPLACE) != 0);
+    lens::Done d = lens::rename(p->handles.domain, dir, from, dir, to, (flags & fileabi::RENAME_REPLACE) != 0, (flags & fileabi::RENAME_UNWRITTEN) != 0);
     return d.ok() ? 0 : fileabi::error_of(d.status());
 }
 
@@ -194,6 +261,14 @@ i64 sys_file_resize(idt::Frame* f) {
     return d.ok() ? 0 : fileabi::error_of(d.status());
 }
 
+i64 sys_file_set_time(idt::Frame* f) {
+    Process* p = current_process();
+    if (!fileabi::time_ok(f->rsi)) return userabi::ERR_INVAL;
+    TableGuard guard(p->handles.lock);
+    lens::Done d = lens::set_time(p->handles.domain, lens::Lens(f->rdi), f->rsi == fileabi::TIME_NOW ? clock::now_ms() : f->rsi);
+    return d.ok() ? 0 : fileabi::error_of(d.status());
+}
+
 i64 sys_dir_entry(idt::Frame* f) {
     Process* p = current_process();
     DirPick pick{};
@@ -201,12 +276,48 @@ i64 sys_dir_entry(idt::Frame* f) {
     if (!user_write(p, f->rdx, &pick.entry, sizeof(pick.entry))) return userabi::ERR_FAULT;
     {
         TableGuard guard(p->handles.lock);
-        lens::Result<lens::EnumSummary> r = lens::enumerate(p->handles.domain, lens::Lens(f->rdi), &dir_pick, &pick, true);
-        if (!r.ok()) return fileabi::error_of(r.status());
+        lens::Result<lens::Slot*> sr = lens::slot_of(p->handles.domain, lens::Lens(f->rdi));
+        if (!sr.ok()) return fileabi::error_of(sr.status());
+        if (sr.value()->kind == lens::NodeKind::Stream) {
+            i64 e = listed_entry(sr.value(), &pick);
+            if (e) return e;
+        } else {
+            lens::Result<lens::EnumSummary> r = lens::enumerate(p->handles.domain, lens::Lens(f->rdi), &dir_pick, &pick, true);
+            if (!r.ok()) return fileabi::error_of(r.status());
+        }
     }
     if (!pick.found) return fileabi::DIR_END;
     if (!user_write(p, f->rdx, &pick.entry, sizeof(pick.entry))) return userabi::ERR_FAULT;
     return 0;
+}
+
+i64 sys_dir_list(idt::Frame* f) {
+    Process* p = current_process();
+    u64 raw = 0;
+    if (!user_write(p, f->rsi, &raw, sizeof(raw))) return userabi::ERR_FAULT;
+    ListingObj* o = static_cast<ListingObj*>(kheap::alloc_zeroed(sizeof(ListingObj)));
+    if (!o) return userabi::ERR_LIMIT;
+    new (o) ListingObj();
+    __atomic_add_fetch(&g_listings, 1u, __ATOMIC_RELAXED);
+    TableGuard guard(p->handles.lock);
+    lens::Done listed = lens::collect(p->handles.domain, lens::Lens(f->rdi), &o->listing, true, false);
+    u32 held = __atomic_add_fetch(&g_listed_entries, o->listing.count, __ATOMIC_ACQ_REL);
+    if (!listed.ok() || o->listing.truncated || held > fileabi::MAX_LISTED_ENTRIES) {
+        o->destroy();
+        return listed.ok() ? userabi::ERR_LIMIT : fileabi::error_of(listed.status());
+    }
+    lens::Result<lens::Lens> made = lens::alloc_slot(p->handles.domain, nullptr, nebula::Node{0, 0}, nebula::Node{0, 0},
+                                                     fileabi::LISTING_RIGHTS, false, 0, "listing", o);
+    if (!made.ok()) {
+        o->destroy();
+        return handleabi::error_of(made.status());
+    }
+    raw = made.value().raw;
+    if (!user_write(p, f->rsi, &raw, sizeof(raw))) {
+        (void)lens::close(p->handles.domain, made.value());
+        return userabi::ERR_FAULT;
+    }
+    return static_cast<i64>(o->listing.count);
 }
 
 i64 sys_pipe_create(idt::Frame* f) {
@@ -226,6 +337,32 @@ i64 sys_pipe_create(idt::Frame* f) {
         return userabi::ERR_FAULT;
     }
     return 0;
+}
+
+i64 sys_cord_create(idt::Frame* f) {
+    Process* p = current_process();
+    if (f->rdi == 0 || f->rdi > fileabi::MAX_PIPE_BYTES || (f->rsi & ~handleabi::CORD_FLAGS) != 0) return userabi::ERR_INVAL;
+    u64 pair[2] = { 0, 0 };
+    if (!user_write(p, f->rdx, pair, sizeof(pair))) return userabi::ERR_FAULT;
+    TableGuard guard(p->handles.lock);
+    lens::Lens a, b;
+    lens::Done d = lens::make_cord(p->handles.domain, static_cast<usize>(f->rdi), static_cast<u32>(f->rsi), &a, &b);
+    if (!d.ok()) return handleabi::error_of(d.status());
+    pair[0] = a.raw;
+    pair[1] = b.raw;
+    if (!user_write(p, f->rdx, pair, sizeof(pair))) {
+        (void)lens::close(p->handles.domain, a);
+        (void)lens::close(p->handles.domain, b);
+        return userabi::ERR_FAULT;
+    }
+    return 0;
+}
+
+i64 sys_cord_finish(idt::Frame* f) {
+    Process* p = current_process();
+    if (f->rsi > handleabi::CORD_BROKEN) return userabi::ERR_INVAL;
+    TableGuard guard(p->handles.lock);
+    return handleabi::error_of(lens::finish_cord(p->handles.domain, lens::Lens(f->rdi), f->rsi == handleabi::CORD_BROKEN).status());
 }
 
 i64 sys_process_create(idt::Frame* f) {
@@ -277,6 +414,31 @@ i64 sys_process_status(idt::Frame* f) {
         status = o->proc->status;
     }
     if (!user_write(p, f->rsi, &status, sizeof(status))) return userabi::ERR_FAULT;
+    return 0;
+}
+
+i64 sys_process_usage(idt::Frame* f) {
+    Process* p = current_process();
+    const u64 khz = timesrc::tsc_khz();
+    if (khz == 0) return userabi::ERR_NOSYS;
+    userabi::UsageRecord out{};
+    if (!user_write(p, f->rsi, &out, sizeof(out))) return userabi::ERR_FAULT;
+    orbital::Meter whole{}, own{};
+    if (f->rdi == 0) {
+        own = orbital::settle_meter();
+        whole = orbital::read_meter(p->meter);
+    } else {
+        TableGuard guard(p->handles.lock);
+        lens::Result<lens::Slot*> sr = lens::slot_of(p->handles.domain, lens::Lens(f->rdi));
+        if (!sr.ok()) return handleabi::error_of(sr.status());
+        ProcessObj* o = process_of(sr.value());
+        if (!o) return userabi::ERR_INVAL;
+        if (!sr.value()->rights.has(lens::Right::Read)) return handleabi::ERR_DENIED;
+        whole = orbital::read_meter(o->proc->meter);
+    }
+    const auto ns = [khz](u64 cycles) { return timemath::muldiv(cycles, 1000000, khz); };
+    out = { ns(whole.user), ns(whole.kernel), ns(own.user), ns(own.kernel) };
+    if (!user_write(p, f->rsi, &out, sizeof(out))) return userabi::ERR_FAULT;
     return 0;
 }
 

@@ -3,6 +3,20 @@
 
 namespace blockdev {
 
+constexpr u32 SECTOR_BYTES = 512;
+constexpr u32 REQUEST_SECTORS = 8;
+constexpr u32 REQUEST_BYTES = REQUEST_SECTORS * SECTOR_BYTES;
+
+constexpr u32 requests_for(u32 sectors) { return (sectors + REQUEST_SECTORS - 1) / REQUEST_SECTORS; }
+constexpr u32 request_sectors(u32 sectors, u32 request) {
+    const u32 left = sectors - request * REQUEST_SECTORS;
+    return left < REQUEST_SECTORS ? left : REQUEST_SECTORS;
+}
+constexpr u32 batch_sectors(u64 left, u32 inflight) {
+    const u32 most = inflight * REQUEST_SECTORS;
+    return left < most ? static_cast<u32>(left) : most;
+}
+
 struct Device {
     virtual bool read_sector(u64 sector, void* buf512) = 0;
     virtual bool write_sector(u64 sector, const void* buf512) = 0;

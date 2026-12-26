@@ -2,6 +2,11 @@
 
 namespace term {
 
+constexpr u16 LINE_DRAWING[31] = {
+    0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0, 0x00B1, 0x2424, 0x240B, 0x2518, 0x2510, 0x250C, 0x2514, 0x253C, 0x23BA,
+    0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534, 0x252C, 0x2502, 0x2264, 0x2265, 0x03C0, 0x2260, 0x00A3, 0x00B7,
+};
+
 u32 xterm_256(const Palette& p, u32 index) {
     if (index < PALETTE_SIZE) return p.ansi[index];
     if (index < 232) {
@@ -43,10 +48,79 @@ void Terminal::reset() {
     state_ = State::Ground;
     param_count_ = 0;
     param_seen_ = false;
-    private_ = false;
+    sub_ = 0;
+    prefix_ = between_ = 0;
     decoder_ = utf8::Decoder{};
+    last_cp_ = 0;
+    reply_used_ = 0;
+    alternate_ = false;
+    soft_reset();
+}
+
+void Terminal::soft_reset() {
+    top_ = 0;
+    bottom_ = rows_ - 1;
     autowrap_ = true;
     cursor_visible_ = true;
+    app_cursor_ = false;
+    newline_ = true;
+    line_drawing_[0] = line_drawing_[1] = false;
+    charset_ = 0;
+    reset_colors();
+    mark_cursor();
+}
+
+void Terminal::set_alternate(Cell* storage) {
+    if (!alternate_) alt_ = storage;
+}
+
+void Terminal::enter_alternate() {
+    if (alternate_ || !alt_) return;
+    mem::copy(alt_, grid_, static_cast<usize>(cols_) * rows_ * sizeof(Cell));
+    alternate_ = true;
+    ++alternates_;
+}
+
+void Terminal::leave_alternate() {
+    if (!alternate_) return;
+    mem::copy(grid_, alt_, static_cast<usize>(cols_) * rows_ * sizeof(Cell));
+    alternate_ = false;
+    mark_all_dirty();
+}
+
+void Terminal::reply(const char* text) {
+    u32 n = 0;
+    while (text[n]) ++n;
+    if (reply_used_ + n > REPLY_BYTES) return;
+    mem::copy(reply_ + reply_used_, text, n);
+    reply_used_ += n;
+}
+
+void Terminal::reply_number(u32 value) {
+    char text[12];
+    u32 at = sizeof(text);
+    text[--at] = 0;
+    do text[--at] = static_cast<char>('0' + value % 10);
+    while (value /= 10);
+    reply(text + at);
+}
+
+u32 Terminal::take_reply(char* out, u32 max) {
+    u32 n = reply_used_ < max ? reply_used_ : max;
+    mem::copy(out, reply_, n);
+    mem::move(reply_, reply_ + n, reply_used_ - n);
+    reply_used_ -= n;
+    return n;
+}
+
+void Terminal::report(u32 what) {
+    if (what == 5) reply("\x1b[0n");
+    if (what != 6 || reply_used_ + 14 > REPLY_BYTES) return;
+    reply("\x1b[");
+    reply_number(cy_ + 1);
+    reply(";");
+    reply_number(cx_ + 1);
+    reply("R");
 }
 
 Cell Terminal::blank() const { return Cell{ make_glyph(' ', 0), fg_, bg_ }; }
@@ -130,7 +204,7 @@ void Terminal::scroll_up(u32 n) {
     if (n > height) n = height;
 
     mark_cursor();
-    if (hist_cap_ && top_ == 0 && bottom_ == rows_ - 1) push_history(n);
+    if (hist_cap_ && !alternate_ && top_ == 0 && bottom_ == rows_ - 1) push_history(n);
     for (u32 r = top_; r + n <= bottom_; ++r)
         mem::move(&at(0, r), &at(0, r + n), cols_ * sizeof(Cell));
     Cell b = blank();
@@ -172,6 +246,7 @@ void Terminal::set_history(Cell* storage, u32 lines) {
 }
 
 bool Terminal::scroll_view(i32 lines) {
+    if (alternate_) return false;
     i64 target = static_cast<i64>(view_) + lines;
     if (target < 0) target = 0;
     if (target > static_cast<i64>(hist_count_)) target = hist_count_;
@@ -355,7 +430,7 @@ void Terminal::control(u8 b) {
         case '\n':
         case 0x0B:
         case 0x0C:
-            carriage_return();
+            if (newline_) carriage_return();
             line_feed();
             break;
         case '\r':
@@ -372,6 +447,10 @@ void Terminal::control(u8 b) {
             move_to(next >= cols_ ? cols_ - 1 : next, cy_);
             break;
         }
+        case 0x0E:
+        case 0x0F:
+            charset_ = b == 0x0E;
+            break;
         case 0x1B:
             state_ = State::Escape;
             break;
@@ -400,6 +479,24 @@ void Terminal::restore_cursor() {
     attr_ = saved_attr_;
 }
 
+u32 Terminal::color_params(u32 at, u32* target) const {
+    u32 parts = 0;
+    while (at + 1 + parts < param_count_ && (sub_ >> (at + 1 + parts) & 1)) ++parts;
+    const bool joined = parts != 0;
+    if (!joined) parts = param_count_ - at - 1;
+    const u32* p = params_ + at + 1;
+    if (parts >= 2 && p[0] == 5) {
+        if (target) *target = xterm_256(palette_, p[1] & 0xFF);
+        return joined ? parts : 2;
+    }
+    if (parts >= 4 && p[0] == 2) {
+        if (joined && parts >= 5) ++p;
+        if (target) *target = ((p[1] & 0xFF) << 16) | ((p[2] & 0xFF) << 8) | (p[3] & 0xFF);
+        return joined ? parts : 4;
+    }
+    return parts;
+}
+
 void Terminal::sgr() {
     if (param_count_ == 0) { reset_colors(); return; }
     for (u32 i = 0; i < param_count_; ++i) {
@@ -407,7 +504,7 @@ void Terminal::sgr() {
         if (p == 0) reset_colors();
         else if (p == 1) attr_ |= BOLD;
         else if (p == 2) attr_ |= DIM;
-        else if (p == 4) attr_ |= UNDERLINE;
+        else if (p == 4 || p == 21) attr_ |= UNDERLINE;
         else if (p == 7) attr_ |= REVERSE;
         else if (p == 22) attr_ &= ~(BOLD | DIM);
         else if (p == 24) attr_ &= ~UNDERLINE;
@@ -418,30 +515,50 @@ void Terminal::sgr() {
         else if (p == 49) bg_ = palette_.default_bg;
         else if (p >= 90 && p <= 97) fg_ = palette_.ansi[8 + p - 90];
         else if (p >= 100 && p <= 107) bg_ = palette_.ansi[8 + p - 100];
-        else if (p == 38 || p == 48) {
-            u32* target = p == 38 ? &fg_ : &bg_;
-            if (i + 1 < param_count_ && params_[i + 1] == 5 && i + 2 < param_count_) {
-                *target = xterm_256(palette_, params_[i + 2] & 0xFF);
-                i += 2;
-            } else if (i + 1 < param_count_ && params_[i + 1] == 2 && i + 4 < param_count_) {
-                *target = ((params_[i + 2] & 0xFF) << 16) | ((params_[i + 3] & 0xFF) << 8) | (params_[i + 4] & 0xFF);
-                i += 4;
-            } else {
-                i = param_count_;
-            }
+        else if (p == 38 || p == 48 || p == 58) i += color_params(i, p == 38 ? &fg_ : p == 48 ? &bg_ : nullptr);
+        if (p == 4 && i + 1 < param_count_ && (sub_ >> (i + 1) & 1) && params_[i + 1] == 0) attr_ &= ~UNDERLINE;
+        while (i + 1 < param_count_ && (sub_ >> (i + 1) & 1)) ++i;
+    }
+}
+
+void Terminal::private_mode(bool set) {
+    for (u32 i = 0; i < param_count_; ++i) {
+        switch (params_[i]) {
+            case 1: app_cursor_ = set; break;
+            case 7: autowrap_ = set; break;
+            case 25: cursor_visible_ = set; mark_cursor(); break;
+            case 47:
+            case 1047:
+                if (set) enter_alternate();
+                else leave_alternate();
+                break;
+            case 1049:
+                if (set) {
+                    save_cursor();
+                    enter_alternate();
+                    fill(0, 0, cols_ - 1, rows_ - 1);
+                } else {
+                    leave_alternate();
+                    restore_cursor();
+                }
+                break;
+            case 1048:
+                if (set) save_cursor();
+                else restore_cursor();
+                break;
+            default: break;
         }
     }
 }
 
 void Terminal::csi_final(u8 b) {
-    if (private_) {
-        bool set = b == 'h';
-        if ((b == 'h' || b == 'l') && param_count_ > 0) {
-            for (u32 i = 0; i < param_count_; ++i) {
-                if (params_[i] == 25) { cursor_visible_ = set; mark_cursor(); }
-                else if (params_[i] == 7) autowrap_ = set;
-            }
-        }
+    if (between_) {
+        if (between_ == '!' && b == 'p') soft_reset();
+        return;
+    }
+    if (prefix_) {
+        if (prefix_ == '?' && (b == 'h' || b == 'l')) private_mode(b == 'h');
+        else if (prefix_ == '>' && b == 'c') reply("\x1b[>0;10;0c");
         return;
     }
     u32 n = param(0, 1);
@@ -465,6 +582,24 @@ void Terminal::csi_final(u8 b) {
         case 'X': erase_chars(n); break;
         case 'S': scroll_up(n); break;
         case 'T': scroll_down(n); break;
+        case 'Z': move_to(cx_ / TAB_WIDTH + (cx_ % TAB_WIDTH != 0) > n ? (cx_ / TAB_WIDTH + (cx_ % TAB_WIDTH != 0) - n) * TAB_WIDTH : 0, cy_); break;
+        case 'I': move_to(n < cols_ ? (cx_ / TAB_WIDTH + n) * TAB_WIDTH : cols_, cy_); break;
+        case 'a': move_to(cx_ + n, cy_); break;
+        case 'e': move_to(cx_, cy_ + n); break;
+        case '`': move_to(param(0, 1) - 1, cy_); break;
+        case 'b':
+            if (n > cols_ * rows_) n = cols_ * rows_;
+            for (u32 i = 0; last_cp_ && i < n; ++i) put_cp(last_cp_);
+            break;
+        case 'n': report(param_count_ ? params_[0] : 0); break;
+        case 'c':
+            if (param(0, 0) == 0) reply("\x1b[?62;22c");
+            break;
+        case 'h':
+        case 'l':
+            for (u32 i = 0; i < param_count_; ++i)
+                if (params_[i] == 20) newline_ = b == 'h';
+            break;
         case 'm': sgr(); break;
         case 's': save_cursor(); break;
         case 'u': restore_cursor(); break;
@@ -485,17 +620,28 @@ void Terminal::escape_final(u8 b) {
             state_ = State::Csi;
             param_count_ = 0;
             param_seen_ = false;
-            private_ = false;
+            sub_ = 0;
+            prefix_ = between_ = 0;
             for (u32& p : params_) p = 0;
             return;
         case ']':
+        case 'P':
+        case 'X':
+        case '^':
+        case '_':
             state_ = State::Osc;
             return;
         case '(':
         case ')':
         case '*':
         case '+':
+            designating_ = b;
             state_ = State::Charset;
+            return;
+        case ' ':
+        case '#':
+        case '%':
+            state_ = State::EscapeSkip;
             return;
         case '7': save_cursor(); break;
         case '8': restore_cursor(); break;
@@ -521,7 +667,10 @@ void Terminal::put_byte(u8 b) {
             }
             u32 out[2];
             u32 k = decoder_.feed(b, out);
-            for (u32 i = 0; i < k; ++i) put_cp(out[i]);
+            for (u32 i = 0; i < k; ++i) {
+                last_cp_ = line_drawing_[charset_] && out[i] >= 0x60 && out[i] < 0x7F ? LINE_DRAWING[out[i] - 0x60] : out[i];
+                put_cp(last_cp_);
+            }
             return;
         }
         case State::Escape:
@@ -529,7 +678,11 @@ void Terminal::put_byte(u8 b) {
             if (b == 0x1B) return;
             escape_final(b);
             return;
+        case State::EscapeSkip:
+            state_ = State::Ground;
+            return;
         case State::Charset:
+            if (designating_ == '(' || designating_ == ')') line_drawing_[designating_ == ')'] = b == '0';
             state_ = State::Ground;
             return;
         case State::Osc:
@@ -551,11 +704,11 @@ void Terminal::put_byte(u8 b) {
             }
             if (b == ';' || b == ':') {
                 if (param_count_ == 0) param_count_ = 1;
-                if (param_count_ < MAX_PARAMS) ++param_count_;
+                if (param_count_ < MAX_PARAMS && ++param_count_ && b == ':') sub_ |= 1u << (param_count_ - 1);
                 return;
             }
-            if (b == '?' || b == '>' || b == '=' || b == '<') { private_ = b == '?'; return; }
-            if (b >= 0x20 && b <= 0x2F) return;
+            if (b == '?' || b == '>' || b == '=' || b == '<') { prefix_ = b; return; }
+            if (b >= 0x20 && b <= 0x2F) { between_ = b; return; }
             if (b >= 0x40 && b <= 0x7E) {
                 csi_final(b);
                 state_ = State::Ground;

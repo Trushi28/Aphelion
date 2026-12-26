@@ -1,6 +1,8 @@
 #include <cosmos/serial.hpp>
 #include <cosmos/cpu.hpp>
 #include <cosmos/klog.hpp>
+#include <cosmos/orbital.hpp>
+#include <cosmos/nsclock.hpp>
 #include <cosmos/input.hpp>
 #include <cosmos/idt.hpp>
 #include <cosmos/apic.hpp>
@@ -10,16 +12,37 @@ namespace serial {
 static constexpr u16 COM1 = 0x3F8;
 static constexpr u32 TX_SPINS = 4000000;
 static constexpr u32 TX_STUCK_SPINS = 2000;
+static constexpr u32 RX_QUEUE = 256;
 static constexpr u32 TX_LOCK_SPINS = 50000000;
 static constexpr u32 RX_DRAIN_LIMIT = 64;
 static constexpr u32 ISR_ROUNDS = 8;
+static constexpr u32 TX_BURST = 14;
+static constexpr u32 LATE = 8192;
+static constexpr u32 SENT = 1u << 31;
 
 static bool g_present = false;
 static bool g_rx_irq = false;
 static u64 g_rx_bytes = 0;
 static u64 g_tx_drops = 0;
+static u64 g_between = 0;
 static volatile bool g_tx_stuck = false;
+static u8 g_tx_status = 0;
+static u32 g_tx_burst = 1;
+static u32 g_tx_room = 0;
 static cpu::Spinlock g_rx_lock;
+static bool g_writing = false;
+static char g_late[LATE];
+static u32 g_late_head = 0;
+static u32 g_late_tail = 0;
+
+struct Arrival {
+    u64 ns;
+    u8 byte;
+};
+
+static Arrival g_rx_queue[RX_QUEUE];
+static u32 g_rx_head = 0;
+static u32 g_rx_tail = 0;
 
 void init() {
     cpu::out8(COM1 + 7, 0xA5);
@@ -28,6 +51,7 @@ void init() {
     u8 b = cpu::in8(COM1 + 7);
     g_present = a == 0xA5 && b == 0x5A && cpu::in8(COM1 + 5) != 0xFF;
     if (!g_present) return;
+    cpu::g_last_words = &enter_panic;
 
     cpu::out8(COM1 + 1, 0x00);
     cpu::out8(COM1 + 3, 0x80);
@@ -35,6 +59,8 @@ void init() {
     cpu::out8(COM1 + 1, 0x00);
     cpu::out8(COM1 + 3, 0x03);
     cpu::out8(COM1 + 2, 0xC7);
+    g_tx_burst = (cpu::in8(COM1 + 2) & 0xC0) == 0xC0 ? TX_BURST : 1;
+    g_tx_room = 0;
     cpu::out8(COM1 + 4, 0x0B);
     for (u32 i = 0; i < RX_DRAIN_LIMIT && (cpu::in8(COM1 + 5) & 0x01); ++i) cpu::in8(COM1);
 }
@@ -43,11 +69,13 @@ bool present() { return g_present; }
 bool rx_irq_enabled() { return g_rx_irq; }
 u64 rx_bytes() { return g_rx_bytes; }
 u64 tx_drops() { return g_tx_drops; }
+u64 lines_between() { return __atomic_load_n(&g_between, __ATOMIC_RELAXED); }
 
 static bool wait_tx() {
     u32 limit = g_tx_stuck ? TX_STUCK_SPINS : TX_SPINS;
     for (u32 spins = 0; spins < limit; ++spins) {
-        if (cpu::in8(COM1 + 5) & 0x20) {
+        g_tx_status = cpu::in8(COM1 + 5);
+        if (g_tx_status & 0x20) {
             g_tx_stuck = false;
             return true;
         }
@@ -58,13 +86,22 @@ static bool wait_tx() {
     return false;
 }
 
+static bool room_tx() {
+    if (g_tx_room) return true;
+    if (!wait_tx()) return false;
+    g_tx_room = g_tx_burst;
+    return true;
+}
+
 static void emit(char c) {
     if (!g_present) return;
     if (c == '\n') {
-        if (!wait_tx()) return;
+        if (!room_tx()) return;
+        --g_tx_room;
         cpu::out8(COM1, '\r');
     }
-    if (!wait_tx()) return;
+    if (!room_tx()) return;
+    --g_tx_room;
     cpu::out8(COM1, static_cast<u8>(c));
 }
 
@@ -91,8 +128,10 @@ struct TxGuard {
 };
 
 static void putc_raw(char c) {
+    if (c == '\n') __atomic_add_fetch(&g_between, 1ull, __ATOMIC_RELAXED);
     klog::put(c);
-    emit(c);
+    if (g_writing && g_late_head - g_late_tail < LATE) g_late[g_late_head++ % LATE] = c;
+    else emit(c);
 }
 
 static void write_raw(const char* s) { while (*s) putc_raw(*s++); }
@@ -102,9 +141,120 @@ void putc(char c) {
     putc_raw(c);
 }
 
-void console_write(const char* s, u32 n) {
+static void collect_rx() {
+    for (u32 n = 0; n < RX_DRAIN_LIMIT && g_rx_head - g_rx_tail < RX_QUEUE; ++n) {
+        u8 lsr = cpu::in8(COM1 + 5);
+        if (lsr == 0xFF || !(lsr & 0x01)) return;
+        u8 byte = cpu::in8(COM1);
+        if (lsr & 0x0E) continue;
+        ++g_rx_bytes;
+        g_rx_queue[g_rx_head++ % RX_QUEUE] = { nsclock::now(), byte };
+    }
+}
+
+static void hand_on_rx() {
+    while (g_rx_tail != g_rx_head) {
+        const Arrival a = g_rx_queue[g_rx_tail++ % RX_QUEUE];
+        input::feed_serial(a.byte, a.ns);
+    }
+}
+
+static void collect_if_free() {
+    if (__atomic_exchange_n(&g_rx_lock.locked, 1, __ATOMIC_ACQUIRE)) return;
+    collect_rx();
+    g_rx_lock.unlock();
+}
+
+static void enter_writing() {
+    for (;;) {
+        {
+            TxGuard guard;
+            if (!g_writing) {
+                g_writing = true;
+                return;
+            }
+        }
+        orbital::yield();
+    }
+}
+
+static bool leave_writing() {
     TxGuard guard;
-    for (u32 i = 0; i < n; ++i) emit(s[i]);
+    for (u32 sent = 0; g_late_tail != g_late_head; ++sent) {
+        if (sent == TX_BURST) return false;
+        emit(g_late[g_late_tail++ % LATE]);
+    }
+    g_writing = false;
+    return true;
+}
+
+static u32 send_burst(const char* s, u32 n, bool* returned) {
+    TxGuard guard;
+    if (g_tx_room == 0) {
+        g_tx_status = cpu::in8(COM1 + 5);
+        if (g_rx_irq && (g_tx_status & 0x01)) collect_if_free();
+        if (!(g_tx_status & 0x20)) return 0;
+        g_tx_stuck = false;
+        g_tx_room = g_tx_burst;
+    }
+    char burst[TX_BURST];
+    u32 count = 0, taken = 0;
+    while (count < g_tx_room && taken < n) {
+        *returned = s[taken] == '\n' && !*returned;
+        burst[count++] = *returned ? '\r' : s[taken++];
+    }
+    cpu::out8_string(COM1, burst, count);
+    g_tx_room -= count;
+    return count ? taken | SENT : 0;
+}
+
+void console_write(const char* s, u32 n) {
+    if (g_present && n) {
+        enter_writing();
+        bool returned = false;
+        u32 spins = 0;
+        for (u32 i = 0; i < n;) {
+            const u32 sent = send_burst(s + i, n - i, &returned);
+            if (sent) {
+                i += sent & ~SENT;
+                spins = 0;
+                continue;
+            }
+            cpu::io_wait();
+            if (++spins < (g_tx_stuck ? TX_STUCK_SPINS : TX_SPINS)) continue;
+            g_tx_stuck = true;
+            ++g_tx_drops;
+            returned = false;
+            spins = 0;
+            ++i;
+        }
+        while (!leave_writing()) {}
+    }
+    if (g_rx_irq) poll_rx();
+}
+
+bool selftest() {
+    constexpr char LINE[] = "[serial] this line waited for its turn\n";
+    if (!g_present) return true;
+    enter_writing();
+    u32 from = 0, held = 0;
+    {
+        TxGuard guard;
+        from = g_late_head;
+    }
+    write(LINE);
+    {
+        TxGuard guard;
+        held = g_late_head - from;
+    }
+    while (!leave_writing()) {}
+    return held >= sizeof(LINE) - 1;
+}
+
+void enter_panic() {
+    TxGuard guard;
+    while (g_late_tail != g_late_head) emit(g_late[g_late_tail++ % LATE]);
+    g_writing = false;
 }
 
 void write(const char* s) {
@@ -119,14 +269,8 @@ void writeln(const char* s) {
 }
 
 static void drain_rx() {
-    for (u32 n = 0; n < RX_DRAIN_LIMIT; ++n) {
-        u8 lsr = cpu::in8(COM1 + 5);
-        if (lsr == 0xFF || !(lsr & 0x01)) return;
-        u8 byte = cpu::in8(COM1);
-        if (lsr & 0x0E) continue;
-        ++g_rx_bytes;
-        input::feed_serial(byte);
-    }
+    collect_rx();
+    hand_on_rx();
 }
 
 static void rx_isr(idt::Frame*) {

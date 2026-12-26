@@ -9,6 +9,7 @@
 #include <cosmos/apic.hpp>
 #include <cosmos/orbital.hpp>
 #include <cosmos/dma.hpp>
+#include <cosmos/iowake.hpp>
 
 namespace ahci {
 
@@ -140,6 +141,7 @@ static u64 g_capacity_sectors = 0;
 static int g_port_index = -1;
 static bool g_msi_ready = false;
 static u32 g_irq_count = 0;
+static iowake::Halt g_halt;
 static u32 g_is_latched = 0;
 
 static orbital::Mutex g_dev_lock;
@@ -163,7 +165,7 @@ static u64 virt_to_phys(void* v, u64 len = 1) { return dma::phys(v, len); }
 static HbaCmdTable* table_for(u32 slot) {
     return reinterpret_cast<HbaCmdTable*>(g_cmd_table + static_cast<u64>(slot) * CMD_TABLE_STRIDE);
 }
-static u8* bounce_for(u32 slot) { return g_bounce_pool + static_cast<u64>(slot) * 512; }
+static u8* bounce_for(u32 slot) { return g_bounce_pool + static_cast<u64>(slot) * blockdev::REQUEST_BYTES; }
 
 static pci::Device g_found{};
 static bool g_found_flag = false;
@@ -188,6 +190,7 @@ static void completion_isr(idt::Frame*) {
     g_hba->is = 1u << g_port_index;
     __atomic_fetch_or(&g_is_latched, port_is, __ATOMIC_SEQ_CST);
     __atomic_fetch_add(&g_irq_count, 1, __ATOMIC_SEQ_CST);
+    g_halt.completed();
 }
 
 static bool task_file_error() {
@@ -247,7 +250,8 @@ static bool run_command(u8 command, u64 lba, u16 count, void* buf, bool write) {
     for (;;) {
         if (!(g_port->ci & 1u)) break;
         if (task_file_error()) { ok = false; break; }
-        if (g_msi_ready) { cpu::sti_halt(); cpu::cli(); } else cpu::io_wait();
+        if (g_msi_ready) g_halt.until_interrupt([] { return !(g_port->ci & 1u) || task_file_error(); });
+        else cpu::io_wait();
         if (++spins > 20000000ull) {
             serial::writeln("[ahci] command timed out");
             ok = false;
@@ -273,7 +277,7 @@ static bool recover_port() {
     return true;
 }
 
-static void submit_ncq(u32 slot, u64 lba, bool write) {
+static void submit_ncq(u32 slot, u64 lba, u32 sectors, bool write) {
     HbaCmdHeader* hdr = &g_cmd_list[slot];
     hdr->cfl_a_w_p = static_cast<u8>((sizeof(FisRegH2D) / 4) | (write ? (1u << 6) : 0));
     hdr->r_b_c_pmp = 0;
@@ -286,13 +290,13 @@ static void submit_ncq(u32 slot, u64 lba, bool write) {
     u64 buf_phys = virt_to_phys(bounce_for(slot));
     tbl->prdt_entry[0].dba = static_cast<u32>(buf_phys);
     tbl->prdt_entry[0].dbau = static_cast<u32>(buf_phys >> 32);
-    tbl->prdt_entry[0].dbc_i = (512u - 1) | (1u << 31);
+    tbl->prdt_entry[0].dbc_i = (sectors * 512u - 1) | (1u << 31);
 
     auto* fis = reinterpret_cast<FisRegH2D*>(tbl->cfis);
     fis->fis_type = 0x27;
     fis->pmport_c = 1u << 7;
     fis->command = write ? ATA_CMD_WRITE_FPDMA : ATA_CMD_READ_FPDMA;
-    fis->featurel = 1;
+    fis->featurel = static_cast<u8>(sectors);
     fis->lba0 = static_cast<u8>(lba);
     fis->lba1 = static_cast<u8>(lba >> 8);
     fis->lba2 = static_cast<u8>(lba >> 16);
@@ -305,14 +309,15 @@ static void submit_ncq(u32 slot, u64 lba, bool write) {
     fis->counth = 0;
 }
 
-static bool run_ncq_batch(u64 start_sector, u32 n, bool write) {
+static bool run_ncq_batch(u64 start_sector, u32 sectors, bool write) {
+    const u32 n = blockdev::requests_for(sectors);
     if (!wait_not_busy(10000000ull)) return false;
 
     g_port->is = 0xFFFFFFFFu;
     __atomic_store_n(&g_is_latched, 0u, __ATOMIC_SEQ_CST);
 
     u32 mask = (n >= 32) ? 0xFFFFFFFFu : ((1u << n) - 1u);
-    for (u32 i = 0; i < n; ++i) submit_ncq(i, start_sector + i, write);
+    for (u32 i = 0; i < n; ++i) submit_ncq(i, start_sector + i * blockdev::REQUEST_SECTORS, blockdev::request_sectors(sectors, i), write);
 
     __sync_synchronize();
     g_port->sact = mask;
@@ -325,7 +330,8 @@ static bool run_ncq_batch(u64 start_sector, u32 n, bool write) {
     for (;;) {
         if (!((g_port->sact | g_port->ci) & mask)) break;
         if (task_file_error()) { ok = false; break; }
-        if (g_msi_ready) { cpu::sti_halt(); cpu::cli(); } else cpu::io_wait();
+        if (g_msi_ready) g_halt.until_interrupt([mask] { return !((g_port->sact | g_port->ci) & mask) || task_file_error(); });
+        else cpu::io_wait();
         if (++spins > 20000000ull) {
             serial::writeln("[ahci] NCQ batch timed out");
             ok = false;
@@ -373,10 +379,9 @@ struct HalDevice : blockdev::Device {
             return true;
         }
         while (count > 0) {
-            u32 batch = static_cast<u32>(count < g_max_inflight ? count : g_max_inflight);
+            const u32 batch = blockdev::batch_sectors(count, g_max_inflight);
             if (!run_ncq_batch(start_sector, batch, false)) return false;
-            for (u32 i = 0; i < batch; ++i)
-                __builtin_memcpy(dst + static_cast<u64>(i) * 512, bounce_for(i), 512);
+            __builtin_memcpy(dst, bounce_for(0), static_cast<u64>(batch) * 512);
             dst += static_cast<u64>(batch) * 512;
             start_sector += batch;
             count -= batch;
@@ -393,9 +398,8 @@ struct HalDevice : blockdev::Device {
             return true;
         }
         while (count > 0) {
-            u32 batch = static_cast<u32>(count < g_max_inflight ? count : g_max_inflight);
-            for (u32 i = 0; i < batch; ++i)
-                __builtin_memcpy(bounce_for(i), src + static_cast<u64>(i) * 512, 512);
+            const u32 batch = blockdev::batch_sectors(count, g_max_inflight);
+            __builtin_memcpy(bounce_for(0), src, static_cast<u64>(batch) * 512);
             if (!run_ncq_batch(start_sector, batch, true)) return false;
             src += static_cast<u64>(batch) * 512;
             start_sector += batch;
@@ -523,7 +527,7 @@ bool init(u64 hhdm_offset) {
     if (g_msi_ready) g_hba->ghc |= GHC_IE;
 
     g_bounce = static_cast<u8*>(alloc_pages(512));
-    g_bounce_pool = static_cast<u8*>(alloc_pages(512ull * MAX_INFLIGHT));
+    g_bounce_pool = static_cast<u8*>(alloc_pages(static_cast<u64>(blockdev::REQUEST_BYTES) * MAX_INFLIGHT));
     if (!g_bounce || !g_bounce_pool) { serial::writeln("[ahci] out of DMA memory"); return false; }
     u8 id_buf[512];
     if (!identify(g_bounce)) {

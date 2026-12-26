@@ -1,9 +1,16 @@
+#include <cosmos/chorus.hpp>
+#include <cosmos/comet.hpp>
 #include <cosmos/userland_apps.hpp>
 #include <cosmos/userland.hpp>
 #include <cosmos/lens_channel.hpp>
 #include <cosmos/startup.hpp>
+#include <cosmos/elf.hpp>
+#include <cosmos/macho.hpp>
+#include <cosmos/apx.hpp>
+#include <cosmos/userabi.hpp>
 #include <cosmos/lens_text.hpp>
-#include <cosmos/mutex.hpp>
+#include <cosmos/kheap.hpp>
+#include <cosmos/clock.hpp>
 #include <cosmos/cpu.hpp>
 #include <cosmos/serial.hpp>
 
@@ -13,8 +20,26 @@ extern "C" const u8 apx_echo_start[];
 extern "C" const u8 apx_echo_end[];
 extern "C" const u8 apx_pehost_start[];
 extern "C" const u8 apx_pehost_end[];
+extern "C" const u8 apx_elfhost_start[];
+extern "C" const u8 apx_elfhost_end[];
 extern "C" const u8 apx_sysfuzz_start[];
 extern "C" const u8 apx_sysfuzz_end[];
+extern "C" const u8 apx_moons_start[];
+extern "C" const u8 apx_moons_end[];
+extern "C" const u8 apx_chorus_start[];
+extern "C" const u8 apx_chorus_end[];
+extern "C" const u8 apx_hear_start[];
+extern "C" const u8 apx_hear_end[];
+extern "C" const u8 apx_record_start[];
+extern "C" const u8 apx_record_end[];
+extern "C" const u8 apx_comet_start[];
+extern "C" const u8 apx_comet_end[];
+extern "C" const u8 apx_bring_start[];
+extern "C" const u8 apx_bring_end[];
+extern "C" const u8 apx_knock_start[];
+extern "C" const u8 apx_knock_end[];
+extern "C" const u8 apx_offer_start[];
+extern "C" const u8 apx_offer_end[];
 extern "C" const u8 pe_console_start[];
 extern "C" const u8 pe_console_end[];
 extern "C" const u8 pe_k32_start[];
@@ -47,6 +72,32 @@ extern "C" const u8 pe_files_start[];
 extern "C" const u8 pe_files_end[];
 extern "C" const u8 pe_threads_start[];
 extern "C" const u8 pe_threads_end[];
+extern "C" const u8 pe_except_start[];
+extern "C" const u8 pe_except_end[];
+extern "C" const u8 pe_gnucxx_start[];
+extern "C" const u8 pe_gnucxx_end[];
+extern "C" const u8 pe_memory_start[];
+extern "C" const u8 pe_memory_end[];
+extern "C" const u8 elf_linux_start[];
+extern "C" const u8 elf_linux_end[];
+extern "C" const u8 elf_linuxpie_start[];
+extern "C" const u8 elf_linuxpie_end[];
+extern "C" const u8 mac_suite_start[];
+extern "C" const u8 mac_suite_end[];
+extern "C" const u8 mac_base_start[];
+extern "C" const u8 mac_base_end[];
+extern "C" const u8 mac_extra_start[];
+extern "C" const u8 mac_extra_end[];
+extern "C" const u8 mac_plugin_start[];
+extern "C" const u8 mac_plugin_end[];
+extern "C" const u8 pe_procs_start[];
+extern "C" const u8 pe_procs_end[];
+extern "C" const u8 pe_typing_start[];
+extern "C" const u8 pe_typing_end[];
+extern "C" const u8 pe_dlldata_start[];
+extern "C" const u8 pe_dlldata_end[];
+extern "C" const u8 pe_dlllate_start[];
+extern "C" const u8 pe_dlllate_end[];
 extern "C" const u8 pe_thrdll_start[];
 extern "C" const u8 pe_thrdll_end[];
 
@@ -64,7 +115,22 @@ const Entry ENTRIES[] = {
     { "hello", apx_hello_start, apx_hello_end },
     { "echo", apx_echo_start, apx_echo_end },
     { "pehost", apx_pehost_start, apx_pehost_end },
+    { "elfhost", apx_elfhost_start, apx_elfhost_end },
     { "sysfuzz", apx_sysfuzz_start, apx_sysfuzz_end },
+    { "moons", apx_moons_start, apx_moons_end },
+    { "chorus", apx_chorus_start, apx_chorus_end },
+    { "hear", apx_hear_start, apx_hear_end },
+    { "record", apx_record_start, apx_record_end },
+    { "comet", apx_comet_start, apx_comet_end },
+    { "bring", apx_bring_start, apx_bring_end },
+    { "knock", apx_knock_start, apx_knock_end },
+    { "offer", apx_offer_start, apx_offer_end },
+    { "linux.elf", elf_linux_start, elf_linux_end },
+    { "linuxpie.elf", elf_linuxpie_start, elf_linuxpie_end },
+    { "macos", mac_suite_start, mac_suite_end },
+    { "libbase.dylib", mac_base_start, mac_base_end },
+    { "libextra.dylib", mac_extra_start, mac_extra_end },
+    { "plugin.dylib", mac_plugin_start, mac_plugin_end },
     { "console.exe", pe_console_start, pe_console_end },
     { "k32.exe", pe_k32_start, pe_k32_end },
     { "teb.exe", pe_teb_start, pe_teb_end },
@@ -82,58 +148,146 @@ const Entry ENTRIES[] = {
     { "files.exe", pe_files_start, pe_files_end },
     { "threads.exe", pe_threads_start, pe_threads_end },
     { "thrdll.dll", pe_thrdll_start, pe_thrdll_end },
+    { "except.exe", pe_except_start, pe_except_end },
+    { "gnucxx.exe", pe_gnucxx_start, pe_gnucxx_end },
+    { "memory.exe", pe_memory_start, pe_memory_end },
+    { "procs.exe", pe_procs_start, pe_procs_end },
+    { "typing.exe", pe_typing_start, pe_typing_end },
+    { "dlldata.dll", pe_dlldata_start, pe_dlldata_end },
+    { "dlllate.dll", pe_dlllate_start, pe_dlllate_end },
 };
 
 constexpr const char* DIRECTORY = "apps";
-constexpr u32 CAPTURE_BYTES = 8192;
+constexpr usize OUTPUT_PIPE_BYTES = 16384;
+constexpr u32 READ_BYTES = 512;
+constexpr u32 READS_PER_TURN = 2 * OUTPUT_PIPE_BYTES / READ_BYTES;
 constexpr u64 POLL_MS = 40;
-constexpr u32 KILL_ROUNDS = 100;
+constexpr u64 KILL_PATIENCE_MS = 4000;
+constexpr usize KEY_PIPE_BYTES = 4096;
+constexpr u32 KEY_CHUNK = 64;
+constexpr u64 KEY_POLL_MS = 8;
+constexpr u64 INTERRUPT_PATIENCE_MS = 1000;
+constexpr u8 INTERRUPT_KEY = 3;
 
-lens::Table g_table;
-orbital::Mutex g_gate;
+class Session {
+public:
+    Session() : table_(static_cast<lens::Table*>(kheap::alloc_zeroed(sizeof(lens::Table)))) {
+        if (table_) new (table_) lens::Table();
+    }
+    ~Session() {
+        if (!table_) return;
+        lens::close_all(table_->domain);
+        kheap::free(table_);
+    }
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
 
-struct Capture {
-    cpu::Spinlock lock;
-    char data[CAPTURE_BYTES];
-    u32 head;
-    u32 tail;
-    u32 dropped;
+    bool ok() const { return table_ != nullptr; }
+    lens::Table& table() { return *table_; }
+    lens::Domain& domain() { return table_->domain; }
+
+private:
+    lens::Table* table_;
 };
 
-Capture g_capture;
+struct Pointers {
+    const char** items;
+    explicit Pointers(u32 count) : items(static_cast<const char**>(kheap::alloc(count * sizeof(const char*)))) {}
+    ~Pointers() { if (items) kheap::free(items); }
+    Pointers(const Pointers&) = delete;
+    Pointers& operator=(const Pointers&) = delete;
+};
 
-void capture_put(void*, const char* text, u32 length) {
-    u64 fl = cpu::irq_save();
-    g_capture.lock.lock();
-    for (u32 i = 0; i < length; ++i) {
-        u32 next = (g_capture.head + 1) % CAPTURE_BYTES;
-        if (next == g_capture.tail) {
-            ++g_capture.dropped;
-            continue;
-        }
-        g_capture.data[g_capture.head] = text[i];
-        g_capture.head = next;
-    }
-    g_capture.lock.unlock();
-    cpu::irq_restore(fl);
+struct Relay {
+    Emit emit;
+    void* ctx;
+    char line[256];
+    u32 held;
+};
+
+void relay_flush(Relay& r) {
+    if (r.held && r.emit) r.emit(r.ctx, r.line, r.held);
+    r.held = 0;
 }
 
-void drain(Emit emit, void* ctx) {
-    char chunk[256];
-    for (;;) {
-        u32 n = 0;
-        u64 fl = cpu::irq_save();
-        g_capture.lock.lock();
-        while (n < sizeof(chunk) && g_capture.tail != g_capture.head) {
-            chunk[n++] = g_capture.data[g_capture.tail];
-            g_capture.tail = (g_capture.tail + 1) % CAPTURE_BYTES;
+enum class Pull { Nothing, Some, End };
+
+Pull pull(lens::Domain& d, lens::Lens from, Relay& r) {
+    u8 chunk[READ_BYTES];
+    for (u32 turn = 0; turn < READS_PER_TURN; ++turn) {
+        lens::Result<usize> got = lens::read(d, from, 0, lens::Bytes(chunk, sizeof(chunk)));
+        if (!got.ok() && got.status() == lens::Status::NotReady) return turn ? Pull::Some : Pull::Nothing;
+        if (!got.ok() || got.value() == 0) return Pull::End;
+        for (usize i = 0; i < got.value(); ++i) {
+            r.line[r.held++] = static_cast<char>(chunk[i]);
+            if (chunk[i] == '\n' || r.held == sizeof(r.line)) relay_flush(r);
         }
-        g_capture.lock.unlock();
-        cpu::irq_restore(fl);
-        if (n == 0) return;
-        if (emit) emit(ctx, chunk, n);
     }
+    return Pull::Some;
 }
+
+class Keys {
+public:
+    Keys(lens::Domain& d, const Terminal* terminal, void* ctx) : domain_(d), terminal_(terminal), ctx_(ctx) {}
+
+    bool wanted() const { return terminal_ != nullptr; }
+
+    bool open(lens::Lens* reader) {
+        if (!lens::make_pipe(domain_, KEY_PIPE_BYTES, reader, &writer_).ok()) return false;
+        lens::Result<lens::Lens> twin = lens::delegate(domain_, *reader, domain_, lens::Right::Read);
+        if (!twin.ok()) return false;
+        twin_ = twin.value();
+        return true;
+    }
+
+    bool feed() {
+        for (;;) {
+            if (!held_) {
+                const Press press = terminal_->next(ctx_, chunk_, sizeof(chunk_), &held_);
+                if (press == Press::Stop) return false;
+                if (press == Press::None) held_ = 0;
+                if (!held_) break;
+                for (u32 i = 0; i < held_; ++i) {
+                    if (chunk_[i] != INTERRUPT_KEY || asked_) continue;
+                    asked_ = sent_ + i + 1;
+                    asked_at_ = clock::uptime_ms();
+                }
+            }
+            lens::Result<usize> put = lens::write(domain_, writer_, 0, lens::ConstBytes(chunk_, held_));
+            const u32 taken = put.ok() ? static_cast<u32>(put.value()) : 0;
+            sent_ += taken;
+            held_ -= taken;
+            if (held_ && taken) mem::move(chunk_, chunk_ + taken, held_);
+            if (held_) break;
+        }
+        if (!asked_) return true;
+        if (sent_ >= asked_ && sent_ - waiting() >= asked_) asked_ = 0;
+        return !asked_ || clock::uptime_ms() - asked_at_ < INTERRUPT_PATIENCE_MS;
+    }
+
+    void finish() {
+        u64 left = waiting() + held_;
+        if (asked_ && sent_ + held_ - asked_ < left) left = sent_ + held_ - asked_;
+        if (left && terminal_->unread) terminal_->unread(ctx_, static_cast<u32>(left));
+    }
+
+private:
+    u64 waiting() {
+        lens::Result<u64> left = lens::waiting_in(domain_, twin_);
+        return left.ok() ? left.value() : 0;
+    }
+
+    lens::Domain& domain_;
+    const Terminal* terminal_;
+    void* ctx_;
+    lens::Lens writer_;
+    lens::Lens twin_;
+    u8 chunk_[KEY_CHUNK] = {};
+    u32 held_ = 0;
+    u64 sent_ = 0;
+    u64 asked_ = 0;
+    u64 asked_at_ = 0;
+};
 
 bool plain_name(const char* name) {
     if (!name || !name[0]) return false;
@@ -166,12 +320,18 @@ void with_suffix(const char* name, char* out) {
     }
 }
 
-bool probe_program(lens::Lens dir, const char* name, char* canon, bool* is_pe) {
+const char* host_of(const u8* magic, usize have) {
+    if (have >= 2 && magic[0] == 'M' && magic[1] == 'Z') return "pehost";
+    if (elf::looks_like(magic, have) || macho::looks_like(magic, have)) return "elfhost";
+    return nullptr;
+}
+
+bool probe_program(lens::Domain& d, lens::Lens dir, const char* name, char* canon, const char** host) {
     char suffixed[NAME_CAP];
     with_suffix(name, suffixed);
     const char* tries[2] = { name, suffixed };
     for (const char* candidate : tries) {
-        lens::Result<lens::Lens> probe = lens::open_at(g_table.domain, dir, candidate, lens::Right::Read);
+        lens::Result<lens::Lens> probe = lens::open_at(d, dir, candidate, lens::Right::Read);
         if (!probe.ok()) continue;
         u32 n = 0;
         while (candidate[n] && n + 1 < NAME_CAP) {
@@ -179,16 +339,16 @@ bool probe_program(lens::Lens dir, const char* name, char* canon, bool* is_pe) {
             ++n;
         }
         canon[n] = 0;
-        u8 magic[2] = { 0, 0 };
-        lens::Result<usize> got = lens::read(g_table.domain, probe.value(), 0, lens::Bytes(magic, sizeof(magic)));
-        *is_pe = got.ok() && got.value() == 2 && magic[0] == 'M' && magic[1] == 'Z';
+        u8 magic[8] = {};
+        lens::Result<usize> got = lens::read(d, probe.value(), 0, lens::Bytes(magic, sizeof(magic)));
+        *host = got.ok() ? host_of(magic, got.value()) : nullptr;
         return true;
     }
     return false;
 }
 
-bool root_of(lens::Lens* out) {
-    lens::Result<lens::Lens> r = lens::delegate(lens::boot_domain(), lens::boot_root("ram"), g_table.domain, lens::Rights::all());
+bool root_of(lens::Domain& d, lens::Lens* out) {
+    lens::Result<lens::Lens> r = lens::delegate(lens::boot_domain(), lens::boot_root("ram"), d, lens::Rights::all());
     if (!r.ok()) return false;
     *out = r.value();
     return true;
@@ -196,40 +356,42 @@ bool root_of(lens::Lens* out) {
 
 }
 
+bool runnable(const u8* head, usize bytes) {
+    return host_of(head, bytes) != nullptr || (bytes >= sizeof(apx::MAGIC) && mem::compare(head, &apx::MAGIC, sizeof(apx::MAGIC)) == 0);
+}
+
 bool exists(const char* name) {
     if (!supported() || !plain_name(name)) return false;
-    g_gate.lock();
+    Session session;
+    if (!session.ok()) return false;
     bool found = false;
     lens::Lens root;
-    if (root_of(&root)) {
-        lens::Result<lens::Lens> dir = lens::open_at(g_table.domain, root, DIRECTORY, lens::Right::Read);
+    if (root_of(session.domain(), &root)) {
+        lens::Result<lens::Lens> dir = lens::open_at(session.domain(), root, DIRECTORY, lens::Right::Read);
         char canon[NAME_CAP];
-        bool is_pe = false;
-        found = dir.ok() && probe_program(dir.value(), name, canon, &is_pe);
+        const char* host = nullptr;
+        found = dir.ok() && probe_program(session.domain(), dir.value(), name, canon, &host);
     }
-    lens::close_all(g_table.domain);
-    g_gate.unlock();
     return found;
 }
 
 bool install() {
-    g_gate.lock();
+    Session session;
+    if (!session.ok()) return false;
     bool ok = false;
     lens::Lens root;
-    if (root_of(&root)) {
-        (void)lens::remove_tree(g_table.domain, root, DIRECTORY);
-        ok = lens::mkdir(g_table.domain, root, DIRECTORY).ok();
+    if (root_of(session.domain(), &root)) {
+        (void)lens::remove_tree(session.domain(), root, DIRECTORY);
+        ok = lens::mkdir(session.domain(), root, DIRECTORY).ok();
         if (ok) {
-            lens::Result<lens::Lens> dir = lens::open_at(g_table.domain, root, DIRECTORY, lens::Rights::all());
+            lens::Result<lens::Lens> dir = lens::open_at(session.domain(), root, DIRECTORY, lens::Rights::all());
             ok = dir.ok();
             for (const Entry& e : ENTRIES) {
                 if (!ok) break;
-                ok = lens::put(g_table.domain, dir.value(), e.name, lens::ConstBytes(e.begin, static_cast<usize>(e.end - e.begin))).ok();
+                ok = lens::put(session.domain(), dir.value(), e.name, lens::ConstBytes(e.begin, static_cast<usize>(e.end - e.begin))).ok();
             }
         }
     }
-    lens::close_all(g_table.domain);
-    g_gate.unlock();
     serial::printf("[apps] %s the bundled programs in ram:/%s\n", ok ? "installed" : "could not install", DIRECTORY);
     return ok;
 }
@@ -261,10 +423,16 @@ Report run(const Request& request) {
         report.outcome = Outcome::InputTooLarge;
         return report;
     }
-    const char* argv[startup::MAX_ARGS];
     u32 argc = 0;
     if (request.arg_count > startup::MAX_ARGS - 1 || (request.arg_count && !request.args)) {
         report.outcome = Outcome::BadArguments;
+        return report;
+    }
+    Pointers list(request.arg_count + 1);
+    const char** argv = list.items;
+    if (!argv) {
+        report.outcome = Outcome::LaunchFailed;
+        report.error = userabi::ERR_LIMIT;
         return report;
     }
     char canon[NAME_CAP];
@@ -278,30 +446,49 @@ Report run(const Request& request) {
         argv[argc++] = request.args[i];
     }
     {
-        u8 probe_message[startup::MAX_MESSAGE];
-        u32 probe_length = 0;
-        if (startup::encode(argv, argc, request.env, request.env_count, 0, probe_message, sizeof(probe_message), &probe_length) != startup::OK) {
+        startup::Strings strings;
+        strings.argv = argv;
+        strings.argc = argc;
+        strings.env = request.env;
+        strings.envc = request.env_count;
+        u32 bytes = 0;
+        if (startup::measure(strings, &bytes) != startup::OK) {
             report.outcome = Outcome::BadArguments;
             return report;
         }
     }
-    g_gate.lock();
+    Session session;
+    if (!session.ok()) {
+        report.outcome = Outcome::LaunchFailed;
+        report.error = userabi::ERR_LIMIT;
+        return report;
+    }
     lens::Lens root;
+    lens::Lens apps;
     lens::Lens dir;
     bool have_dir = false;
-    if (root_of(&root)) {
-        lens::Result<lens::Lens> d = lens::open_at(g_table.domain, root, DIRECTORY, lens::Rights::all());
+    if (root_of(session.domain(), &root)) {
+        lens::Result<lens::Lens> d = lens::open_at(session.domain(), root, DIRECTORY, lens::Rights::all());
         if (d.ok()) {
-            dir = d.value();
+            apps = dir = d.value();
             have_dir = true;
         }
     }
-    bool is_pe = false;
+    constexpr lens::Rights FOLDER_RIGHTS = lens::Right::Read | lens::Right::Enumerate | lens::Right::Execute | lens::Right::Delegate;
+    if (request.folder_domain) {
+        lens::Result<lens::Rights> have = lens::rights_of(*request.folder_domain, request.folder);
+        if (have.ok()) {
+            lens::Result<lens::Lens> d = lens::delegate(*request.folder_domain, request.folder, session.domain(), have.value() & FOLDER_RIGHTS);
+            have_dir = have_dir && d.ok();
+            if (d.ok()) dir = d.value();
+        } else {
+            have_dir = false;
+        }
+    }
+    const char* host_name = nullptr;
     bool found = false;
-    if (have_dir) found = probe_program(dir, name, canon, &is_pe);
+    if (have_dir) found = probe_program(session.domain(), dir, name, canon, &host_name);
     if (!found) {
-        lens::close_all(g_table.domain);
-        g_gate.unlock();
         report.outcome = Outcome::NotFound;
         return report;
     }
@@ -312,84 +499,109 @@ Report run(const Request& request) {
     begin.env = request.env;
     begin.envc = request.env_count;
     bool prepared = true;
-    lens::Result<lens::Lens> cwd = lens::open_at(g_table.domain, root, DIRECTORY, lens::Right::Read | lens::Right::Enumerate | lens::Right::Delegate);
+    lens::Result<lens::Lens> cwd = request.folder_domain ? lens::delegate(session.domain(), dir, session.domain(), FOLDER_RIGHTS)
+                                                         : lens::open_at(session.domain(), root, DIRECTORY, FOLDER_RIGHTS);
     prepared = cwd.ok();
     if (prepared) begin.directory = cwd.value();
     if (prepared && request.work_domain && !request.work.is_null()) {
         lens::Result<lens::Rights> have = lens::rights_of(*request.work_domain, request.work);
         if (have.ok()) {
-            lens::Rights mine = have.value() & (lens::RIGHTS_READ_WRITE | lens::Right::Delegate);
-            lens::Result<lens::Lens> work = lens::delegate(*request.work_domain, request.work, g_table.domain, mine);
+            lens::Rights mine = have.value() & (lens::RIGHTS_READ_WRITE | lens::Right::Execute | lens::Right::Delegate);
+            lens::Result<lens::Lens> work = lens::delegate(*request.work_domain, request.work, session.domain(), mine);
             if (work.ok()) begin.work = work.value();
         }
     }
     if (prepared && request.input) {
         lens::Lens reader, writer;
         usize size = request.input_length ? request.input_length : 1;
-        prepared = lens::make_pipe(g_table.domain, size, &reader, &writer).ok();
+        prepared = lens::make_pipe(session.domain(), size, &reader, &writer).ok();
         if (prepared && request.input_length) {
-            lens::Result<usize> put = lens::write(g_table.domain, writer, 0, lens::ConstBytes(reinterpret_cast<const u8*>(request.input), request.input_length));
+            lens::Result<usize> put = lens::write(session.domain(), writer, 0, lens::ConstBytes(reinterpret_cast<const u8*>(request.input), request.input_length));
             prepared = put.ok() && put.value() == request.input_length;
         }
         if (prepared) {
-            prepared = lens::close(g_table.domain, writer).ok();
+            prepared = lens::close(session.domain(), writer).ok();
             begin.input = reader;
         }
     }
+
+    if (prepared) begin.sound = chorus::give(session.table());
+    if (prepared && !request.alone) begin.comet = comet::give(session.table());
+
+    Keys keys(session.domain(), request.terminal, ctx);
+    if (prepared && keys.wanted()) {
+        prepared = keys.open(&begin.keys);
+        begin.terminals = request.input ? 0 : startup::FLAG_TERMINAL_INPUT;
+    }
+    if (request.terminal) {
+        begin.terminals |= startup::FLAG_TERMINAL_OUTPUT | startup::FLAG_TERMINAL_ERRORS;
+        begin.columns = request.terminal->columns;
+        begin.rows = request.terminal->rows;
+    }
+
+    lens::Lens output;
+    if (prepared) prepared = lens::make_pipe(session.domain(), OUTPUT_PIPE_BYTES, &output, &begin.output).ok();
 
     Process* p = nullptr;
     i64 error = -1;
     lens::Lens launched;
     const char* label = nullptr;
-    if (prepared && is_pe) {
-        lens::Result<lens::Lens> host = lens::open_at(g_table.domain, dir, "pehost", lens::Right::Read | lens::Right::Execute);
-        lens::Result<lens::Lens> prog = lens::open_at(g_table.domain, dir, canon, lens::Right::Read | lens::Right::Delegate);
-        if (host.ok() && prog.ok()) {
+    if (prepared && host_name) {
+        lens::Result<lens::Lens> host = lens::open_at(session.domain(), apps, host_name, lens::Right::Read | lens::Right::Execute);
+        lens::Result<lens::Lens> prog = lens::open_at(session.domain(), dir, canon, lens::Right::Read | lens::Right::Delegate);
+        lens::Result<lens::Lens> own = lens::open_at(session.domain(), apps, host_name, lens::Right::Read | lens::Right::Execute | lens::Right::Delegate);
+        if (host.ok() && prog.ok() && own.ok()) {
             begin.program = prog.value();
+            begin.host = own.value();
             launched = host.value();
-            label = "pehost";
+            label = host_name;
         }
     } else if (prepared) {
-        lens::Result<lens::Lens> file = lens::open_at(g_table.domain, dir, canon, lens::Right::Read | lens::Right::Execute);
+        lens::Result<lens::Lens> file = lens::open_at(session.domain(), dir, canon, lens::Right::Read | lens::Right::Execute);
         if (file.ok()) launched = file.value();
     }
     if (!launched.is_null()) {
-        g_capture.head = g_capture.tail = g_capture.dropped = 0;
-        set_console(&capture_put, nullptr);
-        p = launch_started(label, g_table, launched, begin, &error);
+        p = launch_started(label, session.table(), launched, begin, &error);
     }
     if (!p) {
-        set_console(nullptr, nullptr);
-        lens::close_all(g_table.domain);
-        g_gate.unlock();
         report.outcome = Outcome::LaunchFailed;
         report.error = error;
         return report;
     }
 
+    Relay relay{ emit, ctx, {}, 0 };
+    bool open = true;
     bool finished = false;
     bool killed = false;
-    u32 rounds_after_kill = 0;
+    u64 killed_at = 0;
     i32 status = -1;
     for (;;) {
-        finished = wait(p, &status, POLL_MS);
-        drain(emit, ctx);
-        if (finished) break;
-        if (!killed && interrupted && interrupted(ctx)) {
+        Pull got = open ? pull(session.domain(), output, relay) : Pull::Nothing;
+        if (got == Pull::End) {
+            open = false;
+            relay_flush(relay);
+        }
+        if (request.terminal) relay_flush(relay);
+        const u64 turn = keys.wanted() ? KEY_POLL_MS : POLL_MS;
+        finished = wait(p, &status, open ? 0 : turn);
+        if (finished) {
+            if (open) (void)pull(session.domain(), output, relay);
+            relay_flush(relay);
+            break;
+        }
+        if (!killed && (keys.wanted() ? !keys.feed() : interrupted && interrupted(ctx))) {
             killed = true;
+            killed_at = clock::uptime_ms();
             (void)kill(p);
         }
-        if (killed && ++rounds_after_kill >= KILL_ROUNDS) break;
+        if (killed && clock::uptime_ms() - killed_at >= KILL_PATIENCE_MS) break;
+        if (open && got == Pull::Nothing) {
+            lens::Wait more{ output, lens::Ready::Readable, lens::Readiness() };
+            if (!lens::await(session.domain(), &more, 1, turn).ok()) relay_flush(relay);
+        }
     }
-    set_console(nullptr, nullptr);
-    drain(emit, ctx);
     if (finished) (void)reap(p);
-    lens::close_all(g_table.domain);
-    g_gate.unlock();
-    if (g_capture.dropped && emit) {
-        const char note[] = "\n[output was truncated]\n";
-        emit(ctx, note, sizeof(note) - 1);
-    }
+    if (keys.wanted()) keys.finish();
     report.outcome = killed ? Outcome::Interrupted : Outcome::Finished;
     report.status = status;
     return report;

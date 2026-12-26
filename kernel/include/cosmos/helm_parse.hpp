@@ -24,6 +24,7 @@ enum class Error : u8 {
     BadEscape,
     EmptyCommand,
     BadText,
+    OpenBlock,
 };
 
 enum class Link : u8 { First, Seq, Then, Else };
@@ -33,6 +34,7 @@ struct Word {
     u32 len;
     u32 stage;
     bool quoted;
+    bool block;
 };
 
 struct Stage {
@@ -68,6 +70,7 @@ inline const char* describe(Error e) {
         case Error::BadEscape: return "bad escape sequence";
         case Error::EmptyCommand: return "missing command";
         case Error::BadText: return "line contains a control character or invalid UTF-8";
+        case Error::OpenBlock: return "a { block has no matching }";
     }
     return "error";
 }
@@ -79,6 +82,35 @@ inline bool is_meta(char c) { return c == ';' || c == '|'; }
 inline bool is_name_char(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
+inline bool ends_word(char c) { return !c || is_space(c) || is_meta(c); }
+inline bool block_opens(const char* s, u32 i) { return s[i] == '{' && (!s[i + 1] || is_space(s[i + 1])); }
+inline bool block_closes(const char* s, u32 i) { return s[i] == '}' && (ends_word(s[i + 1]) || s[i + 1] == '}'); }
+
+inline u32 skip_quoted(const char* s, u32 i) {
+    const char quote = s[i++];
+    while (s[i] && s[i] != quote) i += quote == '"' && s[i] == '\\' && s[i + 1] ? 2 : 1;
+    return s[i] ? i + 1 : i;
+}
+
+inline u32 block_end(const char* s, u32 i) {
+    u32 depth = 0;
+    bool start = true;
+    while (s[i]) {
+        char c = s[i];
+        if (start && c == '#') return 0;
+        if (start && block_opens(s, i)) { ++depth; ++i; continue; }
+        if (start && block_closes(s, i)) {
+            ++i;
+            if (--depth == 0) return i;
+            continue;
+        }
+        start = is_space(c) || is_meta(c);
+        if (c == '\'' || c == '"') i = skip_quoted(s, i);
+        else i += c == '\\' && s[i + 1] ? 2 : 1;
+    }
+    return 0;
+}
+
 inline int hex_value(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -143,7 +175,7 @@ struct Builder {
         if (c == '{') {
             u32 j = i + 1;
             u32 n = 0;
-            while (is_name_char(line[j])) { ++j; ++n; }
+            while (is_name_char(line[j]) || (line[j] == '.' && n)) { ++j; ++n; }
             if (line[j] != '}' || n == 0) return fail(Error::BadEscape);
             if (!put(MARK_VAR)) return false;
             for (u32 k = i + 1; k < j; ++k)
@@ -202,6 +234,20 @@ struct Builder {
         w.off = p.pool_len;
         w.stage = stage;
         w.quoted = false;
+        w.block = false;
+        if (block_opens(line, i)) {
+            u32 end = block_end(line, i);
+            if (!end) return fail(Error::OpenBlock);
+            u32 from = i + 1, to = end - 1;
+            while (from < to && is_space(line[from])) ++from;
+            while (to > from && is_space(line[to - 1])) --to;
+            for (u32 k = from; k < to; ++k)
+                if (!put(line[k])) return false;
+            w.quoted = true;
+            w.block = true;
+            i = end;
+            return finish(w);
+        }
         for (;;) {
             char c = line[i];
             if (!c || is_space(c) || is_meta(c)) break;
@@ -235,6 +281,10 @@ struct Builder {
                 ++i;
             }
         }
+        return finish(w);
+    }
+
+    bool finish(Word& w) {
         if (p.pool_len + 1 >= POOL_BYTES) return fail(Error::TooLong);
         w.len = p.pool_len - w.off;
         p.pool[p.pool_len++] = 0;
@@ -243,6 +293,19 @@ struct Builder {
     }
 };
 
+}
+
+inline u32 code_length(const char* line) {
+    u32 i = 0;
+    bool start = true;
+    while (line[i]) {
+        char c = line[i];
+        if (start && c == '#') return i;
+        start = detail::is_space(c) || detail::is_meta(c);
+        if (c == '\'' || c == '"') i = detail::skip_quoted(line, i);
+        else i += c == '\\' && line[i + 1] ? 2 : 1;
+    }
+    return i;
 }
 
 inline Error parse(const char* line, Parsed& out) {

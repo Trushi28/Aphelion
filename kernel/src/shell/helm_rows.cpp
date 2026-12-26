@@ -177,13 +177,34 @@ bool sort_indices(const Table& t, u32* idx, u32 n, const u32* cols, u32 nc, bool
 void begin(Table& t) {
     t = Table{};
     t.body = -1;
+    t.base_col = -1;
 }
 
 void release(Table& t) {
     if (t.cells) kheap::free(t.cells);
     if (t.pool) kheap::free(t.pool);
-    t = Table{};
-    t.body = -1;
+    if (t.base) kheap::free(t.base);
+    begin(t);
+}
+
+void move_to(Table& dst, Table& src) {
+    release(dst);
+    dst = src;
+    begin(src);
+}
+
+bool set_base(Table& t, u32 col, const char* folder) {
+    u32 n = length(folder);
+    if (col >= t.cols || n + 2 > BASE_BYTES) return false;
+    char* copy = static_cast<char*>(kheap::alloc(n + 2));
+    if (!copy) { t.failed = true; return false; }
+    mem::copy(copy, folder, n);
+    if (n && copy[n - 1] != '/' && copy[n - 1] != ':') copy[n++] = '/';
+    copy[n] = 0;
+    if (t.base) kheap::free(t.base);
+    t.base = copy;
+    t.base_col = static_cast<i32>(col);
+    return true;
 }
 
 bool add_column(Table& t, const char* name, Kind kind) {
@@ -302,7 +323,7 @@ bool copy_schema(Table& dst, const Table& src) {
     for (u32 i = 0; i < src.cols; ++i)
         if (!add_column(dst, src.col[i].name, src.col[i].kind)) return false;
     dst.body = src.body;
-    return true;
+    return !src.base || set_base(dst, static_cast<u32>(src.base_col), src.base);
 }
 
 bool copy_row(Table& dst, const Table& src, u32 row) {
@@ -376,7 +397,36 @@ u32 format_cell(const Table& t, u32 row, u32 col, char* out, u32 cap) {
     return n;
 }
 
-void render(Writer& w, const Table& t) {
+u32 full_text(const Table& t, u32 row, u32 col, char* out, u32 cap, bool exact) {
+    if (!cap) return 0;
+    out[0] = 0;
+    if (!valid(t, row, col)) return 0;
+    u32 n = 0;
+    if (t.col[col].kind == Kind::Text) {
+        if (t.base && t.base_col == static_cast<i32>(col)) n = put_str(out, cap, 0, t.base);
+        u32 len;
+        const char* s = text_at(t, row, col, &len);
+        if (n + len + 1 > cap) return ~0u;
+        mem::copy(out + n, s, len);
+        out[n + len] = 0;
+        return n + len;
+    }
+    if (exact && !is_null(t, row, col) && t.col[col].kind == Kind::Size) {
+        n = put_num(out, cap, num_at(t, row, col));
+        n = put_str(out, cap, n, "B");
+        out[n] = 0;
+        return n;
+    }
+    if (exact && !is_null(t, row, col) && t.col[col].kind == Kind::Time && cap >= 24) {
+        civil::format_iso(civil::from_unix(num_at(t, row, col) / 1000), out);
+        out[10] = 'T';
+        out[19] = 0;
+        return 19;
+    }
+    return format_cell(t, row, col, out, cap);
+}
+
+void render(Writer& w, const Table& t, bool numbered) {
     if (t.cols == 0) return;
     bool plain = t.cols == 1 && t.body == 0 && t.col[0].kind == Kind::Text;
     if (plain) {
@@ -402,8 +452,12 @@ void render(Writer& w, const Table& t) {
             if (cw > width[c]) width[c] = cw;
         }
     }
+    u32 digits = 0;
+    if (numbered)
+        for (u32 v = t.rows; v; v /= 10) ++digits;
     w.rgb(palette::MIST);
     if (t.rows) {
+        if (digits) w.spaces(digits + 2);
         for (u32 c = 0; c < t.cols; ++c) {
             w.str(c ? "  " : " ");
             u32 cw = utf8::cells(t.col[c].name, length(t.col[c].name));
@@ -416,6 +470,14 @@ void render(Writer& w, const Table& t) {
         w.put('\n');
     }
     for (u32 r = 0; r < t.rows; ++r) {
+        if (digits) {
+            w.rgb(palette::MIST);
+            w.put('@');
+            u32 used = put_num(buf, sizeof(buf), r + 1);
+            w.bytes(buf, used);
+            w.reset();
+            w.spaces(digits + 1 - used);
+        }
         for (u32 c = 0; c < t.cols; ++c) {
             w.str(c ? "  " : " ");
             u32 n = format_cell(t, r, c, buf, CELL_LIMIT + 1);
@@ -600,7 +662,7 @@ int usage(Io& io, const char* text) {
 
 bool need_rows(Io& io) {
     if (io.in_rows) return true;
-    print_error(io, "no rows: pipe something in, for example  chart | where size > 1KiB");
+    print_error(io, "no rows: pipe something in, for example  list | where size > 1KiB");
     return false;
 }
 
@@ -750,6 +812,8 @@ int cmd_pick(Shell& sh, Io& io, u32 argc, char** argv) {
     for (u32 i = 0; i < n; ++i)
         if (in.body >= 0 && map[i] == static_cast<u32>(in.body)) out.body = static_cast<i32>(i);
     if (out.body < 0 && n == 1 && in.col[map[0]].kind == Kind::Text) out.body = 0;
+    for (u32 i = 0; i < n; ++i)
+        if (in.base && in.base_col == static_cast<i32>(map[i]) && !out.base && !set_base(out, i, in.base)) return fail_table(io, out) ? 1 : 1;
     for (u32 r = 0; r < in.rows; ++r) {
         if (sh.poll()) return 130;
         u32 dr = add_row(out);
@@ -915,6 +979,77 @@ int tally_groups(Io& io, const Rows& in, const char* by, Rows& out) {
     return 0;
 }
 
+void bar(Writer& w, u64 eighths) {
+    while (eighths >= 8) { w.cp(0x2588); eighths -= 8; }
+    if (eighths) w.cp(0x2590 - static_cast<u32>(eighths));
+}
+
+int cmd_bars(Shell& sh, Io& io, u32 argc, char** argv) {
+    if (argc > 2) return usage(io, "usage: bars [COLUMN]   (draws a number or size column as bars)");
+    if (!need_rows(io)) return 1;
+    const Rows& in = *io.in_rows;
+    u32 col = MAX_COLUMNS;
+    if (argc == 2) {
+        if (!column_or_error(io, in, argv[1], &col)) return 1;
+    } else {
+        for (u32 c = 0; c < in.cols && col == MAX_COLUMNS; ++c)
+            if (numeric_kind(in.col[c].kind)) col = c;
+    }
+    if (col == MAX_COLUMNS || !numeric_kind(in.col[col].kind)) { print_error(io, "bars needs a column of numbers or sizes"); return 1; }
+    const bool whole = in.col[col].kind == Kind::Int;
+    const u32 label = in.body >= 0 ? static_cast<u32>(in.body) : 0;
+    constexpr u32 LABEL_CELLS = 24;
+    u64 most = 0;
+    u32 names = 0, values = 0;
+    char buf[FORMAT_CAP];
+    for (u32 r = 0; r < in.rows; ++r) {
+        u64 v = num_at(in, r, col);
+        if (whole && static_cast<i64>(v) < 0) { print_error(io, "bars cannot draw numbers below zero"); return 1; }
+        if (v > most) most = v;
+        u32 cells = utf8::cells(buf, format_cell(in, r, label, buf, sizeof(buf)));
+        if (label != col && cells > names) names = cells;
+        cells = utf8::cells(buf, format_cell(in, r, col, buf, sizeof(buf)));
+        if (cells > values) values = cells;
+    }
+    if (names > LABEL_CELLS) names = LABEL_CELLS;
+    const u32 used = names + values + 5;
+    const u64 room = sh.cols > used + 10 ? sh.cols - used : 10;
+    for (u32 r = 0; r < in.rows; ++r) {
+        if (sh.poll()) return 130;
+        io.out.put(' ');
+        if (names) {
+            u32 n = format_cell(in, r, label, buf, sizeof(buf));
+            u32 cells = utf8::cells(buf, n);
+            if (cells > names) {
+                while (n && utf8::cells(buf, n) > names - 1) {
+                    --n;
+                    while (n && (static_cast<u8>(buf[n]) & 0xC0) == 0x80) --n;
+                }
+                cells = utf8::cells(buf, n) + 1;
+                cell_safe(io.out, buf, n);
+                io.out.cp(0x2026);
+            } else {
+                cell_safe(io.out, buf, n);
+            }
+            io.out.spaces(names - cells + 1);
+        }
+        u32 n = format_cell(in, r, col, buf, sizeof(buf));
+        io.out.spaces(values - utf8::cells(buf, n));
+        io.out.bytes(buf, n);
+        io.out.put(' ');
+        u64 v = num_at(in, r, col);
+        u64 span = room * 8;
+        u64 scale = most, part = v;
+        while (scale > ~0ull / span) { scale >>= 1; part >>= 1; }
+        io.out.rgb(palette::AMBER);
+        u64 eighths = scale ? part * span / scale : 0;
+        bar(io.out, v && !eighths ? 1 : eighths);
+        io.out.reset();
+        io.out.put('\n');
+    }
+    return 0;
+}
+
 int cmd_tally(Shell& sh, Io& io, u32 argc, char** argv) {
     Rows& out = *io.out_rows;
     begin(out);
@@ -932,7 +1067,7 @@ int cmd_tally(Shell& sh, Io& io, u32 argc, char** argv) {
     }
     if (source) {
         int st = 0;
-        if (argc != 1) st = usage(io, "usage: tally   (counts the rows piped in; by: COLUMN counts each value)");
+        if (argc != 1) st = usage(io, "usage: count   (counts the rows piped in; by: COLUMN counts each value)");
         else if (!by) {
             add_column(out, "rows", Kind::Int);
             u32 r = add_row(out);
@@ -944,7 +1079,7 @@ int cmd_tally(Shell& sh, Io& io, u32 argc, char** argv) {
         release(lines);
         return st;
     }
-    if (by) return usage(io, "tally: by: needs rows or text piped in");
+    if (by) return usage(io, "count: by: needs rows or text piped in");
     TallyCtx c{&sh, &out, argc > 1, false};
     if (c.named) add_column(out, "file", Kind::Text);
     add_column(out, "lines", Kind::Int);
@@ -957,13 +1092,14 @@ int cmd_tally(Shell& sh, Io& io, u32 argc, char** argv) {
 }
 
 constexpr Command COMMANDS[] = {
-    {"where", "where COLUMN OP VALUE", "keep the rows whose column matches; sizes (2KiB) and times (2026-10-01) compare as such", &cmd_where, "", CMD_ROWS | CMD_LITERAL},
-    {"pick", "pick COLUMN...", "keep only the named columns", &cmd_pick, "", CMD_ROWS},
-    {"order", "order [COLUMN...]  down: yes  number: yes", "sort rows by one or more columns; number: yes sorts text by its leading number", &cmd_order, "down number", CMD_ROWS},
-    {"first", "first [count]", "the first rows, ten by default", &cmd_first, "", CMD_ROWS},
-    {"last", "last [count]", "the last rows, ten by default", &cmd_last, "", CMD_ROWS},
-    {"distinct", "distinct [COLUMN]", "drop repeated rows, keeping the first of each", &cmd_distinct, "", CMD_ROWS},
-    {"tally", "tally [file...]  by: COLUMN", "count rows, or lines, words, characters and bytes of text", &cmd_tally, "by", CMD_ANY},
+    {"where", "where COLUMN OP VALUE", "keep the rows whose column matches; sizes (2KiB) and times (2026-10-01) compare as such", &cmd_where, "", CMD_ROWS | CMD_LITERAL | CMD_EXACT, nullptr, "list | where size > 1KiB"},
+    {"pick", "pick COLUMN...", "keep only the named columns", &cmd_pick, "", CMD_ROWS, nullptr, "list | pick name size"},
+    {"order", "order [COLUMN...]  down: yes  number: yes", "sort rows by one or more columns; number: yes sorts text by its leading number", &cmd_order, "down number", CMD_ROWS, nullptr, "list | order size down: yes"},
+    {"first", "first [count]", "the first rows, ten by default", &cmd_first, "", CMD_ROWS, nullptr, "log | first 5"},
+    {"last", "last [count]", "the last rows, ten by default", &cmd_last, "", CMD_ROWS, nullptr, "log | last 5"},
+    {"distinct", "distinct [COLUMN]", "drop repeated rows, keeping the first of each", &cmd_distinct, "", CMD_ROWS, nullptr, "list depth: 3 | distinct kind"},
+    {"count", "count [file...]  by: COLUMN", "count rows, or lines, words, characters and bytes of text", &cmd_tally, "by", CMD_ANY, "tally", "list depth: 3 | count by: kind"},
+    {"bars", "bars [COLUMN]", "draw a column of numbers or sizes as a bar graph", &cmd_bars, "", CMD_ROWS, nullptr, "list | bars size"},
 };
 
 constexpr helm::Table TABLE{"rows", COMMANDS, sizeof(COMMANDS) / sizeof(COMMANDS[0])};

@@ -16,7 +16,7 @@ using AbortHandler = bool (*)(Frame*);
 
 void init();
 void set_handler(u8 vector, Handler h);
-void set_user_fault_handler(Handler h);
+void set_user_fault_handler(AbortHandler h);
 void set_user_abort_handler(AbortHandler h);
 void set_kernel_nmi_handler(AbortHandler h);
 void set_user_return_handler(Handler h);
@@ -26,6 +26,9 @@ constexpr u8 VEC_VIRTIO_BLK = 0x22;
 constexpr u8 VEC_AHCI       = 0x23;
 constexpr u8 VEC_NVME       = 0x24;
 constexpr u8 VEC_SERIAL     = 0x25;
+constexpr u8 VEC_SOUND      = 0x26;
+constexpr u8 VEC_USB        = 0x27;
+constexpr u8 VEC_NET        = 0x28;
 constexpr u8 VEC_KEYBOARD   = 0x21;
 constexpr u8 VEC_TLB_SHOOTDOWN = 0x30;
 constexpr u8 VEC_RESCHED    = 0x31;

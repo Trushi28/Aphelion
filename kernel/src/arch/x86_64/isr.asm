@@ -2,6 +2,14 @@ bits 64
 section .text
 extern isr_dispatch
 
+FLAGS_FROM_USER equ 0x40400
+
+%macro CLEAR_USER_FLAGS 0
+    pushfq
+    and qword [rsp], ~FLAGS_FROM_USER
+    popfq
+%endmacro
+
 %macro ISR_NOERR 1
 global isr%1
 isr%1:
@@ -73,6 +81,7 @@ ISR_NOERR 36
 ISR_NOERR 37
 ISR_NOERR 38
 ISR_NOERR 39
+ISR_NOERR 40
 ISR_NOERR 48
 ISR_NOERR 49
 ISR_NOERR 255
@@ -100,6 +109,7 @@ isr_common:
     push r14
     push r15
 
+    CLEAR_USER_FLAGS
     mov rdi, rsp
     call isr_dispatch
 
@@ -153,6 +163,7 @@ isr_paranoid:
     mov ebx, 1
 .gs_is_kernel:
     lfence
+    CLEAR_USER_FLAGS
     mov rdi, rsp
     call isr_dispatch
 
@@ -195,6 +206,7 @@ isr_stub_table:
     dq isr37
     dq isr38
     dq isr39
+    dq isr40
     dq isr255
     dq isr48
     dq isr49

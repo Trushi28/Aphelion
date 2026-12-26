@@ -103,6 +103,7 @@ void chart_walk(ChartCtx& c, u32 depth) {
     for (u32 i = 0; i < l.count && !c.stop; ++i) {
         if (c.sh->poll()) { c.stop = true; break; }
         const nebula::Entry& e = l.items[i];
+        if (same(e.name, undo::FOLDER)) continue;
         bool is_dir = e.kind == nebula::Kind::Dir;
         u32 nl = length(e.name);
         if (c.path_len + 1 + nl + 1 >= nebula::path::TEXT_MAX || c.rel_len + 1 + nl + 1 >= nebula::path::TEXT_MAX) continue;
@@ -134,20 +135,20 @@ void chart_schema(rows::Table& t) {
 }
 
 int cmd_chart(Shell& sh, Io& io, u32 argc, char** argv) {
-    if (argc > 2) return usage(io, "usage: chart [path]  depth: N  only: dir|file");
+    if (argc > 2) return usage(io, "usage: list [path]  depth: N  only: dir|file");
     u64 depth = 1;
     if (!opt_num(io, "depth", &depth)) return 2;
-    if (depth == 0 || depth > nebula::MAX_TREE_DEPTH) return usage(io, "chart: depth: takes a number from 1 to 16");
+    if (depth == 0 || depth > nebula::MAX_TREE_DEPTH) return usage(io, "list: depth: takes a number from 1 to 16");
     int only = 0;
     if (const char* o = opt(io, "only")) {
         if (same(o, "dir")) only = 'd';
         else if (same(o, "file")) only = 'f';
-        else return usage(io, "chart: only: takes dir or file");
+        else return usage(io, "list: only: takes dir or file");
     }
     const char* start = argc == 2 ? argv[1] : ".";
     nebula::Info inf;
     nebula::Status st = lens::text::stat(sh.cursor, start, &inf);
-    if (st != nebula::Status::Ok) { print_status(io, "cannot chart", start, st); return 1; }
+    if (st != nebula::Status::Ok) { print_status(io, "cannot list", start, st); return 1; }
     rows::Table& out = *io.out_rows;
     chart_schema(out);
     ChartCtx c{};
@@ -174,6 +175,10 @@ int cmd_chart(Shell& sh, Io& io, u32 argc, char** argv) {
         kheap::free(c.rel);
         print_error(io, "path is too long");
         return 1;
+    }
+    if (nebula::path::Path where; lens::text::canonical(sh.cursor, start, &where) == nebula::Status::Ok) {
+        nebula::path::to_text(where, c.path, nebula::path::TEXT_MAX);
+        rows::set_base(out, 0, c.path);
     }
     mem::copy(c.path, start, n + 1);
     c.path_len = n;
@@ -208,6 +213,10 @@ struct TreeState {
     bool stop;
 };
 
+bool tree_shows(const TreeState& t, const nebula::Entry& e) {
+    return (!t.dirs_only || e.kind == nebula::Kind::Dir) && !same(e.name, undo::FOLDER);
+}
+
 void tree_walk(Shell& sh, Io& io, TreeState& t, u32 depth) {
     if (depth >= t.max_depth) return;
     nebula::Listing l;
@@ -219,10 +228,10 @@ void tree_walk(Shell& sh, Io& io, TreeState& t, u32 depth) {
     }
     u32 shown = 0;
     for (u32 i = 0; i < l.count; ++i)
-        if (!t.dirs_only || l.items[i].kind == nebula::Kind::Dir) ++shown;
+        if (tree_shows(t, l.items[i])) ++shown;
     u32 index = 0;
     for (u32 i = 0; i < l.count && !t.stop; ++i) {
-        if (t.dirs_only && l.items[i].kind != nebula::Kind::Dir) continue;
+        if (!tree_shows(t, l.items[i])) continue;
         if (sh.poll()) { t.stop = true; break; }
         bool last = ++index == shown;
         io.out.rgb(palette::MIST);
@@ -386,9 +395,22 @@ int cmd_spark(Shell& sh, Io& io, u32 argc, char** argv) {
         if (st == nebula::Status::Ok) continue;
         if (st != nebula::Status::NotFound) { print_status(io, "cannot spark", argv[i], st); status = 1; continue; }
         st = lens::text::write_file(sh.cursor, argv[i], nullptr, 0);
-        if (st != nebula::Status::Ok) { print_status(io, "cannot create", argv[i], st); status = 1; }
+        if (st != nebula::Status::Ok) { print_status(io, "cannot create", argv[i], st); status = 1; continue; }
+        undo::created(sh, argv[i]);
     }
     return status;
+}
+
+bool first_missing(Shell& sh, const char* path, char* out) {
+    nebula::path::Path where;
+    if (lens::text::canonical(sh.cursor, path, &where) != nebula::Status::Ok) return false;
+    const u32 count = where.count;
+    for (where.count = 1; where.count <= count; ++where.count) {
+        nebula::Info inf;
+        nebula::path::to_text(where, out, nebula::path::TEXT_MAX);
+        if (lens::text::stat(sh.cursor, out, &inf) == nebula::Status::NotFound) return true;
+    }
+    return false;
 }
 
 int cmd_plant(Shell& sh, Io& io, u32 argc, char** argv) {
@@ -397,34 +419,39 @@ int cmd_plant(Shell& sh, Io& io, u32 argc, char** argv) {
     if (argc < 2) return usage(io, "usage: plant dir...  parents: yes");
     int status = 0;
     for (u32 i = 1; i < argc; ++i) {
+        char fresh[nebula::path::TEXT_MAX];
+        const bool made = first_missing(sh, argv[i], fresh);
         nebula::Status st = parents ? lens::text::make_path(sh.cursor, argv[i]) : lens::text::make_dir(sh.cursor, argv[i]);
-        if (st != nebula::Status::Ok) { print_status(io, "cannot create", argv[i], st); status = 1; }
+        if (st != nebula::Status::Ok) { print_status(io, "cannot create", argv[i], st); status = 1; continue; }
+        if (made) undo::created(sh, fresh);
     }
     return status;
 }
 
 int cmd_fade(Shell& sh, Io& io, u32 argc, char** argv) {
     bool tree = false, missing = false;
-    if (!opt_bool(io, "tree", &tree) || !opt_bool(io, "missing", &missing)) return 2;
-    if (argc < 2) return usage(io, "usage: fade path...  tree: yes  missing: yes");
+    bool forever = false;
+    if (!opt_bool(io, "tree", &tree) || !opt_bool(io, "missing", &missing) || !opt_bool(io, "forever", &forever)) return 2;
+    if (argc < 2) return usage(io, "usage: delete path...  tree: yes  missing: yes  forever: yes");
     int status = 0;
     for (u32 i = 1; i < argc; ++i) {
         if (sh.poll()) return 130;
         nebula::Info inf;
         nebula::Status st = lens::text::stat(sh.cursor, argv[i], &inf);
         if (st == nebula::Status::NotFound && missing) continue;
-        if (st != nebula::Status::Ok) { print_status(io, "cannot fade", argv[i], st); status = 1; continue; }
+        if (st != nebula::Status::Ok) { print_status(io, "cannot delete", argv[i], st); status = 1; continue; }
+        if (!forever && undo::take(sh, argv[i], tree, &st)) continue;
         st = tree ? lens::text::remove_tree(sh.cursor, argv[i], nullptr) : lens::text::remove(sh.cursor, argv[i]);
         if (st == nebula::Status::NotEmpty && !tree) {
             io.err.rgb(palette::SAND);
             io.err.str("  ");
             io.err.str(argv[i]);
-            io.err.str(" is not empty; add tree: yes to fade it with everything inside\n");
+            io.err.str(" is not empty; add tree: yes to delete it with everything inside\n");
             io.err.reset();
             status = 1;
             continue;
         }
-        if (st != nebula::Status::Ok) { print_status(io, "cannot fade", argv[i], st); status = 1; }
+        if (st != nebula::Status::Ok) { print_status(io, "cannot delete", argv[i], st); status = 1; }
     }
     return status;
 }
@@ -470,18 +497,37 @@ void refuse_existing(Io& io, const char* target) {
     io.err.reset();
 }
 
+bool parent_exists(Shell& sh, const char* target) {
+    nebula::path::Path where;
+    char text[nebula::path::TEXT_MAX];
+    if (lens::text::canonical(sh.cursor, target, &where) != nebula::Status::Ok || where.count == 0) return true;
+    --where.count;
+    nebula::path::to_text(where, text, sizeof(text));
+    nebula::Info inf;
+    return lens::text::stat(sh.cursor, text, &inf) == nebula::Status::Ok;
+}
+
+bool same_place(Shell& sh, const char* a, const char* b) {
+    nebula::path::Path pa, pb;
+    if (lens::text::canonical(sh.cursor, a, &pa) != nebula::Status::Ok || lens::text::canonical(sh.cursor, b, &pb) != nebula::Status::Ok) return false;
+    if (pa.count != pb.count || !same(pa.realm, pb.realm)) return false;
+    for (u32 i = 0; i < pa.count; ++i)
+        if (!same(pa.comps[i], pb.comps[i])) return false;
+    return true;
+}
+
 int transfer(Shell& sh, Io& io, u32 argc, char** argv, bool move) {
     bool tree = false, replace = false;
     if (!move && !opt_bool(io, "tree", &tree)) return 2;
     if (!opt_bool(io, "replace", &replace)) return 2;
-    const char* use = move ? "usage: drift source... destination  replace: yes" : "usage: twin source... destination  tree: yes  replace: yes";
+    const char* use = move ? "usage: move source... destination  replace: yes" : "usage: copy source... destination  tree: yes  replace: yes";
     if (argc < 3) return usage(io, use);
     const char* dst = argv[argc - 1];
     u32 nsrc = argc - 2;
     nebula::Info di;
     bool dst_is_dir = lens::text::stat(sh.cursor, dst, &di) == nebula::Status::Ok && di.kind == nebula::Kind::Dir;
     if (nsrc > 1 && !dst_is_dir) { print_error(io, "with several sources the destination must be an existing directory"); return 1; }
-    const char* verb = move ? "cannot drift" : "cannot twin";
+    const char* verb = move ? "cannot move" : "cannot copy";
     int status = 0;
     for (u32 i = 0; i < nsrc; ++i) {
         if (sh.poll()) return 130;
@@ -496,7 +542,7 @@ int transfer(Shell& sh, Io& io, u32 argc, char** argv, bool move) {
             status = 1;
             continue;
         }
-        if (exists) {
+        if (exists && !(replace && same_place(sh, src, target))) {
             nebula::Info ti;
             bool target_dir = lens::text::stat(sh.cursor, target, &ti) == nebula::Status::Ok && ti.kind == nebula::Kind::Dir;
             if (!replace || target_dir || si.kind == nebula::Kind::Dir) {
@@ -504,7 +550,7 @@ int transfer(Shell& sh, Io& io, u32 argc, char** argv, bool move) {
                     io.err.rgb(palette::SAND);
                     io.err.str("  ");
                     io.err.str(target);
-                    io.err.str(" already exists; directories are never merged or replaced, fade it first\n");
+                    io.err.str(" already exists; directories are never merged or replaced, delete it first\n");
                     io.err.reset();
                 } else {
                     refuse_existing(io, target);
@@ -513,19 +559,36 @@ int transfer(Shell& sh, Io& io, u32 argc, char** argv, bool move) {
                 continue;
             }
         }
+        if (same_place(sh, src, target)) continue;
+        if (si.kind == nebula::Kind::Dir && !parent_exists(sh, target)) {
+            io.err.rgb(palette::SAND);
+            io.err.str("  ");
+            io.err.str(verb);
+            io.err.put(' ');
+            io.err.str(src);
+            io.err.str(": the folder it should go into does not exist\n");
+            io.err.reset();
+            status = 1;
+            continue;
+        }
+        const bool plain_copy = !move && si.kind != nebula::Kind::Dir;
+        const bool saved = exists && (move || plain_copy) && undo::save_copy(sh, target);
         if (move) {
             st = lens::text::rename(sh.cursor, src, target, replace ? nebula::RENAME_REPLACE : 0);
             if (st == nebula::Status::CrossRealm) {
                 u32 copied = 0;
                 st = lens::text::copy_tree(sh.cursor, src, target, &copied);
-                if (st == nebula::Status::Ok) st = lens::text::remove_tree(sh.cursor, src, nullptr);
+                if (st == nebula::Status::Ok) {
+                    undo::match_times(sh, src, target);
+                    st = lens::text::remove_tree(sh.cursor, src, nullptr);
+                }
             }
         } else if (si.kind == nebula::Kind::Dir) {
             if (!tree) {
                 io.err.rgb(palette::SAND);
                 io.err.str("  ");
                 io.err.str(src);
-                io.err.str(" is a directory; add tree: yes to twin it with everything inside\n");
+                io.err.str(" is a directory; add tree: yes to copy it with everything inside\n");
                 io.err.reset();
                 status = 1;
                 continue;
@@ -535,7 +598,14 @@ int transfer(Shell& sh, Io& io, u32 argc, char** argv, bool move) {
         } else {
             st = lens::text::copy_file(sh.cursor, src, target);
         }
-        if (st != nebula::Status::Ok) { print_status(io, verb, src, st); status = 1; }
+        if (st != nebula::Status::Ok) {
+            if (saved) undo::cancel_copy(sh);
+            print_status(io, verb, src, st);
+            status = 1;
+            continue;
+        }
+        if (move) undo::moved(sh, src, target);
+        else undo::created(sh, target);
     }
     return status;
 }
@@ -546,11 +616,17 @@ int cmd_drift(Shell& sh, Io& io, u32 argc, char** argv) { return transfer(sh, io
 int cmd_etch(Shell& sh, Io& io, u32 argc, char** argv) {
     bool append = false;
     if (!opt_bool(io, "append", &append)) return 2;
-    if (argc != 2) return usage(io, "usage: etch file  append: yes   (writes what is piped in)");
-    if (!io.has_in) { print_error(io, "nothing to write: pipe something in, for example  chart | etch listing.txt"); return 1; }
+    if (argc != 2) return usage(io, "usage: write file  append: yes   (writes what is piped in)");
+    if (!io.has_in) { print_error(io, "nothing to write: pipe something in, for example  list | write listing.txt"); return 1; }
+    const bool saved = undo::save_copy(sh, argv[1]);
     nebula::Status st = append ? lens::text::append_file(sh.cursor, argv[1], io.in, io.in_size)
                                : lens::text::write_file(sh.cursor, argv[1], io.in, io.in_size);
-    if (st != nebula::Status::Ok) { print_status(io, "cannot write", argv[1], st); return 1; }
+    if (st != nebula::Status::Ok) {
+        if (saved) undo::cancel_copy(sh);
+        print_status(io, "cannot write", argv[1], st);
+        return 1;
+    }
+    undo::created(sh, argv[1]);
     return 0;
 }
 
@@ -711,16 +787,16 @@ constexpr Command COMMANDS[] = {
     {"here", "here", "show the current location", &cmd_here},
     {"go", "go [path]", "change location; realm: switches realm; no path goes to the realm root", &cmd_go},
     {"back", "back", "return to the previous location", &cmd_back},
-    {"chart", "chart [path]  depth: N  only: dir|file", "list a directory as rows: name, kind, size, changed", &cmd_chart, "depth only"},
+    {"list", "list [path]  depth: N  only: dir|file", "list a directory as rows: name, kind, size, changed", &cmd_chart, "depth only", 0, "chart", "list disk:/ depth: 3 | where size > 1MiB"},
     {"outline", "outline [path]  depth: N  only: dir", "draw a directory as a tree", &cmd_outline, "depth only"},
-    {"beacon", "beacon [file...]  numbered: yes", "show files or piped input", &cmd_beacon, "numbered"},
+    {"read", "read [file...]  numbered: yes", "show files or piped input", &cmd_beacon, "numbered", 0, "beacon", "read notes.txt numbered: yes"},
     {"probe", "probe path...", "kind, size, time, realm and access of paths, as rows", &cmd_probe},
     {"spark", "spark file...", "create empty files that do not exist", &cmd_spark},
     {"plant", "plant dir...  parents: yes", "create directories", &cmd_plant, "parents"},
-    {"fade", "fade path...  tree: yes  missing: yes", "remove files and empty directories; tree: yes takes everything inside too", &cmd_fade, "tree missing"},
-    {"twin", "twin source... dest  tree: yes  replace: yes", "copy files, and with tree: yes directories; works across realms", &cmd_twin, "tree replace"},
-    {"drift", "drift source... dest  replace: yes", "move or rename; across realms it copies then removes", &cmd_drift, "replace"},
-    {"etch", "etch file  append: yes", "write what is piped in to a file", &cmd_etch, "append"},
+    {"delete", "delete path...  tree: yes  missing: yes  forever: yes", "remove files and empty directories; tree: yes takes everything inside too", &cmd_fade, "tree missing forever", 0, "fade", "delete old tree: yes"},
+    {"copy", "copy source... dest  tree: yes  replace: yes", "copy files, and with tree: yes directories; works across realms", &cmd_twin, "tree replace", 0, "twin", "copy tree: yes snap:/1/proj disk:/restored"},
+    {"move", "move source... dest  replace: yes", "move or rename; across realms it copies then removes", &cmd_drift, "replace", 0, "drift", "move draft.txt final.txt"},
+    {"write", "write file  append: yes", "write what is piped in to a file", &cmd_etch, "append", 0, "etch", "say hello | write greeting.txt"},
     {"realms", "realms", "the namespaces ram, disk, snap, sys and their space, as rows", &cmd_realms},
     {"epoch", "epoch [list|take|drop ID]", "freeze the disk volume as an epoch; browse it under snap:/", &cmd_epoch},
     {"audit", "audit  deep: yes", "verify the Stellar volume's structures", &cmd_audit, "deep"},

@@ -35,6 +35,7 @@ constexpr u32 MAX_RANGES = 128;
 constexpr u32 RECLAIM_CHUNK_SLOTS = 16;
 constexpr u64 HHDM_FLAGS = WRITABLE | NO_EXECUTE;
 constexpr u64 PERM_BITS = WRITABLE | NO_EXECUTE;
+constexpr u64 LEAF_PERM_BITS = PERM_BITS | USER;
 constexpr u64 CACHE_BITS = WRITE_THROUGH | NO_CACHE;
 constexpr u64 FIRMWARE_FLAGS = NO_CACHE | NO_EXECUTE;
 constexpr u64 FIRMWARE_MAX_BYTES = 64ull << 20;
@@ -80,7 +81,7 @@ static inline u64 adjust(u64 flags) {
 
 static inline bool is_user(const Space& s) { return &s != &g_core; }
 static inline u64 table_flags(const Space& s) { return PRESENT | WRITABLE | (is_user(s) ? USER : 0); }
-static inline u64 leaf_extra(const Space& s) { return is_user(s) ? USER : 0; }
+static inline u64 leaf_flags(const Space& s, u64 flags) { return adjust(flags & ~NO_ACCESS) | (is_user(s) && !(flags & NO_ACCESS) ? USER : 0); }
 static inline u64 flush_mask(const Space& s) { return is_user(s) ? s.cpumask : tlb::online_mask(); }
 static inline void shoot(const Space& s, u64 virt, u64 bytes) { tlb::flush(flush_mask(s), virt, bytes); }
 
@@ -155,7 +156,7 @@ static bool leaf_of(const Space& s, u64 virt, u64** entry, u64* size) {
 }
 
 static bool map_2m_in(Space& s, u64 virt, u64 phys, u64 flags) {
-    flags = adjust(flags) | leaf_extra(s);
+    flags = leaf_flags(s, flags);
     if ((virt | phys) & (TWO_MB - 1)) return false;
     u64* pd = pd_of(s, virt, true);
     if (!pd) return false;
@@ -173,7 +174,7 @@ static bool map_2m_in(Space& s, u64 virt, u64 phys, u64 flags) {
 }
 
 static bool map_4k_in(Space& s, u64 virt, u64 phys, u64 flags) {
-    flags = adjust(flags) | leaf_extra(s);
+    flags = leaf_flags(s, flags);
     if ((virt | phys) & (FOUR_KB - 1)) return false;
     u64* pt = pt_of(s, virt, true, true);
     if (!pt) return false;
@@ -253,10 +254,10 @@ static bool unmap_in(Space& s, u64 virt, u64 bytes) {
 
 static bool protect_in(Space& s, u64 virt, u64 bytes, u64 flags) {
     if (!bytes || ((virt | bytes) & (FOUR_KB - 1))) return false;
-    if (flags & ~PERM_BITS) return false;
+    if (flags & ~(PERM_BITS | NO_ACCESS)) return false;
     u64 end = virt + bytes;
     if (end < virt) return false;
-    u64 bits = adjust(flags);
+    u64 bits = leaf_flags(s, flags);
     u64* e = nullptr;
     u64 size = 0;
     for (u64 a = virt; a < end; a += FOUR_KB)
@@ -265,11 +266,11 @@ static bool protect_in(Space& s, u64 virt, u64 bytes, u64 flags) {
     for (u64 a = virt; a < end;) {
         leaf_of(s, a, &e, &size);
         if (size == TWO_MB) {
-            if (!(a & (TWO_MB - 1)) && end - a >= TWO_MB) { *e = (*e & ~PERM_BITS) | bits; a += TWO_MB; continue; }
+            if (!(a & (TWO_MB - 1)) && end - a >= TWO_MB) { *e = (*e & ~LEAF_PERM_BITS) | bits; a += TWO_MB; continue; }
             if (!pt_of(s, a, false, true)) { ok = false; break; }
             continue;
         }
-        *e = (*e & ~PERM_BITS) | bits;
+        *e = (*e & ~LEAF_PERM_BITS) | bits;
         a += FOUR_KB;
     }
     shoot(s, virt, bytes);
@@ -516,12 +517,13 @@ void destroy_space(Space* space) {
 
 static bool user_flags_ok(u64 flags, u64 allowed) {
     if (flags & ~allowed) return false;
+    if ((flags & NO_ACCESS) && (flags & PERM_BITS) != NO_EXECUTE) return false;
     return !((flags & WRITABLE) && !(flags & NO_EXECUTE));
 }
 
 bool space_map(Space* space, u64 virt_addr, u64 phys_addr, u64 bytes, u64 flags) {
     if (!user_range_ok(virt_addr, bytes) || (phys_addr & (FOUR_KB - 1))) return false;
-    if (!user_flags_ok(flags, WRITABLE | NO_EXECUTE | CACHE_BITS)) return false;
+    if (!user_flags_ok(flags, WRITABLE | NO_EXECUTE | NO_ACCESS | CACHE_BITS)) return false;
     Guard g;
     if (!valid_user(space)) return false;
     if (!map_range_in(*space, virt_addr, phys_addr, bytes, flags)) {
@@ -543,7 +545,7 @@ bool space_unmap(Space* space, u64 virt_addr, u64 bytes) {
 
 bool space_protect(Space* space, u64 virt_addr, u64 bytes, u64 flags) {
     if (!user_range_ok(virt_addr, bytes)) return false;
-    if (!user_flags_ok(flags, WRITABLE | NO_EXECUTE)) return false;
+    if (!user_flags_ok(flags, WRITABLE | NO_EXECUTE | NO_ACCESS)) return false;
     Guard g;
     return valid_user(space) && protect_in(*space, virt_addr, bytes, flags);
 }
@@ -747,6 +749,9 @@ static bool selftest_spaces() {
     ok = ok && space_protect(a, UVA + 0x1000, 0x1000, WRITABLE | NO_EXECUTE);
     ok = ok && space_translate(a, UVA + 0x1000, &m) && (m.flags & WRITABLE) && (m.flags & USER);
     ok = ok && !space_protect(a, UVA + 0x1000, 0x1000, WRITABLE);
+    ok = ok && space_protect(a, UVA + 0x1000, 0x1000, NO_ACCESS | NO_EXECUTE) && space_translate(a, UVA + 0x1000, &m) && !(m.flags & (USER | WRITABLE)) && m.phys == frames[1];
+    ok = ok && !space_protect(a, UVA + 0x1000, 0x1000, NO_ACCESS) && !space_protect(a, UVA + 0x1000, 0x1000, NO_ACCESS | NO_EXECUTE | WRITABLE);
+    ok = ok && space_protect(a, UVA + 0x1000, 0x1000, WRITABLE | NO_EXECUTE) && space_translate(a, UVA + 0x1000, &m) && (m.flags & USER) && (m.flags & WRITABLE);
     ok = ok && !space_protect(a, UVA + 0x10000, 0x1000, NO_EXECUTE);
     ok = ok && space_unmap(a, UVA + 0x1000, 0x1000) && !space_translate(a, UVA + 0x1000, &m);
     ok = ok && !space_unmap(a, UVA + 0x1000, 0x1000);

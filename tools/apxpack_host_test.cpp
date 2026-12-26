@@ -91,6 +91,17 @@ static void valid_tests() {
            "code and initial data bytes are copied unchanged");
     expect(n == apx::pack_size(CODE_LEN, DATA_LEN), "the image is exactly as large as pack_size says");
 
+    expect(p.header.flags == 0, "a program at the usual base has no flags");
+    build(&e);
+    w64(e.b + 24, userabi::HIGH_CODE_BASE + 0x10);
+    w64(e.b + PH0 + 16, userabi::HIGH_CODE_BASE);
+    expect(run(e, e.size, &n) == S::DataAddress, "code at the high base with data at the usual one is refused");
+    w64(e.b + PH1 + 16, userabi::HIGH_DATA_BASE);
+    expect(run(e, e.size, &n) == S::Ok && apx::parse(g_out, n).status == apx::Status::Ok && apx::parse(g_out, n).header.flags == apx::FLAG_HIGH && apx::parse(g_out, n).header.entry_offset == 0x10, "a program at the high base is marked as such");
+    build(&e);
+    w64(e.b + PH1 + 16, userabi::HIGH_DATA_BASE);
+    expect(run(e, e.size, &n) == S::DataAddress, "and so is the reverse");
+
     build(&e);
     w64(e.b + PH1 + 32, 0);
     w64(e.b + PH1 + 40, 0);
@@ -107,10 +118,10 @@ static void valid_tests() {
     expect(run(e, e.size, &n) == S::Ok && apx::parse(g_out, n).header.data_pages == 1, "data of exactly one page needs one page");
     w64(e.b + PH1 + 40, 0x1001);
     expect(run(e, e.size, &n) == S::Ok && apx::parse(g_out, n).header.data_pages == 2, "data of one page and a byte needs two");
-    w64(e.b + PH1 + 40, 64ull * 4096);
-    expect(run(e, e.size, &n) == S::Ok && apx::parse(g_out, n).header.data_pages == 64, "data of exactly 64 pages is accepted");
-    w64(e.b + PH1 + 40, 64ull * 4096 + 1);
-    expect(run(e, e.size, &n) == S::DataTooLarge, "data of 64 pages and a byte is refused");
+    w64(e.b + PH1 + 40, 512ull * 4096);
+    expect(run(e, e.size, &n) == S::Ok && apx::parse(g_out, n).header.data_pages == 512, "data of exactly 512 pages is accepted");
+    w64(e.b + PH1 + 40, 512ull * 4096 + 1);
+    expect(run(e, e.size, &n) == S::DataTooLarge, "data of 512 pages and a byte is refused");
 
     build(&e);
     w64(e.b + PH0 + 32, apx::MAX_CODE_BYTES);

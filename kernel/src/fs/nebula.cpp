@@ -281,7 +281,7 @@ const char* status_text(Status s) {
         case Status::InvalidName: return "invalid name (UTF-8 only, no control characters, at most 51 bytes)";
         case Status::ReadOnly: return "read-only realm";
         case Status::Busy: return "busy (open for writing elsewhere)";
-        case Status::TooLarge: return "file too large (16 MiB limit)";
+        case Status::TooLarge: return "file too large (32 MiB limit)";
         case Status::NoRealm: return "no such realm";
         case Status::Unavailable: return "realm is not available";
         case Status::BadHandle: return "bad handle";
@@ -414,6 +414,7 @@ static Status make_open_file(OpenFile* out, Realm* realm, Node node, u32 flags, 
     f.flags = flags;
     if (truncate) {
         f.dirty = true;
+    f.stamped = false;
     } else if (!write && !binfo.dynamic && realm->ranged()) {
         u64 version = 0;
         u64 unused = 0;
@@ -506,6 +507,7 @@ static Status grow_zeroed(OpenFile& f, u64 new_size) {
     if (new_size > f.size) mem::zero(f.data + f.size, static_cast<usize>(new_size - f.size));
     f.size = new_size;
     f.dirty = true;
+    f.stamped = false;
     return Status::Ok;
 }
 
@@ -520,6 +522,7 @@ Status file_write(OpenFile& f, u64 offset, const void* data, u64 length) {
     }
     mem::copy(f.data + offset, data, static_cast<usize>(length));
     f.dirty = true;
+    f.stamped = false;
     return Status::Ok;
 }
 
@@ -529,18 +532,32 @@ Status file_resize(OpenFile& f, u64 new_size) {
     if (!(f.flags & OPEN_WRITE)) return Status::Denied;
     if (new_size > MAX_FILE_BYTES) return Status::TooLarge;
     if (new_size > f.size) return grow_zeroed(f, new_size);
-    if (new_size < f.size) {
-        f.size = new_size;
-        f.dirty = true;
-    }
+    f.size = new_size;
+    f.dirty = true;
+    f.stamped = false;
+    return Status::Ok;
+}
+
+Status file_set_time(OpenFile& f, u64 mtime_ms) {
+    if (!(f.flags & OPEN_WRITE)) return Status::Denied;
+    f.stamped = true;
+    f.stamp = mtime_ms;
     return Status::Ok;
 }
 
 Status file_sync(OpenFile& f) {
-    if (!(f.flags & OPEN_WRITE) || !f.dirty) return Status::Ok;
-    Status st = f.realm->write_all(f.node, f.data, f.size);
-    if (st == Status::Ok) f.dirty = false;
-    return st;
+    if (!(f.flags & OPEN_WRITE)) return Status::Ok;
+    if (f.dirty) {
+        Status st = f.realm->write_all(f.node, f.data, f.size);
+        if (st != Status::Ok) return st;
+        f.dirty = false;
+    }
+    if (f.stamped) {
+        Status st = f.realm->set_time(f.node, f.stamp);
+        if (st != Status::Ok) return st;
+        f.stamped = false;
+    }
+    return Status::Ok;
 }
 
 Status file_close(OpenFile& f) {
@@ -752,7 +769,6 @@ Status rename(Session& s, const char* from, const char* to, u32 flags) {
     st = a.realm->info(a.node, &inf);
     if (st != Status::Ok) return st;
     if (inf.kind == Kind::Dir && is_prefix(a.path, b.path)) return Status::Unsupported;
-    if (writer_busy(a.realm, a.node)) return Status::Busy;
     if (b.exists && writer_busy(b.realm, b.node)) return Status::Busy;
     return a.realm->rename(a.parent, a.leaf, b.parent, b.leaf, replace);
 }
@@ -774,6 +790,20 @@ static Status target_path(Session& s, const Resolved& from, const char* to, path
     }
     *out = p;
     return Status::Ok;
+}
+
+Status link(Session& s, const char* from, const char* to) {
+    Resolved a, b;
+    Status st = resolve(s, from, &a);
+    if (st != Status::Ok) return st;
+    if (!a.exists) return Status::NotFound;
+    st = resolve(s, to, &b);
+    if (st != Status::Ok) return st;
+    if (a.realm != b.realm) return Status::CrossRealm;
+    if (a.is_root || b.is_root) return Status::Denied;
+    if (b.exists) return Status::Exists;
+    if (!a.realm->writable()) return Status::ReadOnly;
+    return a.realm->link(b.parent, b.leaf, a.node);
 }
 
 Status copy_file(Session& s, const char* from, const char* to) {

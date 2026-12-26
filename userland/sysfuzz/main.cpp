@@ -1,4 +1,5 @@
 #include <begin.hpp>
+#include <cosmos/trapabi.hpp>
 #include <cosmos/handleabi.hpp>
 #include <cosmos/fileabi.hpp>
 
@@ -79,10 +80,17 @@ constexpr u64 PROCESS_WAIT_MS = 10000;
 constexpr u32 BUDGET_SWEEP = 1;
 constexpr u32 BUDGET_REMAP = 2;
 constexpr u32 BUDGET_HANDLES = 4;
+constexpr u32 BUDGET_STORM = 8;
+constexpr u32 CHAIN_DEPTH = 600;
+constexpr u32 STORM_ROUNDS = 40;
+constexpr u64 STORM_BUDGET_MS = 6000;
+constexpr i64 STORM_STATUS = 77;
+constexpr i64 THREAD_SLOTS_STATUS = 78;
 
 constexpr u8 NODE_KIND_FOLDER = 1;
 constexpr u64 R_READ = 1;
 constexpr u64 R_WRITE = 2;
+constexpr u64 R_APPEND = 4;
 constexpr u64 R_ENUM = 8;
 constexpr u64 R_CREATE = 16;
 constexpr u64 R_UNLINK = 32;
@@ -150,7 +158,7 @@ struct Line {
     }
 
     void flush() {
-        sys::debug_write(text, used);
+        output::write(text, used);
         used = 0;
     }
 };
@@ -189,6 +197,12 @@ volatile u32 g_stop;
 volatile u32 g_gate;
 volatile u32 g_started;
 volatile u32 g_passed;
+volatile u32 g_storm_word;
+volatile u32 g_quick;
+volatile u32 g_clock_stop;
+volatile u32 g_clock_backwards;
+volatile u32 g_clock_reads;
+volatile u64 g_clock_latest;
 
 u64 now_ms() {
     userabi::ClockRecord record{};
@@ -252,11 +266,11 @@ bool plausible(u64 nr, i64 value) {
     return value >= ERR_LOWEST;
 }
 
-bool protected_handle(u64 h) { return h != 0 && (h == g_scratch_dir || h == g_apps_dir || h == g_exit_file || h == g_spin_file); }
+bool protected_handle(u64 h) { return h != 0 && (h == g_scratch_dir || h == g_apps_dir || h == g_exit_file || h == g_spin_file || h == output::g_out.handle); }
 
 bool creates_handles(u64 nr) {
     return nr == SYS_HANDLE_NARROW || nr == SYS_CHANNEL_CREATE || nr == SYS_CHANNEL_RECV || nr == SYS_VMO_CREATE || nr == SYS_FILE_OPEN ||
-           nr == SYS_FILE_CREATE || nr == SYS_PIPE_CREATE || nr == SYS_PROCESS_CREATE;
+           nr == SYS_FILE_CREATE || nr == SYS_PIPE_CREATE || nr == SYS_CORD_CREATE || nr == SYS_PROCESS_CREATE || nr == SYS_DIR_LIST;
 }
 
 void keep_handles_visible(u64 nr, u64* a) {
@@ -503,6 +517,19 @@ void shape(u64 nr, u64* a) {
         if (below(2)) a[nr == SYS_PIPE_CREATE ? 1 : 0] = scratch_at(16 * below(32));
         if (nr == SYS_PIPE_CREATE && below(2)) a[0] = 1 + below(64);
         break;
+    case SYS_CORD_CREATE:
+        if (below(4)) {
+            a[0] = 1 + below(64);
+            a[1] = below(9);
+            a[2] = scratch_at(16 * below(32));
+        }
+        break;
+    case SYS_CORD_FINISH:
+        if (below(4)) {
+            a[0] = pool_pick();
+            a[1] = below(3);
+        }
+        break;
     case SYS_FILE_OPEN:
     case SYS_FILE_CREATE:
     case SYS_FILE_UNLINK:
@@ -544,6 +571,13 @@ void shape(u64 nr, u64* a) {
             a[1] = scratch_at(1024 + 8 * below(16));
         }
         break;
+    case SYS_FILE_SET_TIME:
+        if (g_scratch_dir && below(10) < 8) {
+            static const u64 times[] = { 0, 1, 1000000000000ull, fileabi::MAX_TIME_MS, fileabi::MAX_TIME_MS + 1, 1ull << 63, ~0ull };
+            a[0] = pool_file_pick();
+            a[1] = pick(times, 7);
+        }
+        break;
     case SYS_FILE_RESIZE:
         if (g_scratch_dir && below(10) < 8) {
             static const u64 sizes[] = { 0, 1, 100, 4096, 65536, 1ull << 20, 1ull << 40, ~0ull };
@@ -560,10 +594,17 @@ void shape(u64 nr, u64* a) {
         }
         break;
     case SYS_PROCESS_STATUS:
+    case SYS_PROCESS_USAGE:
     case SYS_PROCESS_KILL:
         if (g_p_proc && below(10) < 7) {
             a[0] = g_p_proc;
             a[1] = scratch_at(1024 + 8 * below(16));
+        }
+        break;
+    case SYS_DIR_LIST:
+        if (g_scratch_dir && below(10) < 8) {
+            a[0] = pool_dir_pick();
+            a[1] = scratch_at(1536 + 8 * below(16));
         }
         break;
     case SYS_DIR_ENTRY:
@@ -573,6 +614,16 @@ void shape(u64 nr, u64* a) {
             a[2] = scratch_at(1536 + 8 * below(16));
         }
         break;
+    case SYS_TRAP_HOST:
+        a[3] = below(4) == 0 ? 0 : a[3] | 4;
+        break;
+    case SYS_TRAP_RETURN: {
+        static const u64 bad[] = { 0, 8, USER_LIMIT - 8, 0xFFFF800000001000ull, ~0ull };
+        trapabi::Record* record = reinterpret_cast<trapabi::Record*>(g_scratch + 2048);
+        record->rip = below(2) ? 0 : USER_LIMIT + below(1ull << 40);
+        a[0] = below(2) ? pick(bad, 5) : reinterpret_cast<u64>(record);
+        break;
+    }
     default:
         break;
     }
@@ -689,6 +740,7 @@ void atomic_copy() {
     u64 vmo = 0;
     check(sys::vmo_create(1, &vmo) == 0, "a memory object can be created for the edge buffer");
     check(sys::vm_map(vmo, EDGE, 0, 1, 3) == static_cast<i64>(EDGE), "the edge buffer maps at its fixed address");
+    check(sys::vm_map(vmo, 0x10000, 0, 1, 3) == ERR_INVAL && sys::vm_map(vmo, 0x10000000, 0, 1, 3) == ERR_INVAL, "a program at the usual address cannot map low memory");
     check(sys::vm_unmap(EDGE + 4096, 1) == handleabi::ERR_NOTMAPPED, "the page after the edge buffer is unmapped");
     u64 ch[2] = {};
     check(sys::call(SYS_CHANNEL_CREATE, reinterpret_cast<u64>(ch)) == 0, "a channel exists for the edge tests");
@@ -696,10 +748,13 @@ void atomic_copy() {
     straddle("vmo_create", SYS_VMO_CREATE, 8, 1, 0, OUT, 0, 0, 0);
     straddle("handle_narrow", SYS_HANDLE_NARROW, 8, ch[0], 0xFFFF, OUT, 0, 0, 0);
     straddle("pipe_create", SYS_PIPE_CREATE, 16, 16, OUT, 0, 0, 0, 0);
+    straddle("cord_create", SYS_CORD_CREATE, 16, 16, 0, OUT, 0, 0, 0);
     straddle("clock", SYS_CLOCK, 32, OUT, 0, 0, 0, 0, 0);
     straddle("file_stat", SYS_FILE_STAT, 32, ch[0], OUT, 0, 0, 0, 0);
     straddle("dir_entry", SYS_DIR_ENTRY, 280, ch[0], 0, OUT, 0, 0, 0);
+    straddle("dir_list", SYS_DIR_LIST, 8, ch[0], OUT, 0, 0, 0, 0);
     straddle("process_status", SYS_PROCESS_STATUS, 8, ch[0], OUT, 0, 0, 0, 0);
+    straddle("process_usage", SYS_PROCESS_USAGE, 32, 0, OUT, 0, 0, 0, 0);
     straddle("channel_recv", SYS_CHANNEL_RECV, 16, ch[0], OUT, 16, 0, 0, 0);
     sys::handle_close(ch[0]);
     sys::handle_close(ch[1]);
@@ -714,6 +769,7 @@ void bad_pointer_leaks() {
         call6(SYS_CHANNEL_CREATE, p);
         call6(SYS_VMO_CREATE, 1, 0, p);
         call6(SYS_PIPE_CREATE, 16, p);
+        call6(SYS_CORD_CREATE, 16, 0, p);
         call6(SYS_HANDLE_NARROW, pool_pick(), 0xFFFF, p);
     }
     check(capacity_pairs() == g_capacity_pairs, "bad output pointers must not leak handle slots");
@@ -881,6 +937,7 @@ i64 f_read(u64 h, u64 offset, void* data, u64 n) { return call6(SYS_FILE_READ, h
 
 i64 f_stat(u64 h, fileabi::Stat* st) { return call6(SYS_FILE_STAT, h, reinterpret_cast<u64>(st)); }
 
+i64 f_time(u64 h, u64 ms) { return call6(SYS_FILE_SET_TIME, h, ms); }
 i64 f_resize(u64 h, u64 size) { return call6(SYS_FILE_RESIZE, h, size); }
 
 i64 d_entry(u64 dir, u64 index, fileabi::DirEntry* e) { return call6(SYS_DIR_ENTRY, dir, index, reinterpret_cast<u64>(e)); }
@@ -941,12 +998,25 @@ void files_model() {
     check(past < 0 || (past == 8 && f_stat(f, &st) == 0 && st.size == 4104), "a write past the end either fails or leaves the file exactly that long");
     f_resize(f, 0);
 
+    fileabi::Stat fresh{};
+    check(f_time(f, 1234567890123ull) == 0 && f_stat(f, &st) == 0 && st.mtime_ms == 1234567890123ull, "the modification time of an open file can be set");
+    check(f_write(f, 0, pattern, 1) == 1 && f_stat(f, &fresh) == 0 && fresh.mtime_ms != 1234567890123ull, "a write after that replaces the time that was set");
+    check(f_time(f, fileabi::MAX_TIME_MS) == 0 && f_stat(f, &st) == 0 && st.mtime_ms == fileabi::MAX_TIME_MS, "the last moment of the year 9999 is a time a file can have");
+    check(f_time(f, fileabi::MAX_TIME_MS + 1) == ERR_INVAL && f_time(f, ~0ull - 1) == ERR_INVAL && f_stat(f, &st) == 0 && st.mtime_ms == fileabi::MAX_TIME_MS, "a later time is refused and changes nothing");
+    check(f_time(f, 5000) == 0, "a time can be set again");
+
     u64 ro = 0;
     check(f_open(D, "f1", R_READ, &ro) == 0 && ro != 0, "a file can be opened read-only");
     check(f_write(ro, 0, pattern, 4) == handleabi::ERR_DENIED, "a write through a read-only handle must be denied");
     check(f_resize(ro, 10) == handleabi::ERR_DENIED, "a resize through a read-only handle must be denied");
-    sys::handle_close(ro);
+    check(f_time(ro, 77) == handleabi::ERR_DENIED, "a time set through a read-only handle must be denied");
     sys::handle_close(f);
+    check(f_stat(ro, &st) == 0 && st.mtime_ms == 5000 && st.size == 1, "a time set on an open file is kept with its data when the file is closed");
+    sys::handle_close(ro);
+    check(f_open(D, "f1", R_READ | R_WRITE, &f) == 0 && f_time(f, 6000) == 0 && f_stat(f, &st) == 0 && st.mtime_ms == 6000, "a time can be set on a file nobody writes to");
+    check(f_time(f, fileabi::TIME_NOW) == 0 && f_stat(f, &st) == 0 && st.mtime_ms != 6000 && st.mtime_ms + 60000 >= fresh.mtime_ms, "all ones sets the present time");
+    sys::handle_close(f);
+    check(f_time(D, 7000) == 0 && f_stat(D, &st) == 0 && st.mtime_ms == 7000, "a directory has a time that can be set");
 
     u64 narrowed = 0;
     check(call6(SYS_HANDLE_NARROW, D, R_READ | R_ENUM, reinterpret_cast<u64>(&narrowed)) == 0, "the scratch directory can be narrowed");
@@ -958,6 +1028,19 @@ void files_model() {
     check(f_open(narrowed, "f1", R_READ, &junk) == 0, "a narrowed directory still opens files for reading");
     sys::handle_close(junk);
     sys::handle_close(narrowed);
+
+    u64 log = 0, twin = 0, adder = 0;
+    char joined[8] = {};
+    check(f_create(D, "log", R_READ | R_WRITE | R_APPEND, 0, &log) == 0 && call6(SYS_HANDLE_NARROW, log, R_READ | R_WRITE | R_APPEND, reinterpret_cast<u64>(&twin)) == 0 && call6(SYS_HANDLE_NARROW, log, R_APPEND, reinterpret_cast<u64>(&adder)) == 0,
+          "a file handle can be duplicated");
+    check(f_write(log, 0, "ab", 2) == 2 && f_write(twin, fileabi::AT_END, "cd", 2) == 2 && f_write(adder, fileabi::AT_END, "ef", 2) == 2 && f_write(log, fileabi::AT_END, "g", 1) == 1, "duplicates of a file handle write to one open file, and an all-ones offset writes at its end");
+    check(f_write(adder, 0, "x", 1) == handleabi::ERR_DENIED && f_write(adder, 6, "x", 1) == handleabi::ERR_DENIED, "a handle that may only append cannot choose an offset");
+    check(call6(SYS_FILE_READ, twin, 0, reinterpret_cast<u64>(joined), 8) == 7 && same_bytes(reinterpret_cast<const u8*>(joined), reinterpret_cast<const u8*>("abcdefg"), 7), "every duplicate reads what the others wrote");
+    sys::handle_close(log);
+    sys::handle_close(adder);
+    check(f_write(twin, 0, "A", 1) == 1, "a duplicate outlives the handle it was made from");
+    sys::handle_close(twin);
+    check(f_unlink(D, "log", 0) == 0, "the shared file can be unlinked");
 
     check(f_create(D, "d1", 0, fileabi::CREATE_DIRECTORY, &junk) == 0, "a directory can be created");
     u64 inner = 0;
@@ -979,6 +1062,14 @@ void files_model() {
     check(f_rename(D, "f2", "f3", 0) == handleabi::ERR_EXISTS, "a rename onto an existing name must say so");
     check(f_rename(D, "f2", "f3", fileabi::RENAME_REPLACE) == 0, "a rename with replace overwrites");
     check(f_open(D, "f2", R_READ, &junk) == fileabi::ERR_NOTFOUND, "the replaced source is gone");
+    u64 w = 0;
+    const char late[] = "late";
+    check(f_open(D, "f3", R_READ | R_WRITE, &w) == 0 && sys::file_write(w, 0, late, 0) == 0 && f_rename(D, "f3", "f5", fileabi::RENAME_UNWRITTEN) == fileabi::ERR_BUSY,
+          "a rename that asks for a file nobody writes is refused while one does");
+    check(f_rename(D, "f3", "f5", 0) == 0 && sys::file_write(w, 0, late, 4) == 4 && sys::handle_close(w) == 0, "without that flag the file moves and its writer goes on");
+    char moved[8] = {};
+    check(f_open(D, "f5", R_READ, &w) == 0 && sys::file_read(w, 0, moved, sizeof(moved)) >= 4 && moved[0] == 'l' && moved[3] == 'e' && sys::handle_close(w) == 0, "and the data is found under the new name");
+    check(f_rename(D, "f5", "f3", fileabi::RENAME_UNWRITTEN) == 0, "a file nobody writes moves with the flag");
     check(f_rename(D, "missing", "f4", 0) == fileabi::ERR_NOTFOUND, "renaming something that is not there must say so");
     wipe(D, 0);
 
@@ -999,7 +1090,7 @@ void files_model() {
     check(call6(SYS_FILE_OPEN, D, reinterpret_cast<u64>("x"), 1, 0x400, reinterpret_cast<u64>(&out)) == ERR_INVAL, "rights outside the defined bits must be refused");
     check(call6(SYS_FILE_CREATE, D, reinterpret_cast<u64>("x"), 1, R_READ, 2, reinterpret_cast<u64>(&out)) == ERR_INVAL, "unknown create flags must be refused");
     check(call6(SYS_FILE_UNLINK, D, reinterpret_cast<u64>("x"), 1, 2) == ERR_INVAL, "unknown unlink flags must be refused");
-    check(call6(SYS_FILE_RENAME, D, reinterpret_cast<u64>("x"), 1, reinterpret_cast<u64>("y"), 1, 2) == ERR_INVAL, "unknown rename flags must be refused");
+    check(call6(SYS_FILE_RENAME, D, reinterpret_cast<u64>("x"), 1, reinterpret_cast<u64>("y"), 1, 4) == ERR_INVAL, "unknown rename flags must be refused");
 
     static const char* const names[] = { "n0", "n1", "n2", "n3", "n4", "n5" };
     for (const char* name : names) {
@@ -1026,6 +1117,23 @@ void files_model() {
     for (u32 k = 0; k < 6; ++k) each_once = each_once && found[k] == 1;
     check(each_once, "every created name is listed exactly once");
     check(d_entry(D, ~0ull, &entry) == fileabi::DIR_END && d_entry(D, 1ull << 40, &entry) == fileabi::DIR_END, "a huge index must report the end of the listing");
+    u64 listing = 0;
+    check(sys::dir_list(D, &listing) == 6 && listing != 0, "a listing handle reports how many entries it holds");
+    check(call6(SYS_DIR_LIST, listing, reinterpret_cast<u64>(&found[0])) < 0, "a listing is not a directory and cannot be listed");
+    check(f_read(listing, 0, &entry, 8) < 0 && f_write(listing, 0, &entry, 8) < 0, "a listing cannot be read or written as bytes");
+    check(call6(SYS_FILE_UNLINK, D, reinterpret_cast<u64>("n3"), 2, 0) == 0, "a file is removed while a listing holds its name");
+    u32 kept = 0;
+    bool still = true;
+    while (kept < 16 && d_entry(listing, kept, &entry) == 0) {
+        still = still && entry.name_len == 2 && entry.name[0] == 'n';
+        ++kept;
+    }
+    check(kept == 6 && still, "a listing keeps the entries it was made with");
+    check(d_entry(listing, ~0ull, &entry) == fileabi::DIR_END, "a huge index into a listing reports the end");
+    u64 blind = 0;
+    check(call6(SYS_HANDLE_NARROW, listing, R_READ, reinterpret_cast<u64>(&blind)) == 0 && d_entry(blind, 0, &entry) == handleabi::ERR_DENIED, "a listing without the enumerate right cannot be read");
+    sys::handle_close(blind);
+    sys::handle_close(listing);
     wipe(D, 0);
     check(d_entry(D, 0, &entry) == fileabi::DIR_END, "the scratch directory can be emptied again");
 }
@@ -1072,8 +1180,21 @@ void pipe_model() {
     u32 over = 0;
     u32 would_block_wrong = 0;
     u8 chunk[32];
+    u32 miscounted = 0;
+    u32 peeked_wrong = 0;
     for (u32 round = 0; round < 3000; ++round) {
         u64 inflight = sent - received;
+        fileabi::Stat now{};
+        if (f_stat(pr[0], &now) != 0 || now.size != inflight || f_stat(pr[1], &now) != 0 || now.size != 0) ++miscounted;
+        if (below(3) == 0) {
+            const u64 skip = below(40);
+            const u64 want = 1 + below(32);
+            const u64 there = skip < inflight ? inflight - skip : 0;
+            const i64 r = f_read(pr[0], fileabi::PEEK | skip, back, want);
+            bool good = there ? r == static_cast<i64>(want < there ? want : there) : r == handleabi::ERR_AGAIN;
+            for (i64 k = 0; good && k < r; ++k) good = back[k] == static_cast<u8>((received + skip + static_cast<u64>(k)) * 3 + 7);
+            if (!good || f_stat(pr[0], &now) != 0 || now.size != inflight) ++peeked_wrong;
+        }
         if (below(2)) {
             u64 want = 1 + below(32);
             for (u32 k = 0; k < want; ++k) chunk[k] = static_cast<u8>((sent + k) * 3 + 7);
@@ -1108,12 +1229,19 @@ void pipe_model() {
     check(over == 0, "3,000 random reads and writes on a pipe: never more out than in, never more in than it holds, no odd results");
     check(would_block_wrong == 0, "3,000 random reads and writes on a pipe: would-block only when it is empty or has no room");
 
+    check(miscounted == 0, "3,000 random reads and writes on a pipe: its reading end always reports the bytes that wait, its writing end none");
+
+    check(peeked_wrong == 0, "3,000 random reads and writes on a pipe: looking ahead shows the bytes that wait and takes none");
+    check(f_read(pr[1], fileabi::PEEK, back, 4) == handleabi::ERR_DENIED, "looking ahead from the write end must be denied");
+    check(f_read(pr[0], ~0ull, back, 4) == handleabi::ERR_AGAIN, "looking ahead by 2^63-1 bytes must find nothing");
+
     u64 left = sent - received;
     check(sys::handle_close(pr[1]) == 0, "the write end can be closed");
     i64 r = f_read(pr[0], 0, back, 64);
     bool tail_ok = r == static_cast<i64>(left);
     for (i64 k = 0; tail_ok && k < r; ++k) tail_ok = back[k] == static_cast<u8>((received + static_cast<u64>(k)) * 3 + 7);
     check(tail_ok, "after the writer closes, the buffered bytes can still be read, in order");
+    check(f_read(pr[0], fileabi::PEEK, back, 64) == 0, "once drained, looking ahead reports the end of file too");
     check(f_read(pr[0], 0, back, 64) == 0, "once drained, a pipe whose writer is gone reads as end of file");
     sys::handle_close(pr[0]);
 
@@ -1121,6 +1249,183 @@ void pipe_model() {
     sys::handle_close(pr[0]);
     check(f_write(pr[1], 0, data, 4) == handleabi::ERR_CLOSED, "writing to a pipe whose reader is gone must say closed");
     sys::handle_close(pr[1]);
+}
+
+void cord_model() {
+    u64 end[2] = {};
+    const u64 out = reinterpret_cast<u64>(end);
+    check(call6(SYS_CORD_CREATE, 0, 0, out) == ERR_INVAL && call6(SYS_CORD_CREATE, fileabi::MAX_PIPE_BYTES + 1, 0, out) == ERR_INVAL, "a cord of no bytes or past the limit must be refused");
+    check(call6(SYS_CORD_CREATE, 16, handleabi::CORD_FLAGS + 1, out) == ERR_INVAL && call6(SYS_CORD_CREATE, 16, ~0ull, out) == ERR_INVAL, "unknown cord flags must be refused");
+    check(call6(SYS_CORD_FINISH, 0, 0) == handleabi::ERR_BADHANDLE, "finishing nothing must be refused");
+    u8 data[64], back[64];
+    for (u32 flags = 0; flags <= handleabi::CORD_FLAGS; ++flags) {
+        const bool whole = (flags & handleabi::CORD_WHOLE) != 0, polite = (flags & handleabi::CORD_OTHER_POLITE) != 0;
+        check(call6(SYS_CORD_CREATE, 64, flags, out) == 0 && end[0] && end[1], "a cord can be created");
+        check(handleabi::info_subtype(static_cast<u64>(call6(SYS_HANDLE_INFO, end[0]))) == handleabi::SUBTYPE_CORD, "a cord end says what it is");
+        u64 sent[2] = {}, received[2] = {};
+        u32 wrong = 0;
+        for (u32 round = 0; round < 2000; ++round) {
+            const u32 side = static_cast<u32>(below(2));
+            const u64 want = 1 + below(48), held = sent[side ^ 1] - received[side ^ 1], room = 64 - (sent[side] - received[side]);
+            if (below(2)) {
+                for (u32 k = 0; k < want; ++k) data[k] = static_cast<u8>((sent[side] + k) * 3 + side);
+                const i64 w = f_write(end[side], 0, data, want);
+                const i64 expected = whole && want > 32 ? handleabi::ERR_TOOBIG : room == 0 || (whole && room < want) ? handleabi::ERR_AGAIN : static_cast<i64>(want < room ? want : room);
+                if (w != expected) ++wrong;
+                if (w > 0) sent[side] += static_cast<u64>(w);
+            } else {
+                const i64 r = f_read(end[side], 0, back, want);
+                if (r != (held == 0 ? handleabi::ERR_AGAIN : static_cast<i64>(want < held ? want : held))) ++wrong;
+                for (i64 k = 0; k < r; ++k)
+                    if (back[k] != static_cast<u8>((received[side ^ 1] + static_cast<u64>(k)) * 3 + (side ^ 1))) ++wrong;
+                if (r > 0) received[side ^ 1] += static_cast<u64>(r);
+            }
+        }
+        check(wrong == 0, "2,000 random reads and writes on a cord agree with a model");
+        check(call6(SYS_CORD_FINISH, end[0], 2) == ERR_INVAL && call6(SYS_CORD_FINISH, end[0], ~0ull) == ERR_INVAL, "an unknown way to finish must be refused");
+        u64 reader = 0;
+        check(call6(SYS_HANDLE_NARROW, end[0], R_READ, reinterpret_cast<u64>(&reader)) == 0 && call6(SYS_CORD_FINISH, reader, 0) == handleabi::ERR_DENIED, "a reading copy cannot finish a cord");
+        sys::handle_close(reader);
+        while (f_read(end[1], 0, back, 64) > 0) {}
+        while (f_read(end[0], 0, back, 64) > 0) {}
+        check(call6(SYS_CORD_FINISH, end[0], 0) == 0 && f_write(end[0], 0, data, 1) == handleabi::ERR_CLOSED && f_read(end[1], 0, back, 8) == 0, "a finished direction reads as the end");
+        check(f_write(end[1], 0, data, 1) == 1 && f_read(end[0], 0, back, 8) == 1, "the other direction still works");
+        sys::handle_close(end[1]);
+        check(f_read(end[0], 0, back, 8) == (polite ? 0 : handleabi::ERR_CLOSED), "dropping an end is an end on a polite cord and a break on any other");
+        sys::handle_close(end[0]);
+        check(call6(SYS_CORD_CREATE, 64, flags, out) == 0 && f_write(end[0], 0, data, 3) == 3 && call6(SYS_CORD_FINISH, end[1], 1) == 0, "a cord can be broken");
+        check(f_read(end[1], 0, back, 8) == 3 && f_read(end[1], 0, back, 8) == handleabi::ERR_CLOSED && f_read(end[0], 0, back, 8) == handleabi::ERR_CLOSED && f_write(end[0], 0, data, 1) == handleabi::ERR_CLOSED, "a broken cord gives what was sent and then says so on both ends");
+        sys::handle_close(end[0]);
+        sys::handle_close(end[1]);
+    }
+    u64 pr[2] = {};
+    check(call6(SYS_PIPE_CREATE, 16, reinterpret_cast<u64>(pr)) == 0 && call6(SYS_CORD_FINISH, pr[1], 0) == ERR_INVAL, "a pipe is not a cord");
+    sys::handle_close(pr[0]);
+    sys::handle_close(pr[1]);
+
+    handleabi::WaitEntry many[handleabi::MAX_WAIT_ENTRIES + 1];
+    check(call6(SYS_CORD_CREATE, 64, 0, out) == 0, "a cord to wait for");
+    for (handleabi::WaitEntry& w : many) w = { end[0], handleabi::WAIT_READABLE, 0 };
+    check(sys::handle_wait(many, handleabi::MAX_WAIT_ENTRIES + 1, 0) == ERR_INVAL, "waiting for one more than the limit must be refused");
+    check(sys::handle_wait(many, handleabi::MAX_WAIT_ENTRIES, 0) == handleabi::ERR_TIMEDOUT, "waiting for the most entries works");
+    many[handleabi::MAX_WAIT_ENTRIES - 1].handle = end[1];
+    check(f_write(end[0], 0, data, 1) == 1 && sys::handle_wait(many, handleabi::MAX_WAIT_ENTRIES, 1000) == 1 && many[handleabi::MAX_WAIT_ENTRIES - 1].got == handleabi::WAIT_READABLE, "and finds the last of them");
+    sys::handle_close(end[0]);
+    sys::handle_close(end[1]);
+}
+
+void listing_budget() {
+    constexpr u32 FILES = 1300;
+    constexpr u32 FULL = fileabi::MAX_LISTED_ENTRIES / FILES;
+    u64 dir = 0;
+    check(call6(SYS_FILE_CREATE, g_scratch_dir, reinterpret_cast<u64>("many"), 4, 0, fileabi::CREATE_DIRECTORY, 0) == 0 &&
+              call6(SYS_FILE_OPEN, g_scratch_dir, reinterpret_cast<u64>("many"), 4, 0x17F, reinterpret_cast<u64>(&dir)) == 0,
+          "a directory for many files is made");
+    auto spell = [](u32 i, char* name) {
+        name[0] = 'e';
+        for (u32 k = 4; k > 0; --k, i /= 10) name[k] = static_cast<char>('0' + i % 10);
+        name[5] = 0;
+    };
+    u32 made = 0;
+    char name[6];
+    for (u32 i = 0; i < FILES; ++i) {
+        spell(i, name);
+        u64 h = 0;
+        if (f_create(dir, name, R_READ, 0, &h) == 0 && sys::handle_close(h) == 0) ++made;
+    }
+    check(made == FILES, "1,300 files are created in one directory");
+    static u64 listings[FULL + 1];
+    u32 open = 0;
+    i64 last = 0;
+    while (open <= FULL && (last = sys::dir_list(dir, &listings[open])) >= 0) {
+        ++open;
+        if (last != FILES) break;
+    }
+    check(open == FULL && last == ERR_LIMIT, "listings stop at the limit on entries held, with an error and not a crash");
+    if (open) sys::handle_close(listings[--open]);
+    u64 again = 0;
+    check(sys::dir_list(dir, &again) == FILES, "closing a listing makes room for another");
+    sys::handle_close(again);
+    while (open) sys::handle_close(listings[--open]);
+    u32 gone = 0;
+    for (u32 i = 0; i < FILES; ++i) {
+        spell(i, name);
+        if (f_unlink(dir, name, 0) == 0) ++gone;
+    }
+    check(gone == FILES, "and all of them are deleted again");
+    sys::handle_close(dir);
+    check(call6(SYS_FILE_UNLINK, g_scratch_dir, reinterpret_cast<u64>("many"), 4, fileabi::UNLINK_DIRECTORY) == 0, "the emptied directory is removed");
+}
+
+void large_transfers() {
+    constexpr u64 AT = WINDOW + 0x3000000;
+    constexpr u64 BYTES = fileabi::MAX_IO;
+    u64 vmo = 0;
+    check(sys::vmo_create(33, &vmo) == 0 && sys::vm_map(vmo, AT, 0, 33, 3) == static_cast<i64>(AT), "buffers for the large transfers map");
+    u8* out = reinterpret_cast<u8*>(AT);
+    u8* in = reinterpret_cast<u8*>(AT + 17 * 4096);
+    for (u64 i = 0; i < BYTES; ++i) out[i] = static_cast<u8>(i * 31 + (i >> 8));
+    u64 h = 0;
+    check(f_create(g_scratch_dir, "large", R_READ | R_WRITE, 0, &h) == 0, "a file for the large transfers is created");
+    check(f_write(h, 0, out, BYTES) == static_cast<i64>(BYTES), "64 KiB are written in one call");
+    check(f_write(h, BYTES, out, BYTES + 4096) == static_cast<i64>(BYTES), "a longer write is cut to 64 KiB");
+    check(f_read(h, 0, in, BYTES) == static_cast<i64>(BYTES) && same_bytes(in, out, BYTES), "64 KiB come back in one call, unchanged");
+    check(f_read(h, BYTES + 1000, in, BYTES) == static_cast<i64>(BYTES - 1000) && same_bytes(in, out + 1000, BYTES - 1000), "a read that passes the end returns what is there");
+    for (u64 i = 0; i < 4096; ++i) in[15 * 4096 + i] = 0x5A;
+    check(f_read(h, 0, reinterpret_cast<void*>(AT + 32 * 4096), BYTES) == ERR_FAULT, "a large read into a buffer that ends in an unmapped page is refused");
+    check(f_write(h, 0, reinterpret_cast<void*>(AT + 32 * 4096), BYTES) == ERR_FAULT, "a large write from such a buffer is refused");
+    check(f_read(h, 0, in, 1025) == 1025 && same_bytes(in, out, 1025), "the failed write changed nothing");
+    sys::handle_close(h);
+    wipe(g_scratch_dir, 0);
+    sys::vm_unmap(AT, 33);
+    sys::handle_close(vmo);
+}
+
+void clock_racer(u64) {
+    while (!__atomic_load_n(&g_clock_stop, __ATOMIC_ACQUIRE)) {
+        u64 seen = __atomic_load_n(&g_clock_latest, __ATOMIC_ACQUIRE);
+        u64 t = sys::clock_ns();
+        if (t < seen) __atomic_add_fetch(&g_clock_backwards, 1u, __ATOMIC_ACQ_REL);
+        while (t > seen && !__atomic_compare_exchange_n(&g_clock_latest, &seen, t, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        __atomic_add_fetch(&g_clock_reads, 1u, __ATOMIC_RELAXED);
+    }
+    sys::thread_exit(0);
+}
+
+void nanosecond_clock() {
+    constexpr u64 AT = WINDOW + 0x3000000;
+    constexpr u32 RACERS = 3;
+    constexpr u64 SPAN_MS = 400;
+    u64 vmo = 0;
+    check(sys::vmo_create(RACERS, &vmo) == 0 && sys::vm_map(vmo, AT, 0, RACERS, 3) == static_cast<i64>(AT), "stacks for the clock threads map");
+    i64 tids[RACERS];
+    for (u32 i = 0; i < RACERS; ++i) tids[i] = sys::thread_create(&clock_racer, AT + (i + 1) * 4096 - 8, 0);
+    u64 ms = now_ms();
+    while (now_ms() == ms) {}
+    ms = now_ms();
+    u64 ns = sys::clock_ns();
+    while (now_ms() < ms + SPAN_MS) {}
+    u64 took_ns = sys::clock_ns() - ns;
+    u64 took_ms = now_ms() - ms;
+    __atomic_store_n(&g_clock_stop, 1u, __ATOMIC_RELEASE);
+    for (u32 i = 0; i < RACERS; ++i) check(tids[i] > 0 && sys::thread_join(static_cast<u64>(tids[i])) == 0, "each clock thread ends");
+    check(g_clock_backwards == 0, "the nanosecond clock never runs backwards, from one thread to another either");
+    u64 want = took_ms * 1000000;
+    u64 off = took_ns > want ? took_ns - want : want - took_ns;
+    check(off <= want / 10, "the nanosecond clock and the uptime agree over 400 ms within a tenth");
+    sys::vm_unmap(AT, RACERS);
+    sys::handle_close(vmo);
+    Line l;
+    l.add("[fuzz] nanosecond clock: ");
+    l.add(static_cast<u64>(g_clock_reads));
+    l.add(" readings by three threads, ");
+    l.add(static_cast<u64>(g_clock_backwards));
+    l.add(" backwards, ");
+    l.add(took_ns / 1000);
+    l.add(" us against ");
+    l.add(took_ms);
+    l.add(" ms of uptime");
+    l.flush();
 }
 
 void files_consistency() {
@@ -1161,6 +1466,27 @@ void files_consistency() {
     l.add(static_cast<u64>(listed));
     l.add(" entries");
     l.flush();
+}
+
+i64 usage(u64 process, UsageRecord* out) { return call6(SYS_PROCESS_USAGE, process, reinterpret_cast<u64>(out)); }
+
+void own_usage() {
+    UsageRecord a{}, b{}, c{};
+    check(usage(0, &a) == 0 && a.thread_user_ns + a.thread_kernel_ns <= a.user_ns + a.kernel_ns, "a thread uses no more time than its process");
+    const u64 from = sys::clock_ns();
+    volatile u64 sink = 0;
+    for (u32 i = 0; i < 20000000; ++i) sink = sink + i;
+    check(usage(0, &b) == 0, "the time used can be read again");
+    const u64 passed = sys::clock_ns() - from, user = b.thread_user_ns - a.thread_user_ns;
+    check(b.thread_user_ns > a.thread_user_ns && user <= passed + passed / 50 + 1000000, "computing counts as user time, and not more than passed");
+    check(user > b.thread_kernel_ns - a.thread_kernel_ns, "a loop without system calls is mostly user time");
+    for (u32 i = 0; i < 20000; ++i) (void)sys::call(SYS_GETTID);
+    check(usage(0, &c) == 0 && c.thread_kernel_ns > b.thread_kernel_ns && c.user_ns >= b.user_ns && c.kernel_ns >= b.kernel_ns, "system calls count as kernel time, and no counter goes back");
+    static volatile u32 still = 0;
+    const u64 slept = sys::clock_ns();
+    while (sys::clock_ns() - slept < 100000000) (void)sys::futex_wait(&still, 0, 50);
+    const u64 asleep = sys::clock_ns() - slept;
+    check(usage(0, &a) == 0 && a.thread_user_ns + a.thread_kernel_ns - c.thread_user_ns - c.thread_kernel_ns < asleep / 2, "time spent asleep does not count as time used");
 }
 
 bool process_exit_status(u64 h, i64* status) {
@@ -1220,6 +1546,9 @@ void process_model() {
     u64 ch[2] = {};
     check(call6(SYS_CHANNEL_CREATE, reinterpret_cast<u64>(ch)) == 0, "a channel exists for the type checks");
     i64 junk = 0;
+    UsageRecord used{};
+    check(usage(ch[0], &used) == ERR_INVAL, "process_usage on a channel must be refused");
+    check(usage(0x7777777700000001ull, &used) == handleabi::ERR_BADHANDLE, "process_usage on a handle that does not exist is refused");
     check(call6(SYS_PROCESS_STATUS, ch[0], reinterpret_cast<u64>(&junk)) == ERR_INVAL, "process_status on a channel must be refused");
     check(call6(SYS_PROCESS_KILL, ch[0]) == ERR_INVAL, "process_kill on a channel must be refused");
     sys::handle_close(ch[0]);
@@ -1235,6 +1564,14 @@ void process_model() {
     check(call6(SYS_PROCESS_KILL, only_read) == handleabi::ERR_DENIED, "a process handle without the write right cannot kill");
     check(call6(SYS_PROCESS_STATUS, only_write, reinterpret_cast<u64>(&running)) == handleabi::ERR_DENIED, "a process handle without the read right cannot ask for the status");
     check(call6(SYS_PROCESS_STATUS, spin, reinterpret_cast<u64>(&running)) == handleabi::ERR_AGAIN, "a refused kill leaves the child running");
+    check(usage(only_write, &used) == handleabi::ERR_DENIED, "a process handle without the read right cannot ask for the time used");
+    UsageRecord first{}, later{};
+    check(usage(only_read, &first) == 0 && first.thread_user_ns == 0 && first.thread_kernel_ns == 0, "another process has no calling thread to report");
+    const u64 from = sys::clock_ns();
+    while (sys::clock_ns() - from < 60000000) sys::yield();
+    const u64 waited = sys::clock_ns() - from;
+    check(usage(spin, &later) == 0 && later.user_ns > first.user_ns, "a spinning child uses processor time");
+    check(later.user_ns - first.user_ns <= waited + 40000000, "a child with one thread cannot use more time than passed");
     check(call6(SYS_PROCESS_KILL, only_write) == 0, "a handle with the write right can kill");
     i64 killed = 0;
     check(process_exit_status(spin, &killed) && killed == STATUS_KILLED, "a killed child reports the killed status");
@@ -1243,10 +1580,11 @@ void process_model() {
     sys::handle_close(only_write);
     sys::handle_close(spin);
 
-    u64 hs[24];
+    constexpr u32 ROOM = 47;
+    u64 hs[ROOM + 1];
     u32 made = 0;
     i64 last = 0;
-    while (made < 24) {
+    while (made <= ROOM) {
         u64 hh = 0;
         last = call6(SYS_PROCESS_CREATE, g_spin_file, 0, reinterpret_cast<u64>(&hh), 0);
         if (last != 0) {
@@ -1255,7 +1593,7 @@ void process_model() {
         }
         hs[made++] = hh;
     }
-    check(made >= 1 && made <= 15 && last == ERR_LIMIT, "starting children until there is no room ends with the limit error after at most 15");
+    check(made >= 1 && made <= ROOM && last == ERR_LIMIT, "starting children until there is no room ends with the limit error after at most 47");
     for (u32 i = 0; i < made; ++i) sys::handle_close(hs[i]);
     bool restarted = false;
     u64 restart_started = now_ms();
@@ -1283,7 +1621,10 @@ void gate_worker(u64 index) {
     sys::thread_exit(static_cast<i64>(100 + index));
 }
 
-void quick_worker(u64 index) { sys::thread_exit(static_cast<i64>(200 + index)); }
+void quick_worker(u64 index) {
+    __atomic_add_fetch(&g_quick, 1u, __ATOMIC_ACQ_REL);
+    sys::thread_exit(static_cast<i64>(200 + index));
+}
 
 u64 thread_stack_top(u64 slot) { return THREAD_STACKS + (slot + 1) * 4096 - 8; }
 
@@ -1297,18 +1638,19 @@ bool wait_for_count(volatile u32* counter, u32 want) {
 }
 
 i32 thread_limits() {
+    constexpr u64 STACKS = MAX_THREAD_SLOTS + 1;
     u64 vmo = 0;
-    check(sys::vmo_create(16, &vmo) == 0, "a memory object for thread stacks can be created");
-    check(sys::vm_map(vmo, THREAD_STACKS, 0, 16, 3) == static_cast<i64>(THREAD_STACKS), "the thread stacks map");
-    u64 tids[16] = {};
+    check(sys::vmo_create(STACKS, &vmo) == 0, "a memory object for thread stacks can be created");
+    check(sys::vm_map(vmo, THREAD_STACKS, 0, STACKS, 3) == static_cast<i64>(THREAD_STACKS), "the thread stacks map");
+    static u64 tids[STACKS];
     u32 made = 0;
     i64 last = 0;
-    while (made < 16) {
+    while (made < MAX_LIVE_THREADS + 1) {
         last = sys::thread_create(reinterpret_cast<void (*)(u64)>(&gate_worker), thread_stack_top(made), made);
         if (last <= 0) break;
         tids[made++] = static_cast<u64>(last);
     }
-    check(last == ERR_LIMIT && made == MAX_LIVE_THREADS - 1, "threads that stay alive stop at 8 including the first, and the next create says limit");
+    check(last == ERR_LIMIT && made == MAX_LIVE_THREADS - 1, "threads that stay alive stop at the limit, the first included, and the next create says limit");
     check(wait_for_count(&g_started, made), "every thread that was created starts");
     check(sys::call(SYS_FUTEX_WAKE, reinterpret_cast<u64>(&g_gate), 0) == 0, "futex_wake of zero waiters returns zero");
     for (u32 i = 0; i < 200; ++i) sys::yield();
@@ -1317,28 +1659,329 @@ i32 thread_limits() {
     for (u32 i = 0; i < 200; ++i) sys::yield();
     check(__atomic_load_n(&g_passed, __ATOMIC_ACQUIRE) == 0, "a spurious wake sends every sleeper back to sleep while the word is unchanged");
     __atomic_store_n(&g_gate, 1u, __ATOMIC_RELEASE);
-    sys::call(SYS_FUTEX_WAKE, reinterpret_cast<u64>(&g_gate), 16);
+    sys::call(SYS_FUTEX_WAKE, reinterpret_cast<u64>(&g_gate), MAX_LIVE_THREADS);
     bool statuses = true;
     for (u32 i = 0; i < made; ++i) statuses = statuses && sys::thread_join(tids[i]) == static_cast<i64>(100 + i);
     check(statuses, "each joined thread reports the status it ended with");
     check(__atomic_load_n(&g_passed, __ATOMIC_ACQUIRE) == made, "every sleeper got through once the word changed");
+    check(sys::thread_join(tids[0]) == 100, "a finished thread can be joined again while its slot is not needed");
 
-    u32 more = 0;
-    bool quick = true;
+    u32 loose = 0;
     last = 0;
-    while (made + more < 16) {
-        last = sys::thread_create(reinterpret_cast<void (*)(u64)>(&quick_worker), thread_stack_top(made + more), made + more);
+    while (made + loose < STACKS) {
+        last = sys::thread_create(reinterpret_cast<void (*)(u64)>(&quick_worker), thread_stack_top(made + loose), made + loose);
         if (last <= 0) break;
-        quick = quick && sys::thread_join(static_cast<u64>(last)) == static_cast<i64>(200 + made + more);
-        ++more;
+        tids[made + loose] = static_cast<u64>(last);
+        ++loose;
+        if (loose % 8 == 0) check(wait_for_count(&g_quick, loose), "threads nobody has joined still run to their end");
     }
-    check(made + more == MAX_THREADS_TOTAL - 1 && last == ERR_LIMIT, "with each thread joined before the next, creation stops at 16 over the life of the process");
-    check(quick, "the second batch reports its statuses too");
-    check(sys::thread_create(reinterpret_cast<void (*)(u64)>(&quick_worker), thread_stack_top(0), 0) == ERR_LIMIT, "a finished thread's slot is not reused");
-    sys::vm_unmap(THREAD_STACKS, 16);
+    check(last > 0, "slots of joined threads are used again once every slot has been used");
+
+    bool quick = true;
+    for (u32 i = made; i < made + loose; ++i) quick = quick && sys::thread_join(tids[i]) == static_cast<i64>(200 + i);
+    check(quick, "threads joined long after they ended report their statuses");
+    u32 more = 0;
+    for (; more < 300; ++more) {
+        last = sys::thread_create(reinterpret_cast<void (*)(u64)>(&quick_worker), thread_stack_top(0), more);
+        if (last <= 0 || sys::thread_join(static_cast<u64>(last)) != static_cast<i64>(200 + more)) break;
+    }
+    check(more == 300, "a process that joins its threads can create any number of them");
+    check(sys::thread_join(tids[0]) == ERR_INVAL, "a thread whose slot was used again is unknown to join");
+    sys::vm_unmap(THREAD_STACKS, STACKS);
     sys::handle_close(vmo);
     u64 failed = g_failed_checks + g_anomalies;
     return static_cast<i32>(failed < 99 ? failed : 99);
+}
+
+constexpr u32 JOINERS = 6;
+constexpr u32 JOIN_ROUNDS = 60;
+constexpr u64 JOIN_PATIENCE_MS = 3000;
+
+volatile u32 g_target;
+volatile u32 g_release;
+volatile u32 g_joining;
+volatile u32 g_joined;
+i64 g_join_result[JOINERS];
+
+void joined_target(u64 round) {
+    while (__atomic_load_n(&g_release, __ATOMIC_ACQUIRE) != round + 1) sys::yield();
+    sys::thread_exit(static_cast<i64>(1000 + round));
+}
+
+void joiner(u64 index) {
+    __atomic_add_fetch(&g_joining, 1u, __ATOMIC_ACQ_REL);
+    g_join_result[index] = sys::thread_join(__atomic_load_n(&g_target, __ATOMIC_ACQUIRE));
+    __atomic_add_fetch(&g_joined, 1u, __ATOMIC_ACQ_REL);
+    sys::thread_exit(0);
+}
+
+void newcomer(u64) {
+    u64 until = now_ms() + JOIN_PATIENCE_MS;
+    while (__atomic_load_n(&g_joined, __ATOMIC_ACQUIRE) < JOINERS && now_ms() < until) sys::yield();
+    sys::thread_exit(7);
+}
+
+i32 joiners_against_reuse() {
+    u32 conclusive = 0;
+    for (u32 round = 0; round < JOIN_ROUNDS; ++round) {
+        __atomic_store_n(&g_joining, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_joined, 0u, __ATOMIC_RELEASE);
+        i64 target = sys::thread_create(&joined_target, thread_stack_top(0), round);
+        if (target <= 0) return 6;
+        __atomic_store_n(&g_target, static_cast<u32>(target), __ATOMIC_RELEASE);
+        u64 tids[JOINERS];
+        for (u32 k = 0; k < JOINERS; ++k) {
+            i64 tid = sys::thread_create(&joiner, thread_stack_top(k + 1), k);
+            if (tid <= 0) return 7;
+            tids[k] = static_cast<u64>(tid);
+        }
+        if (!wait_for_count(&g_joining, JOINERS)) return 8;
+        for (u32 k = 0; k < 20; ++k) sys::yield();
+        __atomic_store_n(&g_release, round + 1, __ATOMIC_RELEASE);
+        i64 next = ERR_LIMIT;
+        u64 until = now_ms() + JOIN_PATIENCE_MS;
+        for (u32 tries = 1; next == ERR_LIMIT && now_ms() < until; ++tries) {
+            next = sys::thread_create(&newcomer, thread_stack_top(JOINERS + 1), 0);
+            if (tries % 64 == 0) sys::yield();
+        }
+        if (next <= 0) return 9;
+        for (u64 tid : tids)
+            if (sys::thread_join(tid) != 0) return 10;
+        if (sys::thread_join(static_cast<u64>(next)) != 7) return 11;
+        bool late = false;
+        for (i64 got : g_join_result) {
+            if (got == ERR_INVAL) late = true;
+            else if (got != static_cast<i64>(1000 + round)) return 12;
+        }
+        if (!late) ++conclusive;
+    }
+    return conclusive >= JOIN_ROUNDS / 4 ? THREAD_SLOTS_STATUS : 13;
+}
+
+i32 thread_slots() {
+    u64 vmo = 0;
+    constexpr u64 STACKS = MAX_THREAD_SLOTS + 1;
+    if (sys::vmo_create(STACKS, &vmo) != 0 || sys::vm_map(vmo, THREAD_STACKS, 0, STACKS, 3) != static_cast<i64>(THREAD_STACKS)) return 1;
+    u32 made = 0;
+    i64 last = 0;
+    static u64 idle[MAX_THREAD_SLOTS];
+    for (; made <= MAX_THREAD_SLOTS; ++made) {
+        last = sys::thread_create(reinterpret_cast<void (*)(u64)>(&quick_worker), thread_stack_top(made), made);
+        if (last <= 0 || made == MAX_THREAD_SLOTS) break;
+        idle[made] = static_cast<u64>(last);
+        if (!wait_for_count(&g_quick, made + 1)) return 2;
+        for (u32 i = 0; i < 4; ++i) sys::yield();
+    }
+    if (last != ERR_LIMIT || made != MAX_THREAD_SLOTS - 1) return 3;
+    if (sys::thread_join(idle[0]) != 200) return 4;
+    last = sys::thread_create(reinterpret_cast<void (*)(u64)>(&quick_worker), thread_stack_top(made), 7);
+    if (last <= 0 || sys::thread_join(static_cast<u64>(last)) != 207) return 5;
+    for (u32 i = 1; i <= JOINERS; ++i)
+        if (sys::thread_join(idle[i]) != static_cast<i64>(200 + i)) return 5;
+    return joiners_against_reuse();
+}
+
+extern "C" void fuzz_returning_entry(u64 argument);
+extern "C" void fuzz_return_stub();
+
+asm(R"(
+.pushsection .text
+.globl fuzz_returning_entry
+.type fuzz_returning_entry,@function
+fuzz_returning_entry:
+    leaq 5(%rdi), %rax
+    ret
+.size fuzz_returning_entry, .-fuzz_returning_entry
+.globl fuzz_return_stub
+.type fuzz_return_stub,@function
+fuzz_return_stub:
+    movq %rax, %rdi
+    movl $9, %eax
+    syscall
+    ud2
+.size fuzz_return_stub, .-fuzz_return_stub
+.popsection
+)");
+
+void returning_thread() {
+    u64* top = reinterpret_cast<u64*>(g_stacks[0] + 8192) - 1;
+    *top = reinterpret_cast<u64>(&fuzz_return_stub);
+    i64 tid = sys::thread_create(&fuzz_returning_entry, reinterpret_cast<u64>(top), 60);
+    check(tid > 0, "a thread whose entry returns can be created");
+    check(sys::thread_join(static_cast<u64>(tid)) == 65, "a thread entry that returns lands on the address the caller put on its stack");
+}
+
+i64 ch_send(u64 ch, const void* bytes, u64 length, const u64* handles, u64 count) {
+    return call6(SYS_CHANNEL_SEND, ch, reinterpret_cast<u64>(bytes), length, reinterpret_cast<u64>(handles), count);
+}
+
+i64 ch_recv(u64 ch, void* bytes, u64 capacity, u64* handles, u64 count) {
+    return call6(SYS_CHANNEL_RECV, ch, reinterpret_cast<u64>(bytes), capacity, reinterpret_cast<u64>(handles), count, 0);
+}
+
+bool make_channel(u64* pair) {
+    pair[0] = pair[1] = 0;
+    return call6(SYS_CHANNEL_CREATE, reinterpret_cast<u64>(pair)) == 0 && pair[0] != 0 && pair[1] != 0;
+}
+
+void channel_model() {
+    u64 ab[2];
+    u64 cd[2];
+    check(make_channel(ab) && make_channel(cd), "two channels exist for the channel model");
+    char got[16] = {};
+    u64 moved = 0;
+    check(ch_send(cd[1], "early", 5, nullptr, 0) == 0, "a message can wait in an end before that end moves");
+    check(ch_send(ab[0], "take", 4, &cd[0], 1) == 0, "a channel end can be sent over another channel");
+    check(sys::call(SYS_HANDLE_INFO, cd[0]) == handleabi::ERR_BADHANDLE, "the sent end leaves the sender");
+    i64 r = ch_recv(ab[1], got, sizeof(got), &moved, 1);
+    check(r >= 0 && handleabi::recv_bytes(r) == 4 && handleabi::recv_handles(r) == 1 && moved != 0, "the end arrives with its message");
+    r = ch_recv(moved, got, sizeof(got), nullptr, 0);
+    check(r >= 0 && handleabi::recv_bytes(r) == 5 && got[0] == 'e', "the message that waited in the end moved with it");
+    check(ch_send(moved, "back", 4, nullptr, 0) == 0 && ch_recv(cd[1], got, sizeof(got), nullptr, 0) >= 0 && got[0] == 'b', "the moved end still talks to its peer");
+    check(ch_send(ab[0], "self", 4, &ab[0], 1) < 0 && ch_send(ab[0], "peer", 4, &ab[1], 1) < 0, "a channel must refuse to carry either of its own ends");
+    check(sys::call(SYS_HANDLE_INFO, ab[0]) >= 0 && sys::call(SYS_HANDLE_INFO, ab[1]) >= 0, "a refused end stays with the caller");
+    u64 twice[2] = { moved, moved };
+    check(ch_send(ab[0], "twice", 5, twice, 2) < 0 && sys::call(SYS_HANDLE_INFO, moved) >= 0, "the same end cannot be sent twice in one message");
+    check(ch_send(ab[0], "lost", 4, &moved, 1) == 0, "an end can be left waiting in a queue");
+    sys::handle_close(ab[0]);
+    sys::handle_close(ab[1]);
+    check(ch_recv(cd[1], got, sizeof(got), nullptr, 0) == handleabi::ERR_CLOSED, "closing the channel an end was waiting in hangs up on its peer");
+    sys::handle_close(cd[1]);
+
+    u64 held = 0;
+    u32 depth = 0;
+    for (; depth < CHAIN_DEPTH; ++depth) {
+        u64 pair[2];
+        if (!make_channel(pair)) break;
+        if (held != 0 && ch_send(pair[0], nullptr, 0, &held, 1) != 0) {
+            sys::handle_close(pair[0]);
+            sys::handle_close(pair[1]);
+            break;
+        }
+        sys::handle_close(pair[0]);
+        held = pair[1];
+    }
+    check(depth == CHAIN_DEPTH, "channel ends can be nested 600 deep");
+    check(sys::handle_close(held) == 0, "closing the outermost of 600 nested channel ends returns");
+    check(capacity_pairs() == g_capacity_pairs, "the channel model must not leak handle slots");
+    Line l;
+    l.add("[fuzz] closed a chain of ");
+    l.add(static_cast<u64>(depth));
+    l.add(" channel ends, each waiting inside the next");
+    l.flush();
+}
+
+void storm_sleeper(u64) {
+    for (;;) sys::futex_wait(&g_storm_word, __atomic_load_n(&g_storm_word, __ATOMIC_ACQUIRE), FUTEX_FOREVER);
+}
+
+void storm_waker(u64) {
+    for (;;) {
+        __atomic_add_fetch(&g_storm_word, 1u, __ATOMIC_ACQ_REL);
+        sys::futex_wake(&g_storm_word, 16);
+        sys::yield();
+    }
+}
+
+void storm_joiner(u64 tid) { sys::thread_exit(sys::thread_join(tid)); }
+
+i64 storm(u64 rounds) {
+    u64 vmo = 0;
+    if (sys::vmo_create(16, &vmo) != 0 || sys::vm_map(vmo, THREAD_STACKS, 0, 16, 3) != static_cast<i64>(THREAD_STACKS)) return 1;
+    i64 first = sys::thread_create(&storm_sleeper, thread_stack_top(0), 0);
+    i64 second = sys::thread_create(&storm_sleeper, thread_stack_top(1), 0);
+    if (first <= 0 || second <= 0) return 2;
+    if (sys::thread_create(&storm_joiner, thread_stack_top(2), static_cast<u64>(first)) <= 0) return 3;
+    if (sys::thread_create(&storm_joiner, thread_stack_top(3), static_cast<u64>(second)) <= 0) return 3;
+    if (sys::thread_create(&storm_waker, thread_stack_top(4), 0) <= 0) return 4;
+    for (u64 slot = 5; slot < 15; ++slot) {
+        i64 tid = sys::thread_create(reinterpret_cast<void (*)(u64)>(&quick_worker), thread_stack_top(slot), slot);
+        if (tid <= 0) return 5;
+        if (sys::thread_join(static_cast<u64>(tid)) != static_cast<i64>(200 + slot)) return 6;
+    }
+    for (u64 i = 0; i < rounds; ++i) sys::yield();
+    return STORM_STATUS;
+}
+
+begin::Start g_start;
+
+i64 start_self(u64 self, const char* mode, const char* value, u64* child) {
+    u64 pair[2];
+    if (!make_channel(pair)) return ERR_LIMIT;
+    const char* argv[3] = { "sysfuzz", mode, value };
+    u8 message[startup::MAX_MESSAGE];
+    u32 length = 0;
+    bool sent = startup::encode(startup::Strings{ argv, 3 }, 0, message, sizeof(message), &length) == startup::OK && ch_send(pair[0], message, length, nullptr, 0) == 0;
+    i64 created = sent ? ERR_LIMIT : ERR_INVAL;
+    u64 waiting = now_ms();
+    while (created == ERR_LIMIT && now_ms() - waiting < PROCESS_WAIT_MS) {
+        *child = 0;
+        created = call6(SYS_PROCESS_CREATE, self, pair[1], reinterpret_cast<u64>(child), 0);
+        if (created == ERR_LIMIT) sys::yield();
+    }
+    sys::handle_close(pair[0]);
+    if (created != 0) sys::handle_close(pair[1]);
+    return created;
+}
+
+void kill_storm() {
+    u64 self = 0;
+    check(f_open(g_apps_dir, "sysfuzz", R_READ | R_EXEC, &self) == 0, "the apps directory holds the fuzzer itself for the storm");
+    if (!self) return;
+    u64 killed = 0;
+    u64 finished = 0;
+    u64 wrong = 0;
+    u32 rounds = 0;
+    i64 last_wrong = 0;
+    u64 started = now_ms();
+    for (; rounds < STORM_ROUNDS; ++rounds) {
+        if (now_ms() - started > STORM_BUDGET_MS) {
+            g_budget_hit |= BUDGET_STORM;
+            break;
+        }
+        u64 child = 0;
+        i64 created = start_self(self, "storm", below(2) ? "0" : "400", &child);
+        if (created != 0) {
+            ++wrong;
+            last_wrong = created;
+            break;
+        }
+        for (u64 spins = below(120); spins != 0; --spins) sys::yield();
+        i64 request = call6(SYS_PROCESS_KILL, child);
+        i64 status = 0;
+        bool ended = process_exit_status(child, &status);
+        if (ended && request == 0 && status == STATUS_KILLED) ++killed;
+        else if (ended && request == handleabi::ERR_CLOSED && status == STORM_STATUS) ++finished;
+        else {
+            ++wrong;
+            last_wrong = ended ? status : -9999;
+        }
+        sys::handle_close(child);
+    }
+    sys::handle_close(self);
+    check(wrong == 0, "a process killed while its threads create, join, sleep and wake ends once, with the killed status or its own");
+    check(capacity_pairs() == g_capacity_pairs, "the kill storm must not leak handle slots");
+    Line l;
+    l.add("[fuzz] kill storm: ");
+    l.add(static_cast<u64>(rounds));
+    l.add(" processes, ");
+    l.add(killed);
+    l.add(" killed, ");
+    l.add(finished);
+    l.add(" finished first");
+    if (wrong) {
+        l.add(", last wrong result ");
+        l.addi(last_wrong);
+    }
+    l.flush();
+}
+
+bool same_text(const char* a, const char* b) {
+    while (*a && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
 }
 
 void thread_limits_in_child() {
@@ -1358,6 +2001,17 @@ void thread_limits_in_child() {
     check(created == 0 && h != 0, "a second instance of the fuzzer can be started with no handles once the earlier children are reclaimed");
     i64 st = -1;
     check(process_exit_status(h, &st) && st == 0, "the second instance, which exercises the thread and futex limits, ends with status 0");
+    sys::handle_close(h);
+    h = 0;
+    st = -1;
+    check(start_self(self, "slots", "0", &h) == 0 && process_exit_status(h, &st) && st == THREAD_SLOTS_STATUS,
+          "an instance that never joins stops at 63 created threads and can go on after one join");
+    if (st != THREAD_SLOTS_STATUS) {
+        Line l;
+        l.add("[fuzz] the thread slot instance ended with ");
+        l.addi(st);
+        l.flush();
+    }
     sys::handle_close(h);
     sys::handle_close(self);
 }
@@ -1381,6 +2035,323 @@ void read_seed() {
     g_seed ^= g_user_seed * 0x9E3779B97F4A7C15ull;
 }
 
+constexpr i32 TRAPS_STATUS = 79;
+constexpr u32 TRAP_THREADS = 4;
+constexpr u32 TRAP_ROUNDS = 500;
+constexpr u64 GUEST = WINDOW + 0x5000000;
+constexpr u64 TRAP_AREAS = WINDOW + 0x5100000;
+constexpr u64 HOST_BYTES = static_cast<u64>(MAX_CODE_PAGES) * 4096;
+
+constexpr u64 TICKS_WANTED = 3;
+constexpr u32 SPIN_AT = 64;
+
+struct TrapArea {
+    trapabi::Record record;
+    u64 traps;
+    u64 syscalls;
+    u64 ticks;
+    u64 escape_to;
+    u64 last_address;
+    u64 last_error;
+};
+
+struct Registers {
+    u64 value[15];
+    u64 flags;
+};
+
+extern "C" void fuzz_trap_registers(const Registers* in, Registers* out);
+extern "C" u64 fuzz_trap_load(const u64* address);
+extern "C" u64 fuzz_trap_divide(u64 value, u64 by);
+
+asm(R"(
+.pushsection .text
+.globl fuzz_trap_registers
+.type fuzz_trap_registers,@function
+fuzz_trap_registers:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    pushq %rsi
+    pushq 120(%rdi)
+    popfq
+    movq 0(%rdi), %rax
+    movq 8(%rdi), %rbx
+    movq 16(%rdi), %rcx
+    movq 24(%rdi), %rdx
+    movq 32(%rdi), %rsi
+    movq 48(%rdi), %rbp
+    movq 56(%rdi), %r8
+    movq 64(%rdi), %r9
+    movq 72(%rdi), %r10
+    movq 80(%rdi), %r11
+    movq 88(%rdi), %r12
+    movq 96(%rdi), %r13
+    movq 104(%rdi), %r14
+    movq 112(%rdi), %r15
+    movq 40(%rdi), %rdi
+    ud2
+    pushfq
+    pushq %rdi
+    movq 16(%rsp), %rdi
+    movq %rax, 0(%rdi)
+    movq %rbx, 8(%rdi)
+    movq %rcx, 16(%rdi)
+    movq %rdx, 24(%rdi)
+    movq %rsi, 32(%rdi)
+    movq %rbp, 48(%rdi)
+    movq %r8, 56(%rdi)
+    movq %r9, 64(%rdi)
+    movq %r10, 72(%rdi)
+    movq %r11, 80(%rdi)
+    movq %r12, 88(%rdi)
+    movq %r13, 96(%rdi)
+    movq %r14, 104(%rdi)
+    movq %r15, 112(%rdi)
+    popq 40(%rdi)
+    popq 120(%rdi)
+    cld
+    popq %rsi
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
+.size fuzz_trap_registers, .-fuzz_trap_registers
+.globl fuzz_trap_load
+.type fuzz_trap_load,@function
+fuzz_trap_load:
+    movq (%rdi), %rax
+    ret
+.size fuzz_trap_load, .-fuzz_trap_load
+.globl fuzz_trap_divide
+.type fuzz_trap_divide,@function
+fuzz_trap_divide:
+    movq %rdi, %rax
+    xorl %edx, %edx
+    divq %rsi
+    ret
+.size fuzz_trap_divide, .-fuzz_trap_divide
+.popsection
+)");
+
+[[noreturn]] void trap_entry(TrapArea* area) {
+    trapabi::Record& r = area->record;
+    ++area->traps;
+    if (r.kind == trapabi::KIND_TICK) {
+        ++area->ticks;
+        if (area->ticks == TICKS_WANTED) *reinterpret_cast<volatile u32*>(r.rdi) = 1;
+    } else if (r.kind == trapabi::KIND_SYSCALL) {
+        ++area->syscalls;
+        r.rax = r.rax * 3 + r.rdi;
+    } else if (area->escape_to != 0) {
+        r.rdi = r.rip;
+        r.rsp = ((r.rsp - 256) & ~15ull) - 8;
+        r.rip = area->escape_to;
+        area->escape_to = 0;
+    } else if (r.vector == 6) {
+        r.rip += 2;
+    } else if (r.vector == 14) {
+        area->last_address = r.address;
+        area->last_error = r.error;
+        r.rax = 0xFA17;
+        r.rip += 3;
+    } else if (r.vector == 0) {
+        r.rax = 0xD1F;
+        r.rip += 3;
+    } else {
+        Line l;
+        l.add("[fuzz] the trap handler met exception ");
+        l.add(r.vector);
+        l.add(" at ");
+        l.hex(r.rip);
+        l.add(" error ");
+        l.hex(r.error);
+        l.flush();
+        sys::exit(90);
+    }
+    sys::trap_return(&r);
+    sys::exit(91);
+}
+
+u64 trap_area_at(u32 index) { return TRAP_AREAS + index * 8192ull; }
+
+bool take_traps(u32 index) {
+    TrapArea* area = reinterpret_cast<TrapArea*>(trap_area_at(index));
+    *area = TrapArea{};
+    return sys::trap_thread(reinterpret_cast<u64>(area), trap_area_at(index) + 8192) == 0;
+}
+
+bool guest_code() {
+    const u8 code[] = { 0x89, 0xF8, 0x89, 0xF7, 0x0F, 0x05, 0xC3 };
+    const u8 spin[] = { 0x48, 0x89, 0xF0, 0x83, 0x3F, 0x00, 0x74, 0xFB, 0xC3 };
+    u64 vmo = 0;
+    if (sys::vmo_create(1, &vmo) != 0 || sys::vm_map(vmo, GUEST, 0, 1, 3) != static_cast<i64>(GUEST)) return false;
+    for (u32 i = 0; i < sizeof(code); ++i) reinterpret_cast<u8*>(GUEST)[i] = code[i];
+    for (u32 i = 0; i < sizeof(spin); ++i) reinterpret_cast<u8*>(GUEST)[SPIN_AT + i] = spin[i];
+    sys::handle_close(vmo);
+    return sys::vm_protect(GUEST, 1, 5) == 0;
+}
+
+using GuestCall = u64 (*)(u32 number, u32 argument);
+
+bool trap_areas() {
+    u64 vmo = 0;
+    constexpr u64 PAGES = 2 * (TRAP_THREADS + 1);
+    if (sys::vmo_create(PAGES, &vmo) != 0 || sys::vm_map(vmo, TRAP_AREAS, 0, PAGES, 3) != static_cast<i64>(TRAP_AREAS)) return false;
+    sys::handle_close(vmo);
+    return take_traps(0);
+}
+
+bool host_everything(u64 wants) { return sys::trap_host(reinterpret_cast<u64>(&trap_entry), CODE_BASE, HOST_BYTES, wants) == 0; }
+
+void escaped(u64 came_from) {
+    bool nested = came_from != 0 && fuzz_trap_load(reinterpret_cast<const u64*>(24)) == 0xFA17;
+    sys::exit(nested ? TRAPS_STATUS : 92);
+}
+
+void trap_worker(u64 index) {
+    if (!take_traps(static_cast<u32>(index))) sys::thread_exit(1);
+    TrapArea* area = reinterpret_cast<TrapArea*>(trap_area_at(static_cast<u32>(index)));
+    GuestCall guest = reinterpret_cast<GuestCall>(GUEST);
+    u64 wrong = 0;
+    for (u32 i = 0; i < TRAP_ROUNDS; ++i) {
+        u64 address = 0x1000 * index + 8 * (i % 64);
+        if (fuzz_trap_load(reinterpret_cast<const u64*>(address)) != 0xFA17 || area->last_address != address) ++wrong;
+        if (guest(i, static_cast<u32>(index)) != i * 3 + index) ++wrong;
+    }
+    if (area->traps != 2 * TRAP_ROUNDS || area->syscalls != TRAP_ROUNDS) ++wrong;
+    sys::thread_exit(wrong ? 1 : 0);
+}
+
+i32 traps(u64 variant) {
+    if (!guest_code() || !trap_areas()) return 1;
+    TrapArea* area = reinterpret_cast<TrapArea*>(trap_area_at(0));
+    GuestCall guest = reinterpret_cast<GuestCall>(GUEST);
+    u64 entry = reinterpret_cast<u64>(&trap_entry);
+    if (variant == 1) {
+        if (!host_everything(trapabi::WANT_ALL) || sys::trap_thread(0, 0) != 0) return 2;
+        guest(SYS_GETTID, 0);
+        return 3;
+    }
+    if (variant == 2) {
+        if (!host_everything(trapabi::WANT_ALL)) return 2;
+        area->escape_to = 0;
+        sys::trap_host(reinterpret_cast<u64>(&fuzz_trap_load), CODE_BASE, HOST_BYTES, trapabi::WANT_FAULTS);
+        area->record.kind = 0;
+        fuzz_trap_load(reinterpret_cast<const u64*>(16));
+        sys::exit(3);
+    }
+    if (sys::trap_host(entry, CODE_BASE, HOST_BYTES, 8) != ERR_INVAL || sys::trap_host(entry, CODE_BASE, 0, 3) != ERR_INVAL ||
+        sys::trap_host(GUEST, CODE_BASE, HOST_BYTES, 3) != ERR_INVAL || sys::trap_host(entry, CODE_BASE, USER_LIMIT, 3) != ERR_INVAL ||
+        sys::trap_host(GUEST, GUEST, 4096, 2) != ERR_INVAL)
+        return 4;
+    if (sys::trap_thread(8, trap_area_at(1)) != ERR_INVAL || sys::trap_thread(trap_area_at(0), 0) != ERR_INVAL ||
+        sys::trap_thread(USER_LIMIT, trap_area_at(1)) != ERR_INVAL)
+        return 5;
+    if (guest(SYS_GETTID, 0) != static_cast<u64>(sys::gettid())) return 6;
+    if (!host_everything(trapabi::WANT_ALL)) return 7;
+
+    Registers in, out;
+    for (u32 i = 0; i < 15; ++i) in.value[i] = 0x0101010101010101ull * (i + 1) ^ 0xA5000000000000A5ull;
+    const u64 flags[] = { 0x8D5, 0, 0xC01, 0x8C4 };
+    for (u64 f : flags) {
+        in.flags = f;
+        fuzz_trap_registers(&in, &out);
+        for (u32 i = 0; i < 15; ++i)
+            if (out.value[i] != in.value[i]) return 10 + static_cast<i32>(i);
+        if ((out.flags & trapabi::FLAGS_KEPT) != f) return 30;
+    }
+    if (area->traps != 4 || area->syscalls != 0) return 31;
+    if (fuzz_trap_load(reinterpret_cast<const u64*>(0x1238)) != 0xFA17 || area->last_address != 0x1238 || area->last_error != 4) return 32;
+    if (fuzz_trap_load(reinterpret_cast<const u64*>(0xFFFF800000001000ull)) != 0xFA17 || area->last_address != 0xFFFF800000001000ull || area->last_error != 5) return 33;
+    if (fuzz_trap_divide(7, 0) != 0xD1F || fuzz_trap_divide(42, 6) != 7) return 34;
+
+    if (guest(SYS_EXIT, 5) != 5 || guest(SYS_GETTID, 1) != SYS_GETTID * 3 + 1 || guest(SYS_TRAP_HOST, 0) != SYS_TRAP_HOST * 3 || guest(0x2000004, 9) != 0x2000004ull * 3 + 9) return 35;
+    if (area->syscalls != 4) return 36;
+
+    trapabi::Record bad = area->record;
+    bad.rip = USER_LIMIT;
+    if (sys::trap_return(&bad) != ERR_INVAL) return 37;
+    bad.rip = 0;
+    if (sys::trap_return(&bad) != ERR_INVAL || sys::trap_return(reinterpret_cast<const void*>(16)) != ERR_FAULT) return 38;
+
+    u64 stacks = 0;
+    if (sys::vmo_create(TRAP_THREADS * 2, &stacks) != 0 || sys::vm_map(stacks, THREAD_STACKS, 0, TRAP_THREADS * 2, 3) != static_cast<i64>(THREAD_STACKS)) return 39;
+    u8* closed = reinterpret_cast<u8*>(THREAD_STACKS);
+    closed[8] = 0x5A;
+    u64 now_record = THREAD_STACKS + 64;
+    if (sys::vm_protect(THREAD_STACKS, 1, 0) != 0) return 44;
+    if (fuzz_trap_load(reinterpret_cast<const u64*>(THREAD_STACKS + 8)) != 0xFA17 || area->last_address != THREAD_STACKS + 8 || area->last_error != 5) return 45;
+    if (sys::clock(reinterpret_cast<void*>(now_record)) != ERR_FAULT) return 46;
+    if (sys::vm_protect(THREAD_STACKS, 1, 3) != 0 || closed[8] != 0x5A || sys::clock(reinterpret_cast<void*>(now_record)) != 0) return 47;
+
+    i64 tids[TRAP_THREADS];
+    for (u32 i = 0; i < TRAP_THREADS; ++i) tids[i] = sys::thread_create(&trap_worker, THREAD_STACKS + (i + 1) * 8192 - 8, i + 1);
+    for (i64 tid : tids)
+        if (tid <= 0 || sys::thread_join(static_cast<u64>(tid)) != 0) return 40;
+
+    if (!host_everything(trapabi::WANT_KNOWN) || guest(SYS_GETTID, 1) != SYS_GETTID * 3 + 1) return 48;
+    volatile u32 stop = 0;
+    const u64 spun = reinterpret_cast<u64 (*)(volatile u32*, u64)>(GUEST + SPIN_AT)(&stop, 0x5A5A5A5A5A5A5A5Aull);
+    if (spun != 0x5A5A5A5A5A5A5A5Aull || area->ticks != TICKS_WANTED) return 49;
+    if (sys::trap_host(0, 0, 0, 0) != 0 || guest(SYS_GETTID, 0) != static_cast<u64>(sys::gettid())) return 41;
+    if (!host_everything(trapabi::WANT_ALL)) return 42;
+    area->escape_to = reinterpret_cast<u64>(&escaped);
+    asm volatile("ud2");
+    return 43;
+}
+
+void hostile_flags() {
+    constexpr u64 SPAN_NS = 150000000;
+    u64 before[64], after[64];
+    for (u32 i = 0; i < 64; ++i) before[i] = after[i] = rnd();
+    u64 until = sys::clock_ns() + SPAN_NS;
+    u32 rounds = 0;
+    while (sys::clock_ns() < until) {
+        u64 spins = 200000;
+        asm volatile("leaq -128(%%rsp), %%rsp\n pushfq\n orq $0x40400, (%%rsp)\n popfq\n 1: decq %0\n jnz 1b\n pushfq\n andq $~0x40400, (%%rsp)\n popfq\n leaq 128(%%rsp), %%rsp\n" : "+r"(spins) :: "cc", "memory");
+        ++rounds;
+    }
+    bool same = true;
+    for (u32 i = 0; i < 64; ++i) same = same && before[i] == after[i];
+    check(rounds > 0 && same, "running with the direction and alignment flags set across timer interrupts harms nothing");
+}
+
+void trap_model() {
+    u64 self = 0;
+    if (f_open(g_apps_dir, "sysfuzz", R_READ | R_EXEC, &self) != 0) {
+        check(false, "the fuzzer can open its own file for the trap tests");
+        return;
+    }
+    const char* variants[] = { "0", "1", "2" };
+    const i64 want[] = { TRAPS_STATUS, fault_status(6), fault_status(14) };
+    const char* what[] = { "faults and system calls of a guest reach its host and return with every register in place",
+                           "a guest's system call on a thread with no trap area ends the process instead of running",
+                           "a fault inside the trap handler ends the process" };
+    for (u32 i = 0; i < 3; ++i) {
+        u64 h = 0;
+        i64 st = -1;
+        bool good = start_self(self, "traps", variants[i], &h) == 0 && process_exit_status(h, &st) && st == want[i];
+        check(good, what[i]);
+        if (!good) {
+            Line l;
+            l.add("[fuzz] trap instance ");
+            l.add(variants[i]);
+            l.add(" ended with ");
+            l.addi(st);
+            l.flush();
+        }
+        sys::handle_close(h);
+    }
+    sys::handle_close(self);
+}
+
 extern "C" i64 aphelion_main(u64 argument, u64 second) {
     if (argument == 0 && second == 0) return thread_limits();
     if (argument != 0) {
@@ -1390,12 +2361,20 @@ extern "C" i64 aphelion_main(u64 argument, u64 second) {
             g_apps_dir = second;
             read_seed();
         } else {
-            begin::Start start;
+            begin::Start& start = g_start;
             if (!begin::receive(argument, &start)) return 100;
+            if (start.parsed.argc == 3 && same_text(start.parsed.argv[1], "storm")) return storm(parse_number(start.parsed.argv[2]));
+            if (start.parsed.argc == 3 && same_text(start.parsed.argv[1], "slots")) return thread_slots();
+            if (start.parsed.argc == 3 && same_text(start.parsed.argv[1], "traps")) return traps(parse_number(start.parsed.argv[2]));
             if (start.parsed.argc > 1) {
                 g_user_seed = parse_number(start.parsed.argv[1]);
                 g_seed ^= g_user_seed * 0x9E3779B97F4A7C15ull;
             }
+            for (u64& h : start.handle) {
+                if (h) sys::handle_close(h);
+                h = 0;
+            }
+            output::g_out = output::g_errors = output::Sink{};
         }
     }
     if (g_apps_dir) open_programs();
@@ -1409,11 +2388,21 @@ extern "C" i64 aphelion_main(u64 argument, u64 second) {
     check(capacity_pairs() == g_capacity_pairs, "a sweep of garbage calls must not leak handle slots");
     race_remap();
     race_handles();
+    returning_thread();
+    channel_model();
     if (g_scratch_dir) files_model();
+    if (g_scratch_dir) large_transfers();
+    if (g_scratch_dir) listing_budget();
+    nanosecond_clock();
+    hostile_flags();
     pipe_model();
+    cord_model();
     if (g_apps_dir) {
         process_model();
+        own_usage();
         thread_limits_in_child();
+        trap_model();
+        kill_storm();
     }
 
     u32 never = 0;
@@ -1441,6 +2430,7 @@ extern "C" i64 aphelion_main(u64 argument, u64 second) {
         if (g_budget_hit & BUDGET_SWEEP) budget.add(" sweep");
         if (g_budget_hit & BUDGET_REMAP) budget.add(" remap-race");
         if (g_budget_hit & BUDGET_HANDLES) budget.add(" handle-race");
+        if (g_budget_hit & BUDGET_STORM) budget.add(" kill-storm");
         budget.flush();
     }
     Line never_line;

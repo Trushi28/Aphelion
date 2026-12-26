@@ -2,6 +2,7 @@
 #include <cosmos/userland.hpp>
 #include <cosmos/userabi.hpp>
 #include <cosmos/usercopy.hpp>
+#include <cosmos/trapabi.hpp>
 #include <cosmos/ringabort.hpp>
 #include <cosmos/procgroup.hpp>
 #include <cosmos/slotpub.hpp>
@@ -16,7 +17,7 @@
 
 namespace userland {
 
-constexpr u32 MAX_PROCESSES = 16;
+constexpr u32 MAX_PROCESSES = 48;
 constexpr u32 MAX_FRAMES = userabi::MAX_CODE_PAGES + userabi::MAX_DATA_PAGES + userabi::STACK_PAGES;
 constexpr u64 PAGE = universe::PAGE_SIZE;
 
@@ -26,11 +27,17 @@ struct Thread {
     Process* proc;
     u32 task_id;
     volatile u32 done;
+    u32 joiners;
+    bool joined;
     i32 status;
     u64 rip;
     u64 rsp;
     u64 arg;
     u64 arg2;
+    u64 trap_record;
+    u64 trap_stack;
+    bool in_trap;
+    u64 guest_since_ms = 0;
 };
 
 struct Process {
@@ -42,8 +49,9 @@ struct Process {
     u32 frame_count;
     u64 poisoned[ringabort::MAX_POISON];
     u32 poisoned_count;
-    Thread threads[userabi::MAX_THREADS_TOTAL];
-    slotpub::Roster<userabi::MAX_THREADS_TOTAL> roster;
+    Thread threads[userabi::MAX_THREAD_SLOTS];
+    slotpub::Roster<userabi::MAX_THREAD_SLOTS> roster;
+    orbital::Mutex slots;
     u64 group;
     lens::Table handles;
     orbital::Mutex vm;
@@ -57,6 +65,11 @@ struct Process {
     volatile u32 reaping;
     i32 status;
     volatile u64 core_mask;
+    u64 trap_entry;
+    u64 trap_base;
+    u64 trap_bytes;
+    u64 trap_wants;
+    orbital::Meter meter;
 };
 
 Process* launch_impl(const char* name, const Image& image, lens::Table* from, lens::Lens handle, lens::Lens handle2);
@@ -136,6 +149,9 @@ inline ProcessObj* process_of(lens::Slot* s) {
     return static_cast<ProcessObj*>(s->stream);
 }
 
+constexpr u32 LISTING_STREAM_TYPE = 0x5453494C;
+u32 live_listings();
+
 struct TableGuard {
     orbital::Mutex& m;
     explicit TableGuard(orbital::Mutex& x) : m(x) { m.lock(); }
@@ -161,7 +177,6 @@ void die_if_killed();
 bool user_read(Process* p, u64 uva, void* dst, u64 n);
 bool user_write(Process* p, u64 uva, const void* src, u64 n);
 bool group_dying(void* arg);
-void console_write(const char* text, u32 length);
 void set_supported();
 void thread_main(void* arg);
 Process* spawn_file(lens::Table& files, lens::Lens file, const char* name, lens::Table* from, lens::Lens arg, lens::Lens arg2, i64* error);
@@ -197,8 +212,11 @@ i64 sys_file_stat(idt::Frame* f);
 i64 sys_file_create(idt::Frame* f);
 i64 sys_dir_entry(idt::Frame* f);
 i64 sys_pipe_create(idt::Frame* f);
+i64 sys_cord_create(idt::Frame* f);
+i64 sys_cord_finish(idt::Frame* f);
 i64 sys_process_create(idt::Frame* f);
 i64 sys_process_status(idt::Frame* f);
+i64 sys_process_usage(idt::Frame* f);
 i64 sys_process_kill(idt::Frame* f);
 i64 sys_clock(idt::Frame* f);
 i64 sys_futex_wait(idt::Frame* f);
@@ -206,6 +224,17 @@ i64 sys_futex_wake(idt::Frame* f);
 i64 sys_file_unlink(idt::Frame* f);
 i64 sys_file_rename(idt::Frame* f);
 i64 sys_file_resize(idt::Frame* f);
+i64 sys_dir_list(idt::Frame* f);
+i64 sys_clock_ns(idt::Frame* f);
+i64 sys_trap_host(idt::Frame* f);
+i64 sys_trap_thread(idt::Frame* f);
+i64 sys_trap_return(idt::Frame* f);
+i64 sys_file_set_time(idt::Frame* f);
+
+enum class Diverted { No, Yes, Refused };
+bool divert_fault(Process* p, idt::Frame* f, u64 address);
+void divert_tick(Process* p, idt::Frame* f);
+Diverted divert_syscall(Process* p, idt::Frame* f);
 
 }
 

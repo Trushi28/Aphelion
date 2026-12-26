@@ -106,6 +106,7 @@ bool sibling_import(void* ctx, const char* dll, const char* name, u16 ordinal, u
     u32 n = 0;
     for (const char* p = dll; *p; ++p) put(e.dll, n, fold(*p));
     e.dll[n] = 0;
+    if (!name) name = pe::modules::numbered(pe::modules::canonical(e.dll), ordinal);
     e.by_ordinal = name == nullptr;
     e.ordinal = ordinal;
     n = 0;
@@ -184,6 +185,7 @@ bool collect(void*, const char* dll, const char* name, u16 ordinal, u64* address
     u32 n = 0;
     for (const char* p = dll; *p; ++p) put(e.dll, n, fold(*p));
     e.dll[n] = 0;
+    if (!name) name = pe::modules::numbered(pe::modules::canonical(e.dll), ordinal);
     e.by_ordinal = name == nullptr;
     e.ordinal = ordinal;
     n = 0;

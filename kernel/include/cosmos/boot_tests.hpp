@@ -40,5 +40,6 @@ void run_fs_selftests(bool fresh_fs);
 void arm_fs_stress(u64 dir, u64 alt);
 void spawn_test_tasks();
 void spawn_mm_stress();
+bool stress_done();
 
 }

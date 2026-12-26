@@ -22,8 +22,8 @@ A from-scratch, non-POSIX x86_64 operating system, written in C++20.
 Aphelion boots through [Limine](https://github.com/limine-bootloader/limine) into a higher-half
 freestanding kernel. It has no GRUB, no multiboot2, no legacy 8259 PIC and no VGA text mode. It is an
 early-stage hobby project: the kernel, scheduler, storage drivers and filesystem work, and programs
-run in ring 3 through a native syscall interface. A Windows (PE) program host runs in user space; no
-Linux or macOS loader exists yet.
+run in ring 3 through a native syscall interface. Hosts for Windows (PE), Linux (ELF) and macOS
+(Mach-O) command-line programs run in user space.
 
 ## About
 
@@ -48,8 +48,17 @@ built in, described under [Goals](#goals).
 - PS/2 keyboard and serial input through one key-event queue, a kernel log ring and ACPI/keyboard-controller reboot
 - Nebula, a non-POSIX namespace: `realm:/path` names over RAM, the Stellar disk, read-only snapshots and live kernel
   state, with Unicode names, partial I/O over whole-file Stellar handles and cross-realm copy
-- Helm, the shell: typed rows flowing through pipes, named `key: value` options, `=>` and `!>` links, globs, `@name`
-  values, scripts, tab completion, history, Ctrl-C, Unicode editing and about fifty Aphelion-named commands
+- The Desk, where Aphelion starts: name what you want and it appears, point at it with numbers, and a line says in plain
+  words what Enter will do. Things live in constellations instead of folders, one thing can be in several, and you can
+  look at how they were `yesterday`
+- Moons: helpers that are described by the promise they keep instead of by how to start them, with a keeper that runs, rests
+  and explains them
+- Sound: a driver for Intel HD Audio and Chorus, a mixer in ring 3. Wave files and tunes written in words play while you work,
+  `record` listens, and Windows and Linux programs can play too (never tried on a real speaker)
+- An `aphelion` crate for native programs in Rust
+- Helm, a line shell for people who like to type commands: plain words (`list`, `read`, `copy`, `find`), typed rows flowing through pipes, rows you can point at
+  with `@1`, blocks, words you teach it, sums with units, `undo` for files, colours and suggestions while you type, a
+  guided tour, and full-screen programs such as `vim` and `less` on the same terminal
 - Two boot entries from one ISO: a shell and a test suite
 - RTC wall clock plus a tick counter, so files carry real modification times
 
@@ -68,24 +77,27 @@ None of the following exists yet. This is the direction:
 - [x] Boot, memory management, SMP, scheduler
 - [x] Block drivers and Stellar FS
 - [x] User space: ring 3, system calls, processes, threads, handles and channels, memory objects, files and pipes
-- [ ] ELF loader
-- [ ] PE loader: a user-space host runs small MinGW programs on Aphelion; an unmodified MSVC-built `ninja.exe` runs some commands under the host test harness only, and the C++ standard library DLL is not provided
-- [ ] Mach-O loader
-- [ ] Rust toolchain support and a service manager
-- [ ] Audio driver and voice pipeline
+- [x] ELF loader for 64-bit command-line programs, static and dynamic: 52 commands, from `coreutils` and `bash` to `sqlite3` and `ninja`, give the same output as on Linux (tested in QEMU; `fork`, sockets, job control on a live terminal, and full-screen programs such as `vim` and `less` work)
+- [x] PE loader for 64-bit console programs: an unmodified MSVC-built `ninja.exe` builds a project on Aphelion, C++ programs run with Microsoft's own `msvcp140.dll`, and the official Windows build of NetHack 5 can be played, saved and continued (tested in QEMU; 32-bit programs and windows are not supported yet)
+- [x] Mach-O loader for 64-bit x86 command-line programs: 64 commands, from `bash` and coreutils to `sqlite3`, give the same output and status on Aphelion as with the same loader on Linux (tested in QEMU, never compared with a real Mac; sockets work, frameworks do not)
+- [x] A crate for native Rust programs, and moons, the background helpers (tested in QEMU; the crate is `no_std`, and the compiler itself does not run on Aphelion)
+- [x] Sound: Intel HD Audio playback and recording, mixed in ring 3, for native, Windows and Linux programs (tested in QEMU, where every sample is compared; no real speaker or microphone yet)
+- [x] Network: virtio and Intel e1000 cards, TCP, UDP, DHCP and DNS in ring 3, for native, Linux, macOS and Windows programs (tested in QEMU, where every download is compared; no real card yet, no IPv6, no TLS of its own)
+- [ ] Voice pipeline
 - [ ] On-device model runtime
 
 ## Building
 
-Requires a C++20 compiler (`g++` or `x86_64-elf-g++`), `nasm`, `xorriso`, `mtools`, `git` and QEMU.
+Requires a C++20 compiler (`g++` or `x86_64-elf-g++`), Rust 1.87 or newer (`cargo`, no crates are downloaded), `nasm`, `xorriso`, `mtools`, `git` and QEMU.
 Limine is downloaded automatically on the first build.
 
 ```sh
 # Arch
-sudo pacman -S base-devel git nasm libisoburn mtools qemu-system-x86
+sudo pacman -S base-devel rust git nasm libisoburn mtools qemu-system-x86
 
 # Debian / Ubuntu
 sudo apt install build-essential git nasm xorriso mtools qemu-system-x86 qemu-utils
+# and Rust from https://rustup.rs if the packaged one is older than 1.87
 ```
 
 ```sh
@@ -98,12 +110,16 @@ make run-nvme       # boot with an NVMe disk (SMP=4 for multi-core)
 make run-ahci       # boot with an AHCI/SATA disk
 make run-headless   # serial output only
 make run-test       # build the self-test image (build/aphelion-test.iso) and boot it headless; this is what CI runs
+make rust           # the Rust sample programs, packed for Aphelion
+make test-rust      # the Rust crate and the keeper of the moons on the host
 make test-stellar   # run the filesystem tests on the host, without QEMU
 make test-sched     # boot words, timer maths, run queues and the MLFQ policy on the host
 make test-console   # UTF-8, terminal emulator, font blob and incremental rendering on the host
 make test-input     # scancode and ANSI key decoders and the kernel log ring on the host
 make test-usb       # USB descriptor walker, BOT and SCSI builders, boot-stick identification and free-space rules
+make test-usbtree   # the real hub and keyboard code on a fake bus where devices are pulled out, fail and lie
 make test-usbstor   # the real USB storage layer against a fake stick: only the boot stick is ever written
+make test-names     # names and addresses of other computers, against the C library of this one
 make test-mm        # buddy allocator, kernel heap (including 4 threads), page tables and DMA table on the host
 make bench-stellar  # filesystem scaling benchmark on sparse virtual disks up to 8 GiB
 make crash-fuzz     # kill QEMU at random instants, fsck the crashed disk, boot it again (FUZZ_KIND, FUZZ_CORES, FUZZ_ROUNDS)
@@ -139,8 +155,9 @@ What this means in practice:
 - Use a stick larger than the image and write it in **DD mode**. Rufus's ISO/FAT32 mode makes one partition covering
   the whole stick, which leaves no provable free space, so the kernel refuses to use it.
 - Two sticks written from the same ISO cannot be told apart, so with both plugged in neither gets a window.
-- Hubs, UAS-only drives, 4096-byte-sector drives and USB keyboards are not supported yet. Use the laptop's own
-  keyboard (PS/2 or the serial console) for the shell.
+- The stick may sit behind a hub, but not in the USB 3 half of one. UAS-only drives and 4096-byte-sector drives are not supported yet.
+- USB keyboards work in every mode, also behind hubs and when they are plugged in later. The Desk says when one comes or goes, and `devices` shows
+  everything that is plugged in.
 - `sunset` uses the ACPI S5 sleep state (the `_S5_` package is read from the DSDT without an AML interpreter) and falls
   back to the QEMU, Bochs and VirtualBox ports under a hypervisor. It is untested on real hardware.
 - The `make run*` targets let QEMU behave like a machine: `restart` restarts the guest and `sunset` exits QEMU. To keep a
@@ -150,9 +167,80 @@ What this means in practice:
 `make run-usb` and `make run-uefi-usb` boot the usb profile in QEMU from an emulated xHCI stick (`build/usb.img`,
 the ISO padded to `USB_IMG_SIZE`, 256M by default).
 
-## The shell
+## The desk
 
-The shell boots as `aphelion <location> ▸`. Locations look like `ram:/notes`, `disk:/proj/src`, `snap:/3/proj` and
+Aphelion does not start with a prompt and a current folder. It starts with your things. There are three habits to learn:
+
+```
+pages                 see: a kind of thing, a constellation, or any part of a name
+2                     point: opens the second one
+1 3 into trip         act: files two things in the constellation "trip"
+```
+
+While you type, the list already shows the result, and the line above says what Enter will do, for example `→ put lisbon plan.txt
+into trip, a new constellation`. Each line narrows what you see, and Esc goes back a step.
+
+| You type | What happens |
+| --- | --- |
+| `trip`, then `pages`, then `newest` | what is in trip; only the pages; in another order |
+| `lisb` | everything with "lisb" in its name |
+| `2 as packing list` · `2 away` · `2 twice` · `2 about` | a new name, throw away, a real copy, everything known about it |
+| `2 out of trip` · `trip as holiday` · `fold trip` | take one out, rename the constellation, end it and keep its things |
+| `undo` · `redo` | take back and repeat any of these, and any page you changed |
+| `gone`, then `1 restore` | what you threw away, and one of them back; `empty gone` asks twice |
+| `yesterday` · `pages 3 days ago` · `moments` | the desk as it was; `1 restore` brings a thing back from there |
+| `new shopping list` · `jot call the bank` | a page to write on; a line added to the page called jots |
+| `2 with vim` · `vim #2` · `snake` | start a program, with a thing or without |
+| `12*30 + 4` · `2 GiB in MiB` | the answer is there before you press Enter |
+| `learn tidy` … `done`, then `tidy` | remembers what you do in between, as a thing called `tidy.routine` |
+| `sky` · `stars` · `running` · `memory` · `log` | the constellations as star maps; a flight; the machine |
+
+- **Constellations are not folders.** A thing can be in several and is still one thing: change it in one and it has changed
+  in all. A star map draws each constellation from its things; an amber star shines in more than one.
+- **The past is kept for you.** A moment is taken before the first change of every hour (`keep moment` takes one now). After
+  a day one per day is kept, after a month one per week, after a year one per month. They are Stellar snapshots, so they
+  cost only what changed.
+- **Programs still get paths.** A Linux or Windows program sees the constellation you are in as its folder. `2 about` shows the path.
+- **Put tools on a disk** with `tools/load-tools.sh IMAGE`: it copies `bash`, `vim`, `less`, `sqlite3` and others from a Linux
+  computer into the constellation `tools`. They keep their own licences and are never part of this repository.
+
+### Sound
+
+Open a `.wav` file and it plays while you go on; the top line shows its name and its picture. `louder`, `softer` and `hush` do
+what they say, and `record idea` listens until you `hush`. A page called `NAME.tune` is music in words, for example
+`bell: c e g c5 | g - e .`; [Sound](docs/SOUND.md) explains the rest.
+
+### Other computers
+
+`bring example.org/map.png` puts a thing from the web on the desk while you go on. `2 offer` lets other computers have what is
+at 2, until you `recall` it. `comet` shows which program talks to whom, `recall` ends all of it, and `alone PROGRAM` starts a
+program that cannot reach anybody. [Network](docs/NETWORK.md) explains the rest.
+
+### Moons, the helpers in the background
+
+A moon is a page such as `greeter.moon` that states a promise. Its keeper runs the program whenever the promise is broken:
+
+```
+runs  weather.apx Lisbon
+keeps page weather.txt newer than 1 hour
+needs clock
+```
+
+`moons` shows them with their phase: ○ new, ◐ waxing, ● full (the promise is kept), ◑ eclipsed (with the reason), × fallen
+(it gave up after five falls). `2 rest`, `2 wake` and `edit 2` act on one, and opening it shows its diary. There is nothing
+to install or enable; see [Moons](docs/MOONS.md).
+
+Limits: at most 64 constellations and 16384 things are shown; a folder inside a constellation appears as one bundle, which
+can be opened and moved but not copied or brought back from the past whole; a page holds 1 MiB; pictures and films
+have no viewer yet; `undo` reaches back 32 changes and ends at a restart, while `gone` and moments stay; without a disk
+there are no moments and a thing is in one constellation at most; times are in UTC.
+
+## Helm, the line shell
+
+`helm` on the desk opens a line shell, and `desk` comes back. It is a tool for exact work, scripts and disk care, and most of the
+boot tests drive it. `make iso FACE=line` builds an image that starts with it.
+
+It greets you as `aphelion <location> ▸`. Locations look like `ram:/notes`, `disk:/proj/src`, `snap:/3/proj` and
 `sys:/memory`; a colon before the first slash names a realm, and `./a:b` spells a file whose name contains a colon.
 
 | Realm | What it is |
@@ -163,46 +251,68 @@ The shell boots as `aphelion <location> ▸`. Locations look like `ram:/notes`, 
 | `sys` | read-only text files: `version uptime memory cpus tasks realms storage log` |
 
 ```
-say café ₹ Ω | etch ram:/greeting
-beacon ram:/greeting | seek fold: yes CAFÉ
-chart disk:/ depth: 4 | where size > 1MiB | order size down: yes | first 5
-twin tree: yes snap:/1/proj disk:/restored
-epoch take
-chart snap:/ | where changed > 2026-10-01
-kindle erase
-help
+say café ₹ Ω | write ram:/greeting
+read ram:/greeting
+list disk:/ depth: 4 | where size > 1MiB | order size down: yes | first 5
+copy tree: yes @1 ram:/kept
+delete ram:/greeting
+undo
+= 15% of 240
+= now - 2026-10-01
+list ram:/apps | each { say @name is @size }
+teach hi who { say hello @who }
+hi Ada
+tour
 ```
 
-Helm does not follow the POSIX shell. Commands carry Aphelion names (`chart` lists, `beacon` shows a file, `probe`
-inspects, `spark` creates, `plant` makes a directory, `fade` removes, `twin` copies, `drift` moves, `seek` searches
-text, `orbit` and `suns` show Orbital, `epoch` freezes the disk, `restart` and `sunset` end the session).
-Options are named, `key: value`, and may sit anywhere after the command: `chart depth: 3 only: dir`,
-`fade tree: yes`. A word that ends in a colon is an option only for a command that declares it, or a realm name;
-quote it to use it as plain text. Commands such as `chart`, `probe`, `realms`, `orbit`, `suns` and `memory` produce
-typed rows (text, numbers, sizes such as `2KiB`, times such as `2026-10-01`, yes/no) and `where`, `pick`, `order`,
-`first`, `last`, `distinct` and `tally` filter, sort and count them by column, so a size compares as a size and a time
-as a time. Text piped into a row command becomes one row per line, and rows piped into a text command become their
-text column. `etch FILE` writes what arrives to a file (`append: yes` adds to it); there are no redirect operators.
-`a ; b` runs both, `a => b` runs `b` only after success and `a !> b` only after failure. Bound values are `@name`,
-`@{name}`, `@status` and `@here`. A terminal shows rows as an aligned table with a row count.
+Helm does not follow the POSIX shell, and it is meant to be pleasant. New to it? Type `tour`: eleven small steps, each
+one typed by you. `help` lists every word, `help <word>` explains one, and a wrong word gets a suggestion, including for
+words you know from other systems (`ls`, `rm`, `grep`, `ps`).
+
+- **Plain words.** `list`, `read`, `write`, `copy`, `move`, `delete`, `find`, `count`, `go`, `back`, `outline`. The older
+  names (`chart`, `beacon`, `etch`, `twin`, `drift`, `fade`, `seek`, `tally`) still work. Options are named and may sit
+  anywhere after the word: `list depth: 3 only: dir`.
+- **Rows, not text.** `list`, `probe`, `realms`, `orbit`, `memory` and others produce typed rows (text, numbers, sizes such
+  as `2KiB`, times such as `2026-10-01`, yes/no). `where`, `pick`, `order`, `first`, `last`, `distinct`, `count` and `bars`
+  work on columns, so a size compares as a size.
+- **Point at a result.** Rows are numbered. `@1` is the first row of the last result and `@{2.size}` one of its columns;
+  `that` is the whole result again, without running anything twice.
+- **Blocks.** `{ ... }` is a block. `each { ... }` runs it for every row, `repeat 3 { ... }` several times, and
+  `watch { memory } every: 1` on a screen of its own until you press a key.
+- **Your own words.** `teach greet who { say hello @who }` adds a word and keeps it on the disk. `teach` lists them, `forget`
+  drops one.
+- **Undo.** `undo` takes back what the last line changed with `write`, `copy`, `move`, `delete`, `plant` or `spark`. The last
+  32 lines that changed files can be undone until the machine restarts. `undo show: yes` lists them.
+- **Sums.** `=` works out exact sums with sizes, times, dates and percentages: `= 3GiB in MiB`, `= 90min * 4`.
+- **Links.** `a ; b` runs both, `a => b` runs `b` only after success and `a !> b` only after failure. `write FILE` saves what
+  arrives; there are no redirect operators. Bound values are `@name`, `@status` and `@here`.
+- **While you type.** Known words are coloured, a faint ending is suggested from history (Right arrow accepts it), Tab
+  completes, and long commands show how long they took. Page Up scrolls back.
+- **Programs.** A program's name runs it. It gets a real terminal: Ctrl+C asks it to stop, Ctrl+\ stops it whatever it does,
+  and keys it did not read come back to the prompt. `run NAME` also shows the exit status. `script FILE` runs a file of lines.
 
 The disk is mounted in shell mode when it already holds a Stellar volume, and a completely blank disk is formatted at
 boot. `kindle erase` creates an empty volume only on a disk that is blank or already carries a Stellar superblock, so a
-disk with someone else's data is refused. `help syntax` lists the option, row, combining, quoting and value rules.
+disk with someone else's data is refused.
 
-
-Limits worth knowing: files are capped at 16 MiB and partial writes are buffered in memory until `sync`, close or
-exit; a pipe stage's output is capped at 8 MiB; globs work in the last path component only; variables are never word
-split; `grep` is a plain substring match with ASCII case folding; `touch` only creates; a single `&` is rejected; keys
-typed while a command runs are discarded; the Cornea console draws Latin, Greek, Cyrillic, symbols and box drawing but
-not CJK or Indic scripts, which the editor still stores and writes correctly to a file or the serial line.
+Limits worth knowing: files are capped at 32 MiB and partial writes are buffered in memory until `sync`, close or
+exit; a pipe stage's output is capped at 8 MiB and the input a pipe gives a program at 64 KiB; globs work in the last path
+component only; `find` is a plain text match that can ignore ASCII case; `undo` does not cover what a program changed,
+nor a removed tree that needs more than 4 MiB of copies on `ram:`; a program cannot be paused with Ctrl+Z; the Cornea
+console draws Latin, Greek, Cyrillic, symbols and box drawing but not CJK or Indic scripts, which the editor still stores
+and writes correctly to a file or the serial line.
 
 ## Tested on
 
-- QEMU q35 with a BIOS boot, using virtio-blk, AHCI and NVMe disks, on 1 to 4 cores. CI runs this
-  matrix on every push.
-- The USB stack is covered by host tests and by `tools/ci-usb.sh` (QEMU xHCI with a decoy stick). It has not been run
+- QEMU q35 with a BIOS boot, using virtio-blk, AHCI and NVMe disks, on 1 to 4 cores. CI boots the
+  disks and core counts that a change can affect, and the whole matrix when the kernel core changes.
+- The same images under KVM on an AMD Ryzen 5 7530U, with NVMe on 1 and 4 cores, the shell and the USB stack. This is
+  still a virtual machine: the kernel has not been booted directly on that laptop.
+- The USB stack is covered by host tests, by `tools/ci-usb.sh` (QEMU xHCI with a decoy stick) and by `tools/ci-usbkeys.sh` (keyboards and hubs on two
+  emulated controllers, on machines without a PS/2 keyboard). It has not been run
   on a physical xHCI controller yet.
+- Sound is covered by `tools/ci-sound.sh` on the HD Audio chip that QEMU emulates. It has not been run on a real one.
+- The network is covered by `tools/ci-net.sh` on the cards that QEMU emulates. It has not been run on a real one.
 - x2APIC mode checked on a physical machine. Under QEMU without KVM the kernel falls back to xAPIC.
 
 ## Project layout
@@ -215,12 +325,13 @@ kernel/
     mm/         physical and virtual memory
     sched/      scheduler and context switching
     console/    Cornea terminal, font and UTF-8
-    drivers/    framebuffer, serial, keyboard, input queue, klog, virtio-blk, AHCI, NVMe, xHCI, USB storage
+    drivers/    framebuffer, serial, keyboard, input queue, klog, virtio-blk, AHCI, NVMe, xHCI, USB hubs, keyboards and storage, HD Audio, virtio-net, Intel e1000
     fs/         Stellar FS, the Nebula namespace and its realms
-    shell/      Helm: parser, line editor, commands
+    shell/      the Desk, and Helm: parser, line editor, commands
     userland/   ring 3: processes, threads, syscalls, fault policy, bundled programs
   include/cosmos/
 userland/       programs that run in ring 3: C runtime, hello, echo, the PE host, the syscall fuzzer
+rust/           the crate for native programs, the keeper of the moons, Chorus the mixer, Comet the network, samples
 tools/          host-side tests, the font baker, the CI boot and shell checks
 docs/
 ```
@@ -230,6 +341,12 @@ docs/
 - [Architecture](docs/ARCHITECTURE.md): memory, scheduler, drivers and interrupts
 - [Stellar FS](docs/STELLAR.md): filesystem design, snapshots and known limitations
 - [Ring 3](docs/RING3.md): the native syscall table, handles, threads, memory objects, files, fault policy
+- [Moons](docs/MOONS.md): the pages, the phases, what happens after a fall
+- [Sound](docs/SOUND.md): Chorus, tunes, what was tested and what was not
+- [Network](docs/NETWORK.md): Comet, cords, what was tested and what was not
+- [Native programs in Rust](docs/RUST.md): the crate, building and running a program
+- [Linux programs](docs/LINUX.md): the user-space ELF host, how to run a program and what is refused
+- [macOS programs](docs/MACOS.md): the Mach-O loader, our own system library and what is refused
 - [Windows programs](docs/WINDOWS.md): the user-space PE host and what it does and does not support
 - [Engineering notes](docs/ENGINEERING.md): bugs found and fixed along the way
 

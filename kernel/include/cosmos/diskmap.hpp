@@ -1,4 +1,5 @@
 #pragma once
+#include <cosmos/crc32.hpp>
 #include <cosmos/types.hpp>
 
 namespace diskmap {
@@ -32,12 +33,7 @@ struct Tail {
 };
 
 inline u32 crc32(const u8* p, u64 n, u32 crc = 0) {
-    crc = ~crc;
-    for (u64 i = 0; i < n; ++i) {
-        crc ^= p[i];
-        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-    return ~crc;
+    return ~crc32::update(~crc, p, n);
 }
 
 inline u16 le16(const u8* p) { return static_cast<u16>(p[0] | (p[1] << 8)); }

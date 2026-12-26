@@ -11,9 +11,10 @@ volatile u64 g_pages_quarantined = 0;
 volatile u64 g_objects_live = 0;
 
 bool reserve(u32 pages) {
+    const u64 limit = page_limit();
     u64 cur = __atomic_load_n(&g_pages_live, __ATOMIC_RELAXED);
     for (;;) {
-        if (cur + pages > GLOBAL_PAGE_LIMIT) return false;
+        if (cur + pages > limit) return false;
         if (__atomic_compare_exchange_n(&g_pages_live, &cur, cur + pages, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return true;
     }
 }
@@ -33,6 +34,11 @@ void destroy(Object* o) {
     kheap::free(o);
 }
 
+}
+
+u64 page_limit() {
+    u64 share = universe::total_bytes() / universe::PAGE_SIZE / 4 * 3;
+    return share > LEAST_PAGE_LIMIT ? share : LEAST_PAGE_LIMIT;
 }
 
 Object* create(u32 pages) {

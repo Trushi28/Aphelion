@@ -1,0 +1,55 @@
+bash --version
+bash -c 'for i in 1 2 3; do echo $((i*i)); done; x=banana; echo ${x^^} ${x//a/o}; [[ abc =~ b(.) ]] && echo ${BASH_REMATCH[1]}'
+cat words.txt
+sort words.txt
+sort -rn nums.txt
+sort --parallel=4 -S 1M big.txt -o sorted.txt
+sha256sum big.txt sorted.txt words.txt
+md5sum words.txt
+wc big.txt words.txt
+uniq -c words.txt
+seq 1 7 100
+seq -f %05.2f 1 0.5 4
+head -n 3 words.txt
+cut -d: -f2 table.txt
+tac words.txt
+factor 1234567890 9999999967 18446744073709551615
+ls
+ls -a missing
+grep -n an words.txt
+grep -P "(?<=b)an" words.txt
+gawk 'BEGIN { print sin(1)*exp(2), toupper("macos"), int(7/2), strftime("%Y-%m-%d", 0, 1) }'
+grep -c zzz words.txt
+sed s/a/A/g words.txt
+sed -i s/apple/pear/ edit.txt
+cat edit.txt
+gawk -F: "{t+=$3} END {print t, NR; exit 3}" table.txt
+xz -k -T2 big.txt
+xz -l big.txt.xz
+xz -t -v big.txt.xz
+zstd -q -T2 big.txt -o big.zst
+zstd -q -t big.zst
+bzip2 -k words.txt
+bzip2 -t words.txt.bz2
+pigz -k -p 3 big.txt
+pigz -t big.txt.gz
+sqlite3 notes.db "create table t(a, b); insert into t values (1, 'one'), (2, 'two'), (3, 'three'); select sum(a), group_concat(b) from t"
+sqlite3 notes.db "with recursive c(x) as (select 1 union all select x+1 from c where x<3000) insert into t select x, hex(x*7) from c; create index i on t(b); select count(*), max(b) from t; pragma integrity_check"
+jq -c "[.. | numbers]" t.json
+lua -e "t={} for i=1,1000 do t[i]=(i*7919)%1009 end table.sort(t) print(t[1], t[500], t[1000], math.floor(math.pi*1e4))"
+find . -name "*.txt" -size +1k
+diff words.txt edit.txt
+cmp big.txt sorted.txt
+tree -a tmp
+make --version
+od -A x -t x1z -N 64 big.txt
+basename /a/b/c.txt .txt
+expr 6 "*" 7
+tr a-z A-Z
+split -n 3 big.txt tmp/part
+sha256sum tmp/partaa tmp/partab tmp/partac
+cp big.txt tmp/copy
+mv tmp/copy tmp/moved
+ls tmp
+rm tmp/moved
+stat -c "%n %s %F" words.txt

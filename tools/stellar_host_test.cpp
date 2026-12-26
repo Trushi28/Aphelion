@@ -62,8 +62,9 @@ bool flush() { ++g_flushes; if (g_flush_fails) return false; rec_barrier(); retu
 
 namespace orbital {
 void yield() { sched_yield(); }
-void yield_contended() { sched_yield(); }
-u64 self_token() { static thread_local char tag; return reinterpret_cast<u64>(&tag); }
+void mutex_wait(const u64*, u64) { sched_yield(); }
+void mutex_wake(const u64*) {}
+u64 self_token() { static thread_local u64 tag; return reinterpret_cast<u64>(&tag); }
 }
 
 static long g_allocs_until_fail = -1;
@@ -75,7 +76,8 @@ u64 alloc(int order) {
     unsigned long bytes = PAGE_SIZE << order;
     return reinterpret_cast<u64>(aligned_alloc(4096, bytes));
 }
-void free(u64, int) {}
+void free(u64 at, int) { ::free(reinterpret_cast<void*>(at)); }
+u64 total_bytes() { return 64ull << 20; }
 }
 
 namespace serial {
@@ -2437,6 +2439,13 @@ int main() {
         stellar::write_file(f, "yy", 2);
         CHECK(stellar::stat(f, &si) && si.flags == 0x10000, "a rewrite preserves flags");
         CHECK(!stellar::set_flags(f, stellar::FLAG_EXTENT_TABLE, &st) && st == Status::InvalidArgument, "reserved flag bits are refused");
+        CHECK(stellar::set_time(f, 777, &st) && st == Status::Ok && stellar::stat(f, &si) && si.mtime == 777 && si.size_bytes == 2 && si.flags == 0x10000, "a time can be set and leaves the rest alone");
+        CHECK(stellar::mount() && stellar::stat(f, &si) && si.mtime == 777, "it persists across a remount");
+        CHECK(stellar::stat(f, &si, snap) && si.mtime == 2000, "the snapshot keeps its own time");
+        CHECK(stellar::set_time(d, 888, &st) && stellar::stat(d, &si) && si.mtime == 888 && si.type == stellar::TYPE_CONSTELLATION && stellar::find(d, "f") != stellar::INVALID_STAR + 1, "a directory has a time too");
+        CHECK(!stellar::set_time(77777, 1, &st) && st == Status::NotFound, "set_time on a missing star");
+        stellar::CheckReport after;
+        CHECK(stellar::check(&after) && after.ok(), "the volume is sound after the times were set");
         CHECK(!stellar::set_flags(77777, 0x10000, &st) && st == Status::NotFound, "set_flags on a missing star");
         CHECK(!stellar::stat(77777, &si, stellar::LIVE, &st) && st == Status::NotFound, "stat a missing star");
         CHECK(!stellar::stat(f, nullptr, stellar::LIVE, &st) && st == Status::InvalidArgument, "stat with no output");
@@ -3553,6 +3562,50 @@ int main() {
             CHECK(stellar::read_range(f, 4200, sink, 100, stellar::LIVE, &why) == stellar::READ_ERROR && why == Status::Checksum, "a partial read inside the damaged block is refused");
             CHECK(stellar::read_range(f, 4000, sink, 200, stellar::LIVE, &why) == stellar::READ_ERROR && why == Status::Checksum, "a range straddling into the damaged block is refused");
             CHECK(stellar::read_range(f, 12288, sink, 7712, stellar::LIVE, &why) == 7712 && mem::compare(blob + 12288, sink, 7712) == 0, "blocks after the damage read normally");
+        }
+
+        {
+            fresh_fs(4096);
+            stellar::set_clock([]() -> u64 { return 1800000000000ull; });
+            fillp(50001, 9);
+            u64 f = stellar::create_file(ROOT, "held", pat, 50001);
+            CHECK(stellar::mount(), "remount so nothing is held");
+            const u64 before = stellar::io_stats().reads;
+            CHECK(stellar::read_range(f, 0, got, 50001) == 50001 && mem::compare(pat, got, 50001) == 0, "the first read comes from the disk");
+            const u64 once = stellar::io_stats().reads;
+            CHECK(once > before, "and costs reads");
+            CHECK(stellar::read_range(f, 100, got, 49000) == 49000 && mem::compare(pat + 100, got, 49000) == 0, "a second read is right");
+            CHECK(stellar::io_stats().reads == once, "and reads nothing from the disk");
+
+            bool fresh = true;
+            for (u32 round = 0; round < 40; ++round) {
+                stellar::begin_batch();
+                for (u32 k = 0; k < 6; ++k) {
+                    fillp(9000, round * 7 + k + 1);
+                    fresh = stellar::write_file(f, pat, 9000) == f && stellar::read_range(f, 0, got, 9000) == 9000 && mem::compare(pat, got, 9000) == 0 && fresh;
+                }
+                if (round & 1) stellar::abort_batch(); else fresh = stellar::end_batch() && fresh;
+                static u8 whole[9000];
+                fresh = stellar::read_file(f, whole, 9000) == 9000 && stellar::read_range(f, 0, got, 9000) == 9000 && mem::compare(whole, got, 9000) == 0 && fresh;
+            }
+            CHECK(fresh, "rewrites, commits and aborts inside one millisecond never show older bytes");
+            stellar::set_clock(nullptr);
+        }
+
+        {
+            fresh_fs(4096);
+            fillp(50001, 12);
+            u64 f = stellar::create_file(ROOT, "ahead", pat, 50001);
+            u64 first = 0;
+            for (u64 sec = 2; sec < g_sectors && !first; ++sec)
+                if (mem::compare(g_disk + sec * 512, pat, 512) == 0) first = sec;
+            CHECK(first != 0 && stellar::mount(), "locate the extent and remount");
+            g_bad_read_sector = first + 40;
+            Status why = Status::Internal;
+            CHECK(stellar::read_range(f, 0, got, 4096, stellar::LIVE, &why) == 4096 && why == Status::Ok && mem::compare(pat, got, 4096) == 0, "an unreadable sector ahead does not spoil the read before it");
+            CHECK(stellar::read_range(f, 20480, got, 100, stellar::LIVE, &why) == stellar::READ_ERROR && why == Status::Io, "asking for the unreadable block itself fails");
+            g_bad_read_sector = ~0ull;
+            CHECK(stellar::read_range(f, 20480, got, 100, stellar::LIVE, &why) == 100 && mem::compare(pat + 20480, got, 100) == 0, "a failed read is not remembered");
         }
 
         fresh_fs();

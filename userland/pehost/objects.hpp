@@ -21,6 +21,34 @@ constexpr u32 DUPLICATE_CLOSE_SOURCE = 1;
 
 static_assert(OBJECT_HANDLE_BASE + 4ull * sync::MAX_HANDLES < 0x1000);
 
+namespace mapping {
+
+inline void release(u32 index);
+inline bool keep_file(i64 platform, const char* remove);
+
+}
+
+namespace files {
+
+inline void drop(u32 index);
+
+}
+
+namespace console {
+
+inline i32 stream_of(u64 handle);
+inline bool input_ready();
+
+}
+
+namespace io {
+
+inline void release(u8 kind, u32 index);
+inline bool ready(const sync::Object& o);
+inline bool child_exit(u32 index, u32* code);
+
+}
+
 namespace objects {
 
 inline sync::ObjectTable& table() { return sync::g_sync.objects; }
@@ -84,6 +112,11 @@ inline void unref(i32 index) {
     sync::Object& o = table().items[index];
     if (o.refs) --o.refs;
     if (o.refs != 0) return;
+    u8 kind = o.kind;
+    u32 count = static_cast<u32>(o.count);
+    if (kind == sync::OBJ_MAPPING) mapping::release(count);
+    else if (kind == sync::OBJ_FILE) files::drop(count);
+    else if (kind >= sync::OBJ_PIPE && kind != sync::OBJ_NULL && kind != sync::OBJ_STANDARD) io::release(kind, count);
     u8* raw = reinterpret_cast<u8*>(&o);
     for (usize k = 0; k < sizeof(o); ++k) raw[k] = 0;
 }
@@ -92,6 +125,7 @@ inline u64 handle_for(i32 index) {
     for (u32 h = 0; h < sync::MAX_HANDLES; ++h) {
         if (table().handles[h] != 0) continue;
         table().handles[h] = static_cast<u32>(index) + 1;
+        table().inherit[h] = false;
         ++table().items[index].refs;
         return OBJECT_HANDLE_BASE + 4ull * h;
     }
@@ -133,7 +167,8 @@ inline bool ready(const sync::Object& o, u64 me) {
         case sync::OBJ_MUTEX: return o.owner == 0 || o.owner == me;
         case sync::OBJ_SEMAPHORE: return o.count > 0;
         case sync::OBJ_THREAD: return o.finished;
-        default: return false;
+        case sync::OBJ_MAPPING: return false;
+        default: return io::ready(o);
     }
 }
 
@@ -169,6 +204,8 @@ inline void abandon_mutexes(u64 owner) {
     if (any) changed();
 }
 
+inline sync::Object g_keyboard;
+
 inline u32 wait_many(u32 count, const u64* handles, bool all, u32 milliseconds) {
     if (count == 0 || count > MAXIMUM_WAIT_OBJECTS || handles == nullptr) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -183,6 +220,7 @@ inline u32 wait_many(u32 count, const u64* handles, bool all, u32 milliseconds) 
             sync::Object* found[MAXIMUM_WAIT_OBJECTS];
             for (u32 i = 0; i < count; ++i) {
                 found[i] = resolve(handles[i]);
+                if (handles[i] == HANDLE_STDIN && console::stream_of(HANDLE_STDIN) == 0) found[i] = &g_keyboard;
                 if (!found[i] || found[i]->kind == sync::OBJ_NONE) {
                     set_last_error(ERROR_INVALID_HANDLE);
                     return WAIT_FAILED;
@@ -496,34 +534,7 @@ PEHOST_WINAPI inline u32 WaitForMultipleObjectsEx(u32 count, const u64* handles,
     return objects::wait_many(count, handles, all != 0, milliseconds);
 }
 
-PEHOST_WINAPI inline i32 DuplicateHandle(u64 source_process, u64 source, u64 target_process, u64* target, u32, i32, u32 options) {
-    if (source_process != CURRENT_PROCESS || target_process != CURRENT_PROCESS) {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    sync::Host guard;
-    i32 index = -1;
-    if (source == CURRENT_THREAD) {
-        index = objects::current_thread_object();
-        if (index < 0) {
-            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return 0;
-        }
-    } else if (objects::resolve(source, &index) == nullptr) {
-        set_last_error(source == HANDLE_STDIN || source == HANDLE_STDOUT || source == HANDLE_STDERR || source == CURRENT_PROCESS ? ERROR_NOT_SUPPORTED : ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    if (target) {
-        u64 handle = objects::handle_for(index);
-        if (handle == 0) {
-            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return 0;
-        }
-        *target = handle;
-    }
-    if ((options & DUPLICATE_CLOSE_SOURCE) && source != CURRENT_THREAD) objects::close(source);
-    return 1;
-}
+PEHOST_WINAPI inline i32 DuplicateHandle(u64 source_process, u64 source, u64 target_process, u64* target, u32, i32 inherit, u32 options);
 
 }
 

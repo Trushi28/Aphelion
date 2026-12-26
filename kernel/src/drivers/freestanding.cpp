@@ -45,6 +45,21 @@ extern "C" int memcmp(const void* a, const void* b, usize n) {
     return 0;
 }
 
+extern "C" int strcmp(const char* a, const char* b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return static_cast<int>(static_cast<u8>(*a)) - static_cast<int>(static_cast<u8>(*b));
+}
+
+extern "C" const char* strstr(const char* hay, const char* needle) {
+    if (!*needle) return hay;
+    for (; *hay; ++hay) {
+        usize n = 0;
+        while (needle[n] && hay[n] == needle[n]) ++n;
+        if (!needle[n]) return hay;
+    }
+    return nullptr;
+}
+
 extern "C" usize strlen(const char* s) {
     usize n = 0;
     while (s[n]) ++n;

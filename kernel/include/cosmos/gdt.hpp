@@ -39,11 +39,25 @@ struct CoreLocal {
     u64 user_rsp;
     u64 kernel_rsp;
     u64 core;
-    u64 reserved;
+    u32 apic_tag;
+    u32 slot_tag;
 };
 
 constexpr u64 LOCAL_USER_RSP_OFFSET = 0;
 constexpr u64 LOCAL_KERNEL_RSP_OFFSET = 8;
+
+ALWAYS_INLINE u32 local_apic_tag() {
+    u32 v;
+    asm volatile("movl %%gs:%c1, %0" : "=r"(v) : "i"(__builtin_offsetof(CoreLocal, apic_tag)));
+    return v;
+}
+ALWAYS_INLINE u32 local_slot_tag() {
+    u32 v;
+    asm volatile("movl %%gs:%c1, %0" : "=r"(v) : "i"(__builtin_offsetof(CoreLocal, slot_tag)));
+    return v;
+}
+void note_apic_id(u32 id);
+void note_slot(u32 slot);
 
 constexpr u16 KCODE_SEL = 0x08;
 constexpr u16 KDATA_SEL = 0x10;

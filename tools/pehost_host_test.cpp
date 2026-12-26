@@ -1,11 +1,12 @@
 #include <cosmos/pe.hpp>
 #include "../userland/pehost/call.hpp"
 #include "../userland/pehost/host.hpp"
-#include "../userland/pehost/ucrt.hpp"
+#include "../userland/pehost/desktop.hpp"
 #include "pe_samples.hpp"
 #include "pe_samples_mingw.hpp"
 #include "pe_samples_run.hpp"
 #include "pe_linux_threads.hpp"
+#include "pehost_town.hpp"
 
 extern "C" {
 int printf(const char*, ...);
@@ -214,9 +215,17 @@ Linux g_platform;
 pehost::Prepared g_prepared;
 
 int g_out_fd = -1;
+int g_err_fd = -1;
+int g_in_fd = -1;
 int g_status_fd = -1;
+bool g_in_null = false;
+bool g_out_null = false;
+bool g_err_null = false;
+
+void end_children();
 
 void child_exit(u32 code) {
+    end_children();
     i64 status = static_cast<i32>(code);
     lx(SYS_WRITE, static_cast<u64>(g_status_fd), reinterpret_cast<u64>(&status), 8);
     lx(SYS_EXIT_GROUP, 0);
@@ -225,12 +234,40 @@ void child_exit(u32 code) {
 
 bool g_show_stderr = false;
 
+struct PollEntry {
+    int fd;
+    short events;
+    short revents;
+};
+
+constexpr short POLL_IN = 1, POLL_OUT = 4, POLL_ERR = 8, POLL_HUP = 16, POLL_BAD = 32;
+constexpr i64 LINUX_AGAIN = -11;
+constexpr i64 LINUX_INTERRUPTED = -4;
+
+i64 write_whole(int fd, const void* data, u32 length) {
+    u8 st[144];
+    if (lx(5, static_cast<u64>(fd), reinterpret_cast<u64>(st)) == 0 && (*reinterpret_cast<u32*>(st + 24) & 0170000) == 0100000) lx(8, static_cast<u64>(fd), 0, 2);
+    for (u32 done = 0; done < length;) {
+        i64 n = lx(SYS_WRITE, static_cast<u64>(fd), reinterpret_cast<u64>(data) + done, length - done);
+        if (n == LINUX_AGAIN) {
+            PollEntry room{ fd, POLL_OUT, 0 };
+            lx(7, reinterpret_cast<u64>(&room), 1, static_cast<u64>(-1));
+            continue;
+        }
+        if (n <= 0) return n;
+        done += static_cast<u32>(n);
+    }
+    return length;
+}
+
 i64 child_write(u32 stream, const void* data, u32 length) {
     if (stream == 2) {
+        if (g_err_fd >= 0) return write_whole(g_err_fd, data, length);
         if (g_show_stderr) lx(SYS_WRITE, 2, reinterpret_cast<u64>(data), length);
         return length;
     }
-    return lx(SYS_WRITE, static_cast<u64>(g_out_fd), reinterpret_cast<u64>(data), length);
+    if (g_out_null || g_out_fd < 0) return length;
+    return write_whole(g_out_fd, data, length);
 }
 
 volatile u32 g_reserve_lock = 0;
@@ -402,8 +439,23 @@ bool work_stat_fd(i64 fd, pehost::FsInfo* info) {
     return true;
 }
 
-i64 work_adopt_fd(i64 fd, pehost::FsInfo* info) {
+u64 g_work_nodes[32];
+bool g_work_writes[32];
+
+u64 work_node(i64 fd) {
+    u8 st[144];
+    return lx(5, static_cast<u64>(fd), reinterpret_cast<u64>(st)) == 0 ? *reinterpret_cast<u64*>(st + 8) : 0;
+}
+
+i64 work_adopt_fd(i64 fd, bool writes, pehost::FsInfo* info) {
     work_slots_init();
+    u64 node = work_node(fd);
+    for (u32 i = 0; i < 32; ++i) {
+        if (writes && g_work_slots[i] >= 0 && g_work_writes[i] && g_work_nodes[i] == node) {
+            lx(SYS_CLOSE, static_cast<u64>(fd));
+            return pehost::FS_BUSY;
+        }
+    }
     if (!work_stat_fd(fd, info)) {
         lx(SYS_CLOSE, static_cast<u64>(fd));
         return pehost::FS_FAILED;
@@ -411,6 +463,8 @@ i64 work_adopt_fd(i64 fd, pehost::FsInfo* info) {
     for (u32 i = 0; i < 32; ++i) {
         if (g_work_slots[i] < 0) {
             g_work_slots[i] = fd;
+            g_work_nodes[i] = node;
+            g_work_writes[i] = writes;
             return i;
         }
     }
@@ -429,7 +483,7 @@ i64 child_fs_open(const char* path, u32 want, pehost::FsInfo* info) {
     const char* target = path[0] ? path : ".";
     i64 fd = lx(257, static_cast<u64>(g_work_fd), reinterpret_cast<u64>(target), flags);
     if (fd < 0) return work_error(fd);
-    return work_adopt_fd(fd, info);
+    return work_adopt_fd(fd, (want & pehost::FS_WANT_WRITE) != 0, info);
 }
 
 i64 child_fs_create(const char* path, u32 directory, u32 want, pehost::FsInfo* info) {
@@ -439,7 +493,7 @@ i64 child_fs_create(const char* path, u32 directory, u32 want, pehost::FsInfo* i
     }
     i64 fd = lx(257, static_cast<u64>(g_work_fd), reinterpret_cast<u64>(path), 2 | 0x40 | 0x80 | 0x80000, 0644);
     if (fd < 0) return work_error(fd);
-    return work_adopt_fd(fd, info);
+    return work_adopt_fd(fd, (want & pehost::FS_WANT_WRITE) != 0, info);
 }
 
 i64 child_fs_read(i64 slot, u64 offset, void* buffer, u64 length) {
@@ -452,7 +506,13 @@ i64 child_fs_read(i64 slot, u64 offset, void* buffer, u64 length) {
 i64 child_fs_write(i64 slot, u64 offset, const void* buffer, u64 length) {
     i64 fd = work_fd_of(slot);
     if (fd < 0) return pehost::FS_FAILED;
-    i64 n = lx(18, static_cast<u64>(fd), reinterpret_cast<u64>(buffer), length, offset);
+    i64 n = 0;
+    if (offset == pehost::FS_AT_END) {
+        lx(8, static_cast<u64>(fd), 0, 2);
+        n = lx(SYS_WRITE, static_cast<u64>(fd), reinterpret_cast<u64>(buffer), length);
+    } else {
+        n = lx(18, static_cast<u64>(fd), reinterpret_cast<u64>(buffer), length, offset);
+    }
     return n < 0 ? work_error(n) : n;
 }
 
@@ -460,6 +520,14 @@ i64 child_fs_resize(i64 slot, u64 size) {
     i64 fd = work_fd_of(slot);
     if (fd < 0) return pehost::FS_FAILED;
     i64 e = lx(77, static_cast<u64>(fd), size);
+    return e < 0 ? work_error(e) : 0;
+}
+
+i64 child_fs_set_time(i64 slot, u64 mtime_ms) {
+    i64 fd = work_fd_of(slot);
+    if (fd < 0) return pehost::FS_FAILED;
+    i64 times[4] = { 0, 0x3FFFFFFE, static_cast<i64>(mtime_ms / 1000), static_cast<i64>(mtime_ms % 1000 * 1000000) };
+    i64 e = lx(280, static_cast<u64>(fd), 0, reinterpret_cast<u64>(times), 0);
     return e < 0 ? work_error(e) : 0;
 }
 
@@ -475,13 +543,26 @@ i64 child_fs_stat(i64 slot, pehost::FsInfo* info) {
     return fd >= 0 && work_stat_fd(fd, info) ? 0 : pehost::FS_FAILED;
 }
 
+bool work_in_use(const char* path, bool only_written) {
+    i64 seen = lx(257, static_cast<u64>(g_work_fd), reinterpret_cast<u64>(path), 0x200000 | 0x80000);
+    if (seen < 0) return false;
+    u64 node = work_node(seen);
+    lx(SYS_CLOSE, static_cast<u64>(seen));
+    work_slots_init();
+    for (u32 i = 0; i < 32; ++i)
+        if (g_work_slots[i] >= 0 && g_work_nodes[i] == node && (g_work_writes[i] || !only_written)) return true;
+    return false;
+}
+
 i64 child_fs_remove(const char* path, u32 directory) {
+    if (work_in_use(path, false)) return pehost::FS_BUSY;
     i64 e = lx(263, static_cast<u64>(g_work_fd), reinterpret_cast<u64>(path), directory ? 0x200 : 0);
     if (e == -20 && directory) return pehost::FS_WRONG_TYPE;
     return e < 0 ? work_error(e) : 0;
 }
 
 i64 child_fs_rename(const char* from, const char* to, u32 replace) {
+    if (work_in_use(from, true)) return pehost::FS_BUSY;
     i64 e = lx(316, static_cast<u64>(g_work_fd), reinterpret_cast<u64>(from), static_cast<u64>(g_work_fd), reinterpret_cast<u64>(to), replace ? 0 : 1);
     return e < 0 ? work_error(e) : 0;
 }
@@ -527,10 +608,18 @@ i32 child_fs_entry(i64 slot, u64 index, char* name, u32 capacity, pehost::FsInfo
 const char* g_stdin_text = nullptr;
 u32 g_stdin_length = 0;
 u32 g_stdin_position = 0;
-const char* g_env_seed[8];
+constexpr u32 MAX_SEEDS = 256;
+const char* g_env_seed[MAX_SEEDS];
 u32 g_env_seed_count = 0;
 
 i64 child_read_stdin(void* buffer, u32 length) {
+    if (g_in_null) return 0;
+    while (g_in_fd >= 0) {
+        i64 n = lx(SYS_READ, static_cast<u64>(g_in_fd), reinterpret_cast<u64>(buffer), length);
+        if (n != LINUX_AGAIN) return n;
+        PollEntry ready{ g_in_fd, POLL_IN, 0 };
+        lx(7, reinterpret_cast<u64>(&ready), 1, static_cast<u64>(-1));
+    }
     if (!g_stdin_text) return -1;
     u32 left = g_stdin_length - g_stdin_position;
     u32 n = length < left ? length : left;
@@ -540,30 +629,308 @@ i64 child_read_stdin(void* buffer, u32 length) {
 }
 
 void seed_child_environment() {
-    for (u32 i = 0; i < g_env_seed_count; ++i) {
-        char name[64];
-        const char* entry = g_env_seed[i];
-        u32 n = 0;
-        while (entry[n] && entry[n] != '=' && n + 1 < sizeof(name)) {
-            name[n] = entry[n];
-            ++n;
-        }
-        if (entry[n] != '=') continue;
-        name[n] = 0;
-        pehost::win32::SetEnvironmentVariableA(name, entry + n + 1);
+    for (u32 i = 0; i < g_env_seed_count; ++i) pehost::win32::env_seed(g_env_seed[i]);
+}
+
+int fd_of(u64 handle) { return static_cast<int>(handle) - 1; }
+u64 handle_of(i64 fd) { return static_cast<u64>(fd) + 1; }
+
+struct Offspring {
+    i64 pid;
+    int pidfd;
+    int status_fd;
+};
+
+Offspring g_offspring[pehost::io::MAX_CHILDREN];
+u32 g_fail_child_start = 0;
+
+Offspring* offspring_of(u64 handle) {
+    for (Offspring& o : g_offspring)
+        if (o.pid > 0 && o.pidfd == fd_of(handle)) return &o;
+    return nullptr;
+}
+
+void end_children() {
+    for (Offspring& o : g_offspring) {
+        if (o.pid <= 0) continue;
+        lx(62, static_cast<u64>(o.pid), 9);
+        lx(SYS_WAIT4, static_cast<u64>(o.pid), 0, 0, 0);
     }
 }
+
+i64 host_pipe_make(u64 bytes, u64* reader, u64* writer) {
+    int pair[2];
+    if (lx(293, reinterpret_cast<u64>(pair), 0x80000 | 0x800) != 0) return pehost::FS_FAILED;
+    lx(72, static_cast<u64>(pair[0]), 1031, bytes);
+    *reader = handle_of(pair[0]);
+    *writer = handle_of(pair[1]);
+    return 0;
+}
+
+i64 io_error(i64 e) { return e == LINUX_AGAIN || e == LINUX_INTERRUPTED ? pehost::IO_AGAIN : e == -32 ? pehost::IO_CLOSED : -2; }
+
+i64 host_pipe_read(u64 handle, void* buffer, u64 length) {
+    i64 n = lx(SYS_READ, static_cast<u64>(fd_of(handle)), reinterpret_cast<u64>(buffer), length);
+    return n >= 0 ? n : io_error(n);
+}
+
+i64 host_pipe_write(u64 handle, const void* buffer, u64 length) {
+    i64 n = lx(SYS_WRITE, static_cast<u64>(fd_of(handle)), reinterpret_cast<u64>(buffer), length);
+    return n >= 0 ? n : io_error(n);
+}
+
+i64 copy_fd(int fd, u64* out) {
+    i64 copy = lx(72, static_cast<u64>(fd), 1030, 3);
+    if (copy < 0) return pehost::FS_FAILED;
+    *out = handle_of(copy);
+    return 0;
+}
+
+i64 host_handle_copy(u64 handle, u64* out) { return copy_fd(fd_of(handle), out); }
+
+void host_handle_close(u64 handle) {
+    if (Offspring* o = offspring_of(handle)) {
+        lx(SYS_CLOSE, static_cast<u64>(o->status_fd));
+        *o = Offspring{};
+    }
+    lx(SYS_CLOSE, static_cast<u64>(fd_of(handle)));
+}
+
+u64 host_ms() {
+    u64 spec[2];
+    lx(228, 1, reinterpret_cast<u64>(spec));
+    return spec[0] * 1000 + spec[1] / 1000000;
+}
+
+i64 host_io_wait(pehost::IoWait* entries, u32 count, u64 timeout_ms) {
+    PollEntry list[pehost::IO_WAIT_MAX];
+    if (count > pehost::IO_WAIT_MAX) return -1;
+    pehost::IoWait near[pehost::IO_WAIT_MAX], far[pehost::IO_WAIT_MAX];
+    u32 near_count = 0, far_count = 0;
+    for (u32 i = 0; i < count; ++i) (in_town(entries[i].handle) ? far[far_count++] : near[near_count++]) = entries[i];
+    if (far_count) {
+        const u64 start = host_ms();
+        for (;;) {
+            i64 ready = near_count ? host_io_wait(near, near_count, 0) : 0;
+            const i64 there = TOWN_DOOR.handle_wait(reinterpret_cast<handleabi::WaitEntry*>(far), far_count, ready > 0 ? 0 : 1);
+            if (ready < 0 || there < 0) return -8;
+            ready += there;
+            if (!ready && (timeout_ms == ~0ull || host_ms() - start < timeout_ms)) continue;
+            for (u32 i = 0, n = 0, f = 0; i < count; ++i) entries[i].got = in_town(entries[i].handle) ? far[f++].got : near[n++].got;
+            return ready;
+        }
+    }
+    for (u32 i = 0; i < count; ++i) {
+        short events = static_cast<short>((entries[i].want & pehost::IO_READABLE ? POLL_IN : 0) | (entries[i].want & pehost::IO_WRITABLE ? POLL_OUT : 0));
+        list[i] = PollEntry{ fd_of(entries[i].handle), events, 0 };
+    }
+    i64 n = lx(7, reinterpret_cast<u64>(list), count, timeout_ms > 0x7FFFFFFF ? static_cast<u64>(-1) : timeout_ms);
+    if (n == LINUX_INTERRUPTED) return 0;
+    for (u32 i = 0; i < count; ++i) {
+        if (n > 0 && (list[i].revents & POLL_BAD)) return -8;
+        entries[i].got = (list[i].revents & POLL_IN ? pehost::IO_READABLE : 0) | (list[i].revents & POLL_OUT ? pehost::IO_WRITABLE : 0) |
+                         (list[i].revents & (POLL_HUP | POLL_ERR) ? pehost::IO_HANGUP : 0);
+    }
+    return n;
+}
+
+pehost::StandardHandle host_standard_copy(u32 stream) {
+    if (stream == 0 ? g_in_null : stream == 1 ? g_out_null : g_err_null) return { pehost::Standard::Null, 0 };
+    int fd = stream == 0 ? g_in_fd : stream == 1 ? g_out_fd : g_err_fd >= 0 ? g_err_fd : g_show_stderr ? 2 : -1;
+    u64 copy = 0;
+    if (fd < 0 || copy_fd(fd, &copy) != 0) return {};
+    return { pehost::Standard::Handle, copy };
+}
+
+i64 host_file_copy(i64 slot, u64* out) {
+    i64 fd = work_fd_of(slot);
+    return fd < 0 ? pehost::FS_FAILED : copy_fd(static_cast<int>(fd), out);
+}
+
+const char* number_text(i64 value, char (&room)[16]) {
+    u32 at = 15;
+    bool negative = value < 0;
+    u64 left = static_cast<u64>(negative ? -value : value);
+    room[at] = 0;
+    do room[--at] = static_cast<char>('0' + left % 10);
+    while (left /= 10);
+    if (negative) room[--at] = '-';
+    return room + at;
+}
+
+i64 number_of(const char* s) {
+    bool negative = *s == '-';
+    i64 v = 0;
+    for (s += negative ? 1 : 0; *s; ++s) v = v * 10 + (*s - '0');
+    return negative ? -v : v;
+}
+
+constexpr i64 NO_STREAM = -1;
+constexpr i64 NULL_STREAM = -2;
+constexpr u32 CHILD_ARGUMENTS = 12;
+
+i64 host_child_start(const pehost::ChildStart& start, u64* process) {
+    i64 streams[3];
+    for (u32 i = 0; i < 3; ++i) {
+        const pehost::StandardHandle& s = start.standard[i];
+        streams[i] = s.kind == pehost::Standard::Handle ? fd_of(s.handle) : s.kind == pehost::Standard::Null ? NULL_STREAM : NO_STREAM;
+    }
+    auto done = [&](i64 result) {
+        for (i64 fd : streams)
+            if (fd >= 0) lx(SYS_CLOSE, static_cast<u64>(fd));
+        return result;
+    };
+    if (g_fail_child_start) return done(pehost::FS_FAILED);
+    Offspring* o = nullptr;
+    for (Offspring& candidate : g_offspring)
+        if (candidate.pid == 0) o = &candidate;
+    int status[2];
+    if (!o || lx(293, reinterpret_cast<u64>(status), 0x80000) != 0) return done(pehost::FS_NO_SPACE);
+    static const char* arguments[CHILD_ARGUMENTS + MAX_SEEDS + 1];
+    char room[5][16];
+    u32 n = 0;
+    arguments[n++] = "pehost";
+    arguments[n++] = "--child";
+    arguments[n++] = start.program;
+    arguments[n++] = start.name;
+    arguments[n++] = start.command_line;
+    for (u32 i = 0; i < 3; ++i) arguments[n++] = number_text(streams[i], room[i]);
+    arguments[n++] = number_text(status[1], room[3]);
+    arguments[n++] = number_text(start.from_program_directory ? -1 : g_work_fd, room[4]);
+    arguments[n++] = g_dll_dir ? g_dll_dir : "";
+    arguments[n++] = start.directory ? start.directory : "";
+    for (u32 i = 0; i < start.environment_count && i < MAX_SEEDS; ++i) arguments[n++] = start.environment[i];
+    arguments[n] = nullptr;
+    const char* environment[] = { "ASAN_OPTIONS=detect_leaks=0", "APHELION_WORK=1", nullptr };
+    if (g_work_fd < 0) environment[1] = nullptr;
+    i64 work = g_work_fd;
+    i64 pid = lx(SYS_FORK);
+    if (pid == 0) {
+        for (i64 fd : streams)
+            if (fd >= 0) lx(72, static_cast<u64>(fd), 2, 0);
+        lx(72, static_cast<u64>(status[1]), 2, 0);
+        if (work >= 0) {
+            lx(33, static_cast<u64>(work), 200);
+            lx(72, 200, 2, 0);
+        }
+        lx(59, reinterpret_cast<u64>("/proc/self/exe"), reinterpret_cast<u64>(arguments), reinterpret_cast<u64>(environment));
+        lx(SYS_EXIT_GROUP, 127);
+    }
+    lx(SYS_CLOSE, static_cast<u64>(status[1]));
+    i64 pidfd = pid > 0 ? lx(434, static_cast<u64>(pid), 0) : -1;
+    if (pidfd < 0) {
+        lx(SYS_CLOSE, static_cast<u64>(status[0]));
+        return done(pehost::FS_FAILED);
+    }
+    *o = Offspring{ pid, static_cast<int>(pidfd), status[0] };
+    *process = handle_of(pidfd);
+    return done(0);
+}
+
+i64 host_child_status(u64 process, i64* status) {
+    Offspring* o = offspring_of(process);
+    if (!o) return -8;
+    int ended = 0;
+    if (lx(SYS_WAIT4, static_cast<u64>(o->pid), reinterpret_cast<u64>(&ended), 1, 0) == 0) return pehost::IO_AGAIN;
+    if (lx(SYS_READ, static_cast<u64>(o->status_fd), reinterpret_cast<u64>(status), 8) != 8) *status = -512;
+    return 0;
+}
+
+i64 host_child_kill(u64 process) {
+    Offspring* o = offspring_of(process);
+    return o && lx(62, static_cast<u64>(o->pid), 9) == 0 ? 0 : -6;
+}
+
+struct Singer {
+    u8* memory;
+    u64 bytes;
+    u64 frame;
+    u64 rate;
+    u64 taken;
+    u64 started_ms;
+    bool paused;
+};
+
+Singer g_singers[64];
+i64 g_sound_fd = -1;
+
+bool host_sound_open(const u8* request, u32 length, u64 bytes, voice::Line* out) {
+    if (length < songabi::HEADER) return false;
+    for (Singer& s : g_singers) {
+        if (s.memory) continue;
+        s = { child_reserve(bytes), bytes, 0, 0, 0, host_ms(), false };
+        if (!s.memory) return false;
+        songabi::Shape shape{ static_cast<songabi::Form>(request[6]), request[7], static_cast<u32>(request[8] | request[9] << 8 | request[10] << 16) };
+        s.frame = shape.frame();
+        s.rate = shape.rate;
+        *out = { s.memory, bytes, static_cast<u64>(&s - g_singers) };
+        return true;
+    }
+    return false;
+}
+
+i64 host_sound_hear(u64 talk, u8* reply, u32) {
+    constexpr u64 AHEAD = 2048;
+    Singer& s = g_singers[talk];
+    u64* counts = reinterpret_cast<u64*>(s.memory);
+    const u64 written = __atomic_load_n(&counts[songabi::WRITTEN / 8], __ATOMIC_ACQUIRE), now = host_ms();
+    const bool over = __atomic_load_n(reinterpret_cast<u32*>(s.memory + songabi::OVER), __ATOMIC_ACQUIRE) != 0;
+    if (s.paused || (s.taken == written && !over)) s.started_ms = now - (s.taken > AHEAD ? s.taken - AHEAD : 0) * 1000 / s.rate;
+    u64 due = (now - s.started_ms) * s.rate / 1000 + AHEAD;
+    if (due > written) due = written;
+    const u64 frames = (s.bytes - songabi::DATA) / s.frame;
+    if (s.paused) due = s.taken;
+    if (s.taken < due) {
+        for (; s.taken < due; ++s.taken)
+            if (g_sound_fd >= 0) lx(SYS_WRITE, static_cast<u64>(g_sound_fd), reinterpret_cast<u64>(s.memory + songabi::DATA + s.taken % frames * s.frame), s.frame);
+        __atomic_store_n(&counts[songabi::READ / 8], s.taken, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if (s.taken != written || !over || (now - s.started_ms) * s.rate < s.taken * 1000) return 0;
+    reply[0] = songabi::DONE;
+    return 1;
+}
+
+void host_sound_say(u64 talk, const u8* word, u32) {
+    if (word[0] == songabi::PAUSE) g_singers[talk].paused = true;
+    if (word[0] == songabi::RESUME) g_singers[talk].paused = false;
+}
+
+void host_sound_close(const voice::Line& line) { g_singers[line.talk].memory = nullptr; }
+
+constexpr voice::Door SOUND_DOOR{ &host_sound_open, &host_sound_hear, &host_sound_say, &host_sound_close };
 
 pehost::Runtime g_runtime = { &child_exit, &child_write, &child_reserve, &child_protect, &child_sleep, &child_read_file, &child_unmap, &child_clock, &child_file_open, &child_file_read, &child_file_close, &child_dir_entry, &child_read_stdin,
                               &linux_threads::futex_wait, &linux_threads::futex_wake, &linux_threads::spawn, &linux_threads::set_teb };
 
 void install_work_hooks() {
     bool on = g_work_fd >= 0;
+    linux_threads::install_memory(g_runtime);
+    g_runtime.pipe_make = &host_pipe_make;
+    g_runtime.pipe_read = &host_pipe_read;
+    g_runtime.pipe_write = &host_pipe_write;
+    g_runtime.handle_copy = &host_handle_copy;
+    g_runtime.handle_close = &host_handle_close;
+    g_runtime.io_wait = &host_io_wait;
+    g_runtime.standard_copy = &host_standard_copy;
+    g_runtime.file_copy = &host_file_copy;
+    g_runtime.child_start = &host_child_start;
+    g_runtime.child_status = &host_child_status;
+    g_runtime.child_kill = &host_child_kill;
+    if (g_sound_fd >= 0) g_runtime.sound = &SOUND_DOOR;
+    if (town_open()) g_runtime.net = &TOWN_DOOR;
+    g_runtime.standard_null[0] = g_in_null;
+    g_runtime.standard_null[1] = g_out_null;
+    g_runtime.standard_null[2] = g_err_null;
+    struct sigaction ignore{};
+    ignore.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &ignore, nullptr);
     g_runtime.fs_open = on ? &child_fs_open : nullptr;
     g_runtime.fs_create = on ? &child_fs_create : nullptr;
     g_runtime.fs_read = on ? &child_fs_read : nullptr;
     g_runtime.fs_write = on ? &child_fs_write : nullptr;
     g_runtime.fs_resize = on ? &child_fs_resize : nullptr;
+    g_runtime.fs_set_time = on ? &child_fs_set_time : nullptr;
     g_runtime.fs_close = on ? &child_fs_close : nullptr;
     g_runtime.fs_stat = on ? &child_fs_stat : nullptr;
     g_runtime.fs_remove = on ? &child_fs_remove : nullptr;
@@ -611,6 +978,8 @@ void run_child(const u8* file, usize size, Result* r) {
         g_platform.reset();
         g_platform.log_fd = pl[1];
         install_work_hooks();
+        g_runtime.frame_table = &linux_threads::frame_table;
+        linux_threads::arm();
         pehost::g_runtime = &g_runtime;
         pehost::ImportTable table = imports();
         i64 st = pehost::load(g_platform, file, size, table, &g_prepared);
@@ -733,26 +1102,63 @@ void sweep_one(const u8* buf, usize size, Sweep* acc) {
     g_platform.release_all();
 }
 
+constexpr u32 WORKERS = 8;
+
+template <typename Part>
+void shared_out(Sweep* acc, Part part) {
+    int ends[WORKERS][2];
+    i64 pids[WORKERS];
+    for (u32 w = 0; w < WORKERS; ++w) {
+        lx(SYS_PIPE, reinterpret_cast<u64>(ends[w]));
+        pids[w] = lx(SYS_FORK);
+        if (pids[w] != 0) {
+            lx(SYS_CLOSE, static_cast<u64>(ends[w][1]));
+            continue;
+        }
+        Sweep mine{};
+        part(w, &mine);
+        lx(SYS_WRITE, static_cast<u64>(ends[w][1]), reinterpret_cast<u64>(&mine), sizeof(mine));
+        lx(SYS_EXIT_GROUP, 0);
+    }
+    for (u32 w = 0; w < WORKERS; ++w) {
+        Sweep theirs{};
+        bool whole = lx(SYS_READ, static_cast<u64>(ends[w][0]), reinterpret_cast<u64>(&theirs), sizeof(theirs)) == static_cast<i64>(sizeof(theirs));
+        int state = 0;
+        lx(SYS_WAIT4, static_cast<u64>(pids[w]), reinterpret_cast<u64>(&state), 0, 0);
+        lx(SYS_CLOSE, static_cast<u64>(ends[w][0]));
+        if (!whole || state != 0) ++acc->violations;
+        acc->runs += theirs.runs;
+        acc->loaded += theirs.loaded;
+        acc->refused += theirs.refused;
+        acc->violations += theirs.violations;
+    }
+}
+
 void sweep(const Sample& good, u32 from, u32 to, bool all_values, Sweep* acc) {
     u8* buf = static_cast<u8*>(malloc(good.size));
     for (usize i = 0; i < good.size; ++i) buf[i] = good.bytes[i];
-    for (u32 pos = from; pos < to && pos < good.size; ++pos) {
+    shared_out(acc, [&](u32 worker, Sweep* mine) {
+    for (u32 pos = from + worker; pos < to && pos < good.size; pos += WORKERS) {
         u8 keep = buf[pos];
         for (u32 v = 0; v < 256; v += all_values ? 1 : 17) {
             u8 val = static_cast<u8>(v);
             if (!all_values && v == 0) val = static_cast<u8>(keep ^ 0x80);
             if (val == keep) continue;
             buf[pos] = val;
-            sweep_one(buf, good.size, acc);
+            sweep_one(buf, good.size, mine);
         }
         buf[pos] = keep;
     }
+    });
     free(buf);
 }
 
 void rewrite_sweep(const Sample& good, u32 rounds, u32 span, Sweep* acc) {
     u8* buf = static_cast<u8*>(malloc(good.size));
-    for (u32 round = 0; round < rounds; ++round) {
+    u64 seed = rnd();
+    shared_out(acc, [&](u32 worker, Sweep* mine) {
+    g_rng = seed + worker * 0x9E3779B97F4A7C15ull;
+    for (u32 round = worker; round < rounds; round += WORKERS) {
         for (usize i = 0; i < good.size; ++i) buf[i] = good.bytes[i];
         u32 edits = 1 + static_cast<u32>(rnd() % 4);
         for (u32 e = 0; e < edits; ++e) {
@@ -765,8 +1171,9 @@ void rewrite_sweep(const Sample& good, u32 rounds, u32 span, Sweep* acc) {
                 buf[at + 1] = static_cast<u8>(v >> 8);
             }
         }
-        sweep_one(buf, good.size, acc);
+        sweep_one(buf, good.size, mine);
     }
+    });
     free(buf);
 }
 
@@ -848,6 +1255,11 @@ void helper_tests() {
     expect(WriteFile(pehost::HANDLE_STDOUT, "abc", 3, &written, &fake) == 0 && GetLastError() == pehost::ERROR_INVALID_PARAMETER && g_recorder.writes == 2,
            "overlapped output is refused with ERROR_INVALID_PARAMETER");
     expect(WriteFile(pehost::HANDLE_STDOUT, "", 0, nullptr, nullptr) == 1 && g_recorder.writes == 3 && g_recorder.length == 0, "a zero length write succeeds");
+    static pehost::Runtime unread = g_recording;
+    unread.write_console = [](u32, const void*, u32) -> i64 { return -6; };
+    pehost::g_runtime = &unread;
+    written = 77;
+    expect(WriteFile(pehost::HANDLE_STDOUT, "lost", 4, &written, nullptr) == 0 && written == 0 && GetLastError() == 109, "a write to an output nobody reads any more is ERROR_BROKEN_PIPE, not a success");
     pehost::g_runtime = &g_runtime;
 }
 
@@ -1121,21 +1533,86 @@ int list_supported() {
     return 0;
 }
 
+int run_as_child(int argc, char** argv) {
+    static char program[600];
+    static char libraries[600];
+    static u8 file[16 << 20];
+    int* streams[3] = { &g_in_fd, &g_out_fd, &g_err_fd };
+    bool* nulls[3] = { &g_in_null, &g_out_null, &g_err_null };
+    for (u32 i = 0; i < 3; ++i) {
+        i64 v = number_of(argv[5 + i]);
+        *streams[i] = v >= 0 ? static_cast<int>(v) : -1;
+        *nulls[i] = v == NULL_STREAM;
+    }
+    g_status_fd = static_cast<int>(number_of(argv[8]));
+    bool in_work = number_of(argv[9]) >= 0;
+    bool has_work = false;
+    extern char** environ;
+    for (char** e = environ; *e; ++e) has_work = has_work || equals(*e, "APHELION_WORK=1");
+    if (has_work) {
+        lx(72, 200, 2, 1);
+        g_work_fd = 200;
+    }
+    auto join = [](char (&out)[600], const char* a, const char* b, u32 length) {
+        u32 n = 0;
+        for (; *a; ++a) out[n++] = *a;
+        out[n++] = '/';
+        for (u32 i = 0; i < length; ++i) out[n++] = b[i];
+        out[n] = 0;
+    };
+    const char* base = in_work ? "/proc/self/fd/200" : argv[10];
+    u32 whole = text_length(argv[2]);
+    u32 parent = whole - text_length(argv[3]);
+    join(program, base, argv[2], whole);
+    join(libraries, base, argv[2], parent);
+    g_dll_dir = libraries;
+    i64 fd = lx(2, reinterpret_cast<u64>(program), 0x80000);
+    i64 got = 0;
+    u64 size = 0;
+    while (fd >= 0 && (got = lx(SYS_READ, static_cast<u64>(fd), reinterpret_cast<u64>(file + size), sizeof(file) - size)) > 0) size += static_cast<u64>(got);
+    lx(SYS_CLOSE, static_cast<u64>(fd));
+    for (int i = CHILD_ARGUMENTS; i < argc && g_env_seed_count < MAX_SEEDS; ++i) g_env_seed[g_env_seed_count++] = argv[i];
+    g_platform.reset();
+    g_platform.log_fd = g_err_fd >= 0 ? g_err_fd : g_out_fd;
+    install_work_hooks();
+    g_runtime.frame_table = &linux_threads::frame_table;
+    linux_threads::arm();
+    pehost::g_runtime = &g_runtime;
+    pehost::ImportTable table = imports();
+    i64 st = pehost::load(g_platform, file, size, table, &g_prepared);
+    if (st == 0) {
+        pehost::attach(g_prepared, pehost::all_imports(), pehost::Config{ argv[4], argv[3] });
+        seed_child_environment();
+        if (argv[11][0]) pehost::win32::SetCurrentDirectoryA(argv[11]);
+        st = pehost::start(g_platform, g_prepared);
+    }
+    lx(SYS_WRITE, static_cast<u64>(g_status_fd), reinterpret_cast<u64>(&st), 8);
+    lx(SYS_EXIT_GROUP, 0);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= static_cast<int>(CHILD_ARGUMENTS) && equals(argv[1], "--child")) return run_as_child(argc, argv);
     if (argc > 1 && equals(argv[1], "--list-supported")) return list_supported();
     if (argc > 2 && equals(argv[1], "--run")) {
         g_show_stderr = true;
         const char* line = "pe.exe";
         for (int i = 3; i < argc; ++i) {
             if (equals(argv[i], "--dlls") && i + 1 < argc) g_dll_dir = argv[++i];
-            else if (equals(argv[i], "--work") && i + 1 < argc) {
+            else if (equals(argv[i], "--sound") && i + 1 < argc) {
+                g_sound_fd = lx(2, reinterpret_cast<u64>(argv[++i]), 1 | 0x40 | 0x200, 0644);
+                if (g_sound_fd < 0) {
+                    printf("cannot write the sound\n");
+                    return 2;
+                }
+            } else if (equals(argv[i], "--work") && i + 1 < argc) {
                 g_work_fd = lx(2, reinterpret_cast<u64>(argv[++i]), 0x10000 | 0x80000);
                 if (g_work_fd < 0) {
                     printf("cannot open the work directory\n");
                     return 2;
                 }
             }
-            else if (equals(argv[i], "--env") && i + 1 < argc && g_env_seed_count < 8) g_env_seed[g_env_seed_count++] = argv[++i];
+            else if (equals(argv[i], "--env") && i + 1 < argc && g_env_seed_count < MAX_SEEDS) g_env_seed[g_env_seed_count++] = argv[++i];
             else if (equals(argv[i], "--stdin") && i + 1 < argc) {
                 g_stdin_text = argv[++i];
                 g_stdin_length = 0;

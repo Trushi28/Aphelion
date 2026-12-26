@@ -11,10 +11,10 @@ public:
     static constexpr u64 HEADER = 16;
     static constexpr u64 MIN_BLOCK = 32;
     static constexpr u64 PAGE = 4096;
-    static constexpr u32 MAX_CHUNKS = 8;
+    static constexpr u32 MAX_CHUNKS = 64;
     static constexpr u64 FIRST_CHUNK = 256 * 1024;
-    static constexpr u64 LARGEST_CHUNK = 2 * 1024 * 1024;
-    static constexpr u64 CAP = 8 * 1024 * 1024;
+    static constexpr u64 LARGEST_CHUNK = 8 * 1024 * 1024;
+    static constexpr u64 CAP = 96 * 1024 * 1024;
 
     using Hook = void (*)();
 

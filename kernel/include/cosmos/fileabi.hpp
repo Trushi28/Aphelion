@@ -13,7 +13,9 @@ constexpr i64 ERR_BUSY = -18;
 constexpr i64 ERR_NOSPACE = -19;
 
 constexpr u32 MAX_PATH = 255;
-constexpr u32 MAX_IO = 1024;
+constexpr u32 MAX_IO = 65536;
+constexpr u32 SMALL_IO = 1024;
+constexpr u32 MAX_LISTED_ENTRIES = 131072;
 constexpr u32 NAME_CAP = 256;
 constexpr u64 MAX_PIPE_BYTES = 65536;
 
@@ -24,7 +26,8 @@ constexpr u32 UNLINK_DIRECTORY = 1;
 constexpr u32 UNLINK_FLAGS_MASK = UNLINK_DIRECTORY;
 
 constexpr u32 RENAME_REPLACE = 1;
-constexpr u32 RENAME_FLAGS_MASK = RENAME_REPLACE;
+constexpr u32 RENAME_UNWRITTEN = 2;
+constexpr u32 RENAME_FLAGS_MASK = RENAME_REPLACE | RENAME_UNWRITTEN;
 
 constexpr u32 KIND_FILE = 0;
 constexpr u32 KIND_DIRECTORY = 1;
@@ -32,8 +35,15 @@ constexpr u32 KIND_STREAM = 2;
 
 constexpr u32 STAT_READ_ONLY = 1;
 constexpr u32 STAT_DYNAMIC = 2;
+constexpr u32 STAT_ENDED = lens::STREAM_ENDED;
+constexpr u32 STAT_BROKEN = lens::STREAM_BROKEN;
 
 constexpr i64 DIR_END = 1;
+
+constexpr u64 TIME_NOW = ~0ull;
+constexpr u64 MAX_TIME_MS = 253402300799999ull;
+
+constexpr bool time_ok(u64 ms) { return ms == TIME_NOW || ms <= MAX_TIME_MS; }
 
 struct Stat {
     u64 size;
@@ -56,7 +66,11 @@ static_assert(sizeof(Stat) == 32, "the stat record is part of the user ABI");
 static_assert(sizeof(DirEntry) == 24 + NAME_CAP, "the directory entry record is part of the user ABI");
 
 constexpr lens::Rights PROCESS_RIGHTS = lens::Right::Read | lens::Right::Write | lens::Right::Delegate;
+constexpr lens::Rights LISTING_RIGHTS = lens::Right::Read | lens::Right::Enumerate | lens::Right::Delegate;
 constexpr lens::Rights LAUNCH_RIGHTS = lens::Right::Read | lens::Right::Execute;
+
+constexpr u64 AT_END = ~0ull;
+constexpr u64 PEEK = 1ull << 63;
 
 constexpr bool path_len_ok(u64 len) { return len != 0 && len <= MAX_PATH; }
 

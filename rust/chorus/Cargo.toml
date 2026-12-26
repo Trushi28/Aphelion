@@ -1,0 +1,11 @@
+[package]
+name = "chorus"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "Lets many programs be heard at once"
+
+[dependencies]
+aphelion = { path = "../aphelion" }

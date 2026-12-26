@@ -445,10 +445,10 @@ static void reclaim_tests() {
     u64 ranf[64];
     for (auto& f : ranf) f = universe::alloc_zeroed(0);
     before = universe::free_bytes();
-    struct Cell { u64 phys; bool writable; };
+    struct Cell { u64 phys; bool writable; bool shut; };
     static Cell model[1024];
     Rng rng;
-    for (auto& c : model) c = { 0, false };
+    for (auto& c : model) c = { 0, false, false };
     constexpr u64 SPAN_BASE = 0x40000000ull;
     constexpr u64 STRIDE = 0x1F0000ull;
     auto va_of = [&](u32 i) { return SPAN_BASE + static_cast<u64>(i) * STRIDE; };
@@ -460,27 +460,29 @@ static void reclaim_tests() {
         if (op < 5) {
             u64 f = ranf[rng() % 64];
             bool w = rng() & 1;
-            bool ok = space_map(sp, va_of(i), f, 0x1000, w ? NX_RW : NO_EXECUTE);
+            bool shut = !w && rng() % 3 == 0;
+            bool ok = space_map(sp, va_of(i), f, 0x1000, w ? NX_RW : shut ? NO_EXECUTE | NO_ACCESS : NO_EXECUTE);
             if (!ok) agree = false;
             if (!model[i].phys) ++live;
-            model[i] = { f, w };
+            model[i] = { f, w, shut };
         } else if (op < 8) {
             bool ok = space_unmap(sp, va_of(i), 0x1000);
             if (ok != (model[i].phys != 0)) agree = false;
             if (model[i].phys) --live;
-            model[i] = { 0, false };
+            model[i] = { 0, false, false };
         } else {
             bool w = rng() & 1;
-            bool ok = space_protect(sp, va_of(i), 0x1000, w ? NX_RW : NO_EXECUTE);
+            bool shut = !w && rng() % 3 == 0;
+            bool ok = space_protect(sp, va_of(i), 0x1000, w ? NX_RW : shut ? NO_EXECUTE | NO_ACCESS : NO_EXECUTE);
             if (ok != (model[i].phys != 0)) agree = false;
-            if (model[i].phys) model[i].writable = w;
+            if (model[i].phys) model[i].writable = w, model[i].shut = shut;
         }
         if (step % 997 == 0) {
             for (u32 k = 0; k < 1024 && agree; ++k) {
                 Mapping t{};
                 bool present = space_translate(sp, va_of(k), &t);
                 if (present != (model[k].phys != 0)) agree = false;
-                else if (present && (t.phys != model[k].phys || ((t.flags & WRITABLE) != 0) != model[k].writable || !(t.flags & USER))) agree = false;
+                else if (present && (t.phys != model[k].phys || ((t.flags & WRITABLE) != 0) != model[k].writable || !(t.flags & USER) != model[k].shut)) agree = false;
             }
         }
         if (!agree) break;
@@ -575,14 +577,14 @@ static void memobj_tests() {
     expect(quarantined_pages() == q0 + 1 && live_pages() == 0 && universe::free_bytes() == free0 - 4096, "memobj: a poisoned frame is quarantined, never freed");
 
     u64 saved = g_pages_live;
-    g_pages_live = GLOBAL_PAGE_LIMIT - 3;
+    g_pages_live = page_limit() - 3;
     Object* none = create(4);
-    expect(none == nullptr && g_pages_live == GLOBAL_PAGE_LIMIT - 3 && live_objects() == 0, "memobj: the global page limit refuses an object and leaves the accounting alone");
+    expect(none == nullptr && g_pages_live == page_limit() - 3 && live_objects() == 0, "memobj: the global page limit refuses an object and leaves the accounting alone");
     Object* fits = create(3);
-    expect(fits && g_pages_live == GLOBAL_PAGE_LIMIT, "memobj: exactly the remaining pages are granted");
+    expect(fits && g_pages_live == page_limit(), "memobj: exactly the remaining pages are granted");
     expect(create(1) == nullptr, "memobj: a full budget refuses even one page");
     discard(fits);
-    expect(g_pages_live == GLOBAL_PAGE_LIMIT - 3 && universe::free_bytes() == free0 - 4096, "memobj: discard frees an unowned object");
+    expect(g_pages_live == page_limit() - 3 && universe::free_bytes() == free0 - 4096, "memobj: discard frees an unowned object");
     g_pages_live = saved;
     expect(live_pages() == 0 && live_objects() == 0, "memobj: accounting back to zero");
 

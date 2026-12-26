@@ -1,5 +1,6 @@
 #define CORNEA_HOST_TEST 1
 #include <cosmos/types.hpp>
+#include <cosmos/helm_view.hpp>
 #include "../kernel/src/console/cornea_font.cpp"
 #include "../kernel/src/console/term.cpp"
 #include "../kernel/src/console/cornea.cpp"
@@ -281,6 +282,135 @@ static void term_tests() {
     g_t.write("\x1b[?7l\x1b[1;1H");
     for (int i = 0; i < 40; ++i) g_t.write("w");
     expect(g_t.cursor_row() == 0 && term::cell_cp(g_t.cell(g_t.cols() - 1, 0)) == 'w', "term: with autowrap off the last column is overwritten");
+}
+
+static term::Cell g_second[40 * 12];
+
+static Str replies() {
+    Str s;
+    s.b[g_t.take_reply(s.b, sizeof(s.b) - 1)] = 0;
+    return s;
+}
+
+struct Script {
+    char at[65536];
+    u32 n = 0;
+    void put(char c) { if (n < sizeof(at) - 1) at[n++] = c; }
+    void str(const char* t) { while (*t) put(*t++); }
+    void num(u64 v) { char t[24]; snprintf(t, sizeof(t), "%lu", static_cast<unsigned long>(v)); str(t); }
+    void cp(u32 c) { char t[4]; u32 k = utf8::encode(c, t); for (u32 i = 0; i < k; ++i) put(t[i]); }
+    void rgb(u32 c) { char t[32]; snprintf(t, sizeof(t), "\x1b[38;2;%u;%u;%um", c >> 16 & 255, c >> 8 & 255, c & 255); str(t); }
+    void reset() { str("\x1b[0m"); }
+};
+
+static void line_view_tests() {
+    constexpr u32 COLS = 60;
+    static helm::view::Line line, once;
+    static Script a, b;
+    static term::Cell kept[COLS];
+    const u32 letters[] = { 'a', 'b', ' ', 0xE9, 0x4E2D, 0x20B9 };
+    const u32 looks[] = { helm::view::PLAIN, 0x00FF10, 0xFF0000, 0x808080u | helm::view::FAINT };
+    u32 rng = 7, wrong = 0;
+    u64 small = 0, large = 0;
+    auto roll = [&](u32 n) { rng = rng * 1103515245u + 12345u; return (rng >> 16) % n; };
+    auto prompt = [](Script& to) { return [&to] { to.str("\r\x1b[33m>> \x1b[0m"); }; };
+    static helm::view::Row now;
+    now.begin();
+    term::Terminal& t = g_t;
+    fresh(COLS, 3);
+    line.forget();
+    for (u32 step = 0; step < 6000; ++step) {
+        const u32 what = roll(10);
+        const u32 at = now.count ? roll(now.count + 1) : 0;
+        if (what < 5 && now.width(now.count) + 2 < COLS - 4) {
+            const u32 cp = letters[roll(6)];
+            for (u32 i = now.count++; i > at; --i) now.cell[i] = now.cell[i - 1];
+            now.cell[at] = { cp, looks[roll(4)], utf8::width(cp) };
+        } else if (what < 8 && now.count) {
+            const u32 gone = at < now.count ? at : now.count - 1;
+            for (u32 i = gone; i + 1 < now.count; ++i) now.cell[i] = now.cell[i + 1];
+            --now.count;
+        } else if (what == 8 && now.count) {
+            now.cell[at < now.count ? at : 0].look = looks[roll(4)];
+        } else if (step % 97 == 0) {
+            now.count = 0;
+        }
+        now.cursor = now.width(roll(now.count + 1));
+        if (roll(200) == 0) line.forget();
+        a.n = b.n = 0;
+        line.next() = now;
+        line.draw(a, prompt(a));
+        a.at[a.n] = 0;
+        t.write(a.at, a.n);
+        for (u32 c = 0; c < COLS; ++c) kept[c] = t.cell(c, 0);
+        const u32 col = t.cursor_col();
+        once.forget();
+        once.next() = now;
+        once.draw(b, prompt(b));
+        fresh(COLS, 3);
+        t.write(b.at, b.n);
+        bool same = col == t.cursor_col() && col == 3 + now.cursor;
+        for (u32 c = 0; c < COLS; ++c) same = same && kept[c].glyph == t.cell(c, 0).glyph && kept[c].fg == t.cell(c, 0).fg;
+        wrong += !same;
+        small += a.n;
+        large += b.n;
+    }
+    expect(wrong == 0, "line view: drawing only what changed leaves the same row and cursor as drawing it all");
+    expect(small * 2 < large, "line view: and sends less than half as much");
+    a.n = 0;
+    line.next() = now;
+    line.draw(a, prompt(a));
+    expect(a.n == 0, "line view: an unchanged line sends nothing");
+}
+
+static void program_tests() {
+    fresh(10, 4);
+    g_t.write("\x1b[20lab\ncd");
+    expect(row(0) == "ab" && row(1) == "  cd", "program: a bare line feed keeps the column when a program asks for that");
+    g_t.write("\x1b[20h\nx");
+    expect(row(2) == "x", "program: and returns to column zero again afterwards");
+
+    fresh(10, 4);
+    g_t.set_alternate(g_second);
+    g_t.set_history(g_second + 200, 5);
+    g_t.write("one\ntwo\x1b[?1049h");
+    expect(g_t.alternate() && row(0).empty() && g_t.cursor_row() == 1 && g_t.cursor_col() == 3, "program: the second screen starts empty with the cursor where it was");
+    g_t.write("\x1b[H1\n2\n3\n4\n5\n6");
+    expect(row(3) == "6" && g_t.history_count() == 0 && !g_t.scroll_view(1), "program: the second screen does not fill the scrollback");
+    g_t.write("\x1b[?1049l!");
+    expect(!g_t.alternate() && row(0) == "one" && row(1) == "two!", "program: leaving it brings the first screen and cursor back");
+    g_t.set_alternate(nullptr);
+    g_t.write("\x1b[?1049h\x1b[?1049l");
+    expect(!g_t.alternate(), "program: without memory for a second screen nothing breaks");
+
+    fresh(10, 4);
+    g_t.write("\x1b[3;5H\x1b[6n");
+    expect(replies() == "\x1b[3;5R", "program: the cursor position is reported");
+    g_t.write("\x1b[5n\x1b[c\x1b[>c");
+    expect(replies() == "\x1b[0n\x1b[?62;22c\x1b[>0;10;0c", "program: status and identity are reported");
+    for (int i = 0; i < 100; ++i) g_t.write("\x1b[6n");
+    Str many = replies();
+    u32 whole = 0;
+    while (many.b[whole]) ++whole;
+    expect(whole != 0 && many.b[whole - 1] == 'R' && replies().empty(), "program: unread reports are dropped whole");
+
+    fresh();
+    g_t.write("\x1b[>4;2mA\x1b[4:0mB\x1b[4:3mC\x1b[58:2::1:2:3mD\x1b[0;38:2::10:20:30mE\x1b[38:5:196mF\x1b[58;5;7;31mG");
+    expect(glyph_is(0, 0, 'A') && glyph_is(1, 0, 'B') && glyph_is(2, 0, 'C', term::UNDERLINE) && glyph_is(3, 0, 'D', term::UNDERLINE), "program: a key setting is not taken for underline, and underline styles are understood");
+    expect(g_t.cell(4, 0).fg == 0x0A141E && g_t.cell(5, 0).fg == 0xFF0000 && g_t.cell(6, 0).fg == test_palette().ansi[1], "program: colours joined with colons, and an underline colour that is skipped");
+
+    fresh();
+    g_t.write("\x1b(0lqk\x1b(Bq\x1b)0\x0ex\x0fx\x1b*0q");
+    expect(row(0) == "\xE2\x94\x8C\xE2\x94\x80\xE2\x94\x90" "q\xE2\x94\x82" "xq", "program: line drawing characters, by set and by shift");
+    fresh();
+    g_t.write("\x1bPq junk \x1b\\\x1b_x\x1b\\\x1b[?2026$p\x1b[2 q\x1b[ 3@ok\x1b[3b\x1b#8");
+    expect(row(0) == "okkkk", "program: unknown strings and requests leave nothing on the screen");
+    g_t.write("\x1b[?1h\x1b[2;3r\x1b[?25l\x1b[4m");
+    expect(g_t.app_cursor_keys(), "program: arrow keys can be switched to program mode");
+    g_t.write("\x1b[!p\x1b[H\n\n\n\nz");
+    expect(!g_t.app_cursor_keys() && g_t.cursor_visible() && row(4) == "z" && glyph_is(0, 4, 'z'), "program: a soft reset undoes what a program left behind");
+    g_t.write("\r\t\x1b[Zq\x1b[0Z\x1b[0Iw\x1b[4294967295b\x1b[999999999I");
+    expect(g_t.cursor_col() == g_t.cols() - 1, "program: huge and zero counts are safe");
 }
 
 static term::Cell g_hist[20 * 64];
@@ -726,6 +856,8 @@ int main() {
     font_tests();
     term_tests();
     render_tests();
+    line_view_tests();
+    program_tests();
     history_tests();
     scrollback_render_tests();
     return g_failures ? 1 : 0;

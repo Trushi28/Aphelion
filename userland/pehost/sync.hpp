@@ -1,4 +1,5 @@
 #pragma once
+#include "call.hpp"
 #include "host.hpp"
 
 namespace pehost {
@@ -38,8 +39,9 @@ inline void hex32(char* out, u32 v) {
 namespace sync {
 
 constexpr u64 FOREVER = ~0ull;
-constexpr u32 MAX_SLOTS = 8;
+constexpr u32 MAX_SLOTS = 32;
 constexpr u32 WORKER_LIMIT = MAX_SLOTS - 1;
+constexpr u32 IO_SLOT = MAX_SLOTS;
 constexpr u32 MODULE_TLS = modules::TLS_LIMIT;
 
 struct ModuleBlock {
@@ -65,11 +67,12 @@ struct Slot {
     volatile u32 waiting_forever;
     volatile u32 waiting_serial;
     u64 context[8];
+    u32 loader_floor;
     ModuleBlock module_tls[MODULE_TLS];
 };
 
-constexpr u32 MAX_OBJECTS = 96;
-constexpr u32 MAX_HANDLES = 128;
+constexpr u32 MAX_OBJECTS = 256;
+constexpr u32 MAX_HANDLES = 384;
 constexpr u32 OBJECT_NAME = 48;
 
 constexpr u8 OBJ_NONE = 0;
@@ -77,6 +80,17 @@ constexpr u8 OBJ_EVENT = 1;
 constexpr u8 OBJ_MUTEX = 2;
 constexpr u8 OBJ_SEMAPHORE = 3;
 constexpr u8 OBJ_THREAD = 4;
+constexpr u8 OBJ_MAPPING = 5;
+constexpr u8 OBJ_PIPE = 6;
+constexpr u8 OBJ_NULL = 7;
+constexpr u8 OBJ_STANDARD = 8;
+constexpr u8 OBJ_FILE = 9;
+constexpr u8 OBJ_PORT = 10;
+constexpr u8 OBJ_PROCESS = 11;
+constexpr u8 OBJ_CHILD_THREAD = 12;
+constexpr u8 OBJ_SCREEN = 13;
+constexpr u8 OBJ_TOKEN = 14;
+constexpr u8 OBJ_SOCKET = 15;
 
 struct Object {
     u8 kind;
@@ -103,6 +117,7 @@ struct Object {
 struct ObjectTable {
     Object items[MAX_OBJECTS];
     u32 handles[MAX_HANDLES];
+    bool inherit[MAX_HANDLES];
     volatile u32 epoch;
 };
 
@@ -112,8 +127,12 @@ struct Lock {
     u32 depth;
 };
 
+constexpr u32 STREAM_LOCKS = 40;
+
 struct State {
-    Slot slots[MAX_SLOTS];
+    Slot slots[MAX_SLOTS + 1];
+    volatile u32 outside;
+    volatile u32 serving;
     ObjectTable objects;
     volatile u32 multi;
     bool main_gone;
@@ -123,6 +142,7 @@ struct State {
     Lock loader;
     Lock stdio;
     Lock crt;
+    Lock streams[STREAM_LOCKS];
 };
 
 inline State g_sync;
@@ -157,7 +177,7 @@ inline Teb* teb_now() {
 inline Slot& current() {
     if (!g_sync.multi) return g_sync.slots[0];
     u64 index = teb_now()->host_slot;
-    return g_sync.slots[index < MAX_SLOTS ? index : 0];
+    return g_sync.slots[index <= IO_SLOT ? index : 0];
 }
 
 inline u64 self_key() { return reinterpret_cast<u64>(teb_now()); }
@@ -183,6 +203,7 @@ inline bool stuck(u32 index) {
 }
 
 inline bool all_stuck() {
+    if (load(&g_sync.outside) != 0 || load(&g_sync.serving) != 0) return false;
     u32 seen = 0;
     for (u32 i = 0; i < MAX_SLOTS; ++i) {
         if (!counted(i)) continue;
@@ -340,14 +361,15 @@ struct Stdio : Guard {
 inline void enter_multi() {
     if (g_sync.multi) return;
     u64 me = self_key();
-    Lock* const* list = all_locks();
-    for (u32 i = 0; i < LOCK_COUNT; ++i) {
-        Lock& l = *list[i];
+    auto hand_over = [me](Lock& l) {
         if (l.depth != 0) {
             l.owner = me;
             l.word = 1;
         }
-    }
+    };
+    Lock* const* list = all_locks();
+    for (u32 i = 0; i < LOCK_COUNT; ++i) hand_over(*list[i]);
+    for (u32 i = 0; i < STREAM_LOCKS; ++i) hand_over(g_sync.streams[i]);
     store(&g_sync.multi, 1);
 }
 
@@ -357,6 +379,19 @@ inline void reset() {
     g_sync.slots[0].used = true;
     g_sync.slots[0].running = true;
     g_sync.live = 1;
+}
+
+}
+
+namespace modules {
+
+inline u64 call_entry(u64 fn, u64 a, u64 b, u64 c) {
+    sync::Slot& s = sync::current();
+    u32 before = s.loader_floor;
+    s.loader_floor = sync::g_sync.loader.depth;
+    u64 r = pehost_call3(reinterpret_cast<void*>(fn), a, b, c, nullptr);
+    s.loader_floor = before;
+    return r;
 }
 
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "link.hpp"
+#include "memory.hpp"
 
 namespace pehost::modules {
 
@@ -68,8 +69,10 @@ struct BindContext {
     i32 owner;
 };
 
+inline u64 call_entry(u64 fn, u64 a, u64 b, u64 c);
+
 struct DirectCall {
-    u64 operator()(u64 fn, u64 a, u64 b, u64 c) const { return reinterpret_cast<u64(PEHOST_WINAPI*)(u64, u64, u64)>(fn)(a, b, c); }
+    u64 operator()(u64 fn, u64 a, u64 b, u64 c) const { return call_entry(fn, a, b, c); }
 };
 
 template <class P>
@@ -182,8 +185,9 @@ void unload(i32 index, Call& call) {
         if (g_state.tls_drop) g_state.tls_drop(m.tls_index);
         if (g_state.tls_array) g_state.tls_array[m.tls_index] = 0;
         g_state.tls_taken[m.tls_index] = false;
-        g_runtime->unmap(m.tls_block, (m.tls_bytes + PAGE - 1) / PAGE * PAGE);
+        memory::host_unmap(m.tls_block, m.tls_bytes ? m.tls_bytes : 1);
     }
+    memory::forget(reinterpret_cast<u64>(m.base));
     g_runtime->unmap(m.raw, m.raw_bytes);
     u8* raw = reinterpret_cast<u8*>(&m);
     for (usize i = 0; i < sizeof(m); ++i) raw[i] = 0;
@@ -338,7 +342,7 @@ inline i32 load_image(const char* spelled, const char* key, const ImportTable* b
             }
             if (tls_index == 0 || tls_bytes > MAX_TLS_BYTES) tls_ok = false;
             else {
-                tls_block = g_runtime->reserve(tls_bytes ? tls_bytes : 1);
+                tls_block = memory::host_map(tls_bytes ? tls_bytes : 1);
                 if (!tls_block) tls_ok = false;
             }
         }
@@ -349,9 +353,11 @@ inline i32 load_image(const char* spelled, const char* key, const ImportTable* b
             break;
         }
         u32 run_count = pe::plan(img, g_runs, pe::MAX_RUNS);
-        bool protected_ok = true;
+        bool protected_ok = memory::note(reinterpret_cast<u64>(base), img.size_of_image, memory::Kind::Image, memory::PAGE_EXECUTE_WRITECOPY, 0);
         for (u32 i = 0; i < run_count && protected_ok; ++i) {
-            protected_ok = g_runtime->protect(base + static_cast<u64>(g_runs[i].first_page) * PAGE, static_cast<u64>(g_runs[i].pages) * PAGE, g_runs[i].prot);
+            u8* at = base + static_cast<u64>(g_runs[i].first_page) * PAGE;
+            u64 span = static_cast<u64>(g_runs[i].pages) * PAGE;
+            protected_ok = g_runtime->protect(at, span, g_runs[i].prot) && memory::note_part(reinterpret_cast<u64>(at), span, g_runs[i].prot);
         }
         if (!protected_ok) {
             *error = ERROR_NO_MEMORY;
@@ -382,8 +388,9 @@ inline i32 load_image(const char* spelled, const char* key, const ImportTable* b
     --g_state.nesting;
     g_runtime->unmap(file, (size + PAGE - 1) / PAGE * PAGE);
     if (result < 0) {
+        if (base) memory::forget(reinterpret_cast<u64>(base));
         if (raw) g_runtime->unmap(raw, raw_bytes);
-        if (tls_block) g_runtime->unmap(tls_block, ((tls_bytes ? tls_bytes : 1) + PAGE - 1) / PAGE * PAGE);
+        if (tls_block) memory::host_unmap(tls_block, tls_bytes ? tls_bytes : 1);
     }
     return result;
 }
@@ -402,6 +409,7 @@ inline i32 acquire(const char* dll, const ImportTable* builtins, u32* error) {
 
 inline bool resolve_import(const ImportTable* builtins, i32 owner, u32 hops, const char* dll, const char* name, u16 ordinal, u64* address) {
     const char* home = pe::modules::canonical(dll);
+    if (name == nullptr) name = pe::modules::numbered(home, ordinal);
     if (name != nullptr && detail::lookup_builtin(builtins, home, name, address)) return true;
     if (pe::modules::provided(home)) return false;
     u32 error = 0;

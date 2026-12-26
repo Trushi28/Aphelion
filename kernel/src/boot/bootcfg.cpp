@@ -63,6 +63,14 @@ void apply(Span word, Config& c, bool& storage_set) {
         else if (equals(value, "pm")) c.timer = TimerPref::Pm;
         else if (equals(value, "pit")) c.timer = TimerPref::Pit;
         else reject(word, c, "timer is auto, hpet, pm or pit");
+    } else if (equals(key, "face")) {
+        if (equals(value, "desk")) c.face = Face::Desk;
+        else if (equals(value, "line")) c.face = Face::Line;
+        else reject(word, c, "face is desk or line");
+    } else if (equals(key, "usb")) {
+        if (equals(value, "on")) c.usb = true;
+        else if (equals(value, "off")) c.usb = false;
+        else reject(word, c, "usb is on or off");
     } else if (equals(key, "sysfuzz_seed")) {
         u64 v = 0;
         if (parse_u64(value, &v)) c.sysfuzz_seed = v;
@@ -104,6 +112,8 @@ const char* name(Storage s) {
         default: return "auto";
     }
 }
+
+const char* name(Face f) { return f == Face::Line ? "line" : "desk"; }
 
 const char* name(TimerPref t) {
     switch (t) {

@@ -30,12 +30,16 @@ endif
 ifeq ($(filter $(BOOT_DEFAULT),shell test),)
 $(error BOOT_DEFAULT must be shell or test)
 endif
+ifneq ($(filter-out desk line,$(FACE)),)
+$(error FACE must be desk or line)
+endif
 
 LIMINE_CONF := $(BUILD)/limine.conf
 DEFAULT_INDEX := $(if $(filter shell,$(BOOT_DEFAULT)),1,2)
 SHELL_STORAGE_WORD := $(if $(filter usb,$(PROFILE)),usb,auto)
 TEST_STORAGE_WORD := $(if $(filter usb,$(PROFILE)),off,auto)
-SHELL_CMDLINE := mode=shell storage=$(SHELL_STORAGE_WORD)
+FACE ?= desk
+SHELL_CMDLINE := mode=shell storage=$(SHELL_STORAGE_WORD) face=$(FACE)
 TEST_SEED ?=
 TEST_CMDLINE := mode=test storage=$(TEST_STORAGE_WORD)$(if $(TEST_SEED), sysfuzz_seed=$(TEST_SEED))
 
@@ -86,11 +90,16 @@ TEST_ISO := $(BUILD)/aphelion-test.iso
 BUILD_ASM_DEPS := $(BUILD)/$(KDIR)/src/console/fontblob.o
 
 USER_DIR := $(BUILD)/userland
-USER_PROGRAMS := hello echo pehost sysfuzz
+USER_PROGRAMS := hello echo pehost elfhost sysfuzz
 USER_CXX ?= g++
 USER_FLAGS := -std=c++20 -O2 -Wall -Wextra -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie \
               -fno-threadsafe-statics -nostdlib -static -no-pie -Wl,-z,max-page-size=0x1000 -Wl,-z,norelro -Wl,--build-id=none \
               -I$(KDIR)/include -Iuserland/include
+USER_TABLES := -fno-asynchronous-unwind-tables -fno-unwind-tables
+USER_TABLES_pehost := -fasynchronous-unwind-tables -Wl,--eh-frame-hdr
+USER_HIGH := -fpie -Wl,--defsym=APX_BASE=0x7F8000000000
+USER_PLACE_pehost := $(USER_HIGH)
+USER_PLACE_elfhost := $(USER_HIGH) -Wa,-I$(USER_DIR)
 USER_LD := userland/apx.ld
 USER_CRT := userland/crt/start.cpp
 APXPACK := $(BUILD)/tools/apxpack
@@ -102,20 +111,57 @@ $(APXPACK): tools/apxpack.cpp tools/apxpack.hpp $(KDIR)/include/cosmos/apx.hpp $
 define USER_PROGRAM
 $(USER_DIR)/$(1).elf: $(USER_CRT) $(wildcard userland/$(1)/*.cpp) $(wildcard userland/$(1)/*.hpp) $(wildcard userland/include/*.hpp) $(wildcard $(KDIR)/include/cosmos/*.hpp) $(USER_LD) $(KDIR)/include/cosmos/userabi.hpp
 	@mkdir -p $$(dir $$@)
-	$(USER_CXX) $(USER_FLAGS) -T $(USER_LD) -o $$@ $(USER_CRT) $(wildcard userland/$(1)/*.cpp)
+	$(USER_CXX) $(USER_FLAGS) $(or $(USER_TABLES_$(1)),$(USER_TABLES)) $(USER_PLACE_$(1)) -T $(USER_LD) -o $$@ $(USER_CRT) $(wildcard userland/$(1)/*.cpp)
 endef
 $(foreach p,$(USER_PROGRAMS),$(eval $(call USER_PROGRAM,$(p))))
+
+MACH_FLAGS := -std=c++20 -O2 -Wall -Wextra -Wno-psabi -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-tree-loop-distribute-patterns -fno-threadsafe-statics \
+              -fno-asynchronous-unwind-tables -fcf-protection=none -fvisibility=hidden -fpie -I$(KDIR)/include -Iuserland
+MACH_SOURCES := $(wildcard userland/machhost/*) userland/pehost/precise.hpp $(wildcard $(KDIR)/include/cosmos/*.hpp)
+$(USER_DIR)/machhost.elf: $(MACH_SOURCES)
+	@mkdir -p $(dir $@)
+	$(USER_CXX) $(MACH_FLAGS) -static-pie -nostdlib -s -Wl,--build-id=none -Wl,-z,noexecstack -Wl,--no-dynamic-linker -o $@ userland/machhost/main.cpp -lgcc
+	@if readelf -SW $@ | grep -q init_array; then echo "machhost has start-up constructors, which nothing runs"; rm -f $@; exit 1; fi
+$(USER_DIR)/elfhost.elf: $(USER_DIR)/machhost.elf
 
 $(USER_DIR)/%.apx: $(USER_DIR)/%.elf $(APXPACK)
 	$(APXPACK) $< $@
 
-USER_APX := $(USER_PROGRAMS:%=$(USER_DIR)/%.apx)
-$(BUILD)/$(KDIR)/src/userland/apps.o: $(USER_APX) $(wildcard tools/pe-samples/bin/*.exe) $(wildcard tools/pe-samples/bin/*.dll)
+ELF_FLAGS := -std=c++20 -O2 -Wall -Wextra -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-asynchronous-unwind-tables -nostdlib -Wl,--build-id=none
+ELF_SAMPLES := $(USER_DIR)/linux.elf $(USER_DIR)/linuxpie.elf
+$(USER_DIR)/linux.elf: tools/elf-samples/linux.cpp
+	@mkdir -p $(dir $@)
+	$(USER_CXX) $(ELF_FLAGS) -static -no-pie -fno-pie -o $@ $<
+$(USER_DIR)/linuxpie.elf: tools/elf-samples/linux.cpp
+	@mkdir -p $(dir $@)
+	$(USER_CXX) $(ELF_FLAGS) -static-pie -fpie -o $@ $<
 
-.PHONY: userland
+CARGO ?= cargo
+RUST_TARGET := x86_64-unknown-linux-gnu
+RUST_SOURCES := $(wildcard rust/Cargo.* rust/*/Cargo.toml rust/*/build.rs rust/aphelion/program.ld rust/*/src/*.rs rust/*/src/bin/*.rs)
+RUST_OUT := $(BUILD)/rust/$(RUST_TARGET)/release
+$(RUST_OUT)/moons: $(RUST_SOURCES)
+	cd rust && RUSTFLAGS="-C relocation-model=static" CARGO_TARGET_DIR=$(abspath $(BUILD)/rust) $(CARGO) build --offline --locked --release --target $(RUST_TARGET)
+	@touch $@
+RUST_APX := $(addprefix $(USER_DIR)/,moons.apx chorus.apx hear.apx record.apx comet.apx bring.apx knock.apx offer.apx)
+$(RUST_APX): $(USER_DIR)/%.apx: $(RUST_OUT)/moons $(APXPACK)
+	@mkdir -p $(dir $@)
+	$(APXPACK) $(RUST_OUT)/$* $@
+$(BUILD)/rust/%.apx: $(RUST_OUT)/moons $(APXPACK)
+	$(APXPACK) $(RUST_OUT)/$* $@
+
+.PHONY: rust test-rust
+rust: $(RUST_APX) $(BUILD)/rust/tour.apx $(BUILD)/rust/helper.apx $(BUILD)/rust/heckler.apx $(BUILD)/rust/pest.apx
+test-rust:
+	cd rust && CARGO_TARGET_DIR=$(abspath $(BUILD)/rust-test) $(CARGO) test --offline --locked --lib
+
+USER_APX := $(USER_PROGRAMS:%=$(USER_DIR)/%.apx) $(RUST_APX)
+$(BUILD)/$(KDIR)/src/userland/apps.o: $(USER_APX) $(ELF_SAMPLES) $(wildcard tools/pe-samples/bin/*.exe) $(wildcard tools/pe-samples/bin/*.dll) $(wildcard tools/macho-samples/bin/*)
+
+.PHONY: run-pehost-host run-pehost-lib build-peinfo userland
 userland: $(USER_APX)
 
-.PHONY: test-iso run-test usb-image run-usb run-uefi-usb test-acpi test-mm test-sched test-console test-input test-lens-types test-userland test-pe test-pehost test-apxpack test-lens test-nebula test-helm test-usb test-usbstor all iso run run-smp run-headless run-uefi run-uefi-smp run-uefi-headless run-ahci run-uefi-ahci run-nvme run-uefi-nvme run-nodisk test-stellar bench-stellar crash-fuzz stellarfs peinfo clean distclean
+.PHONY: test-iso run-test usb-image run-usb run-uefi-usb test-acpi test-mm test-sched test-hda test-console test-ttyline test-input test-lens-types test-userland test-pe test-pehost test-apxpack test-elf test-elfhost test-macho test-machhost test-names test-lens test-nebula test-helm test-desk test-usb test-usbstor test-usbtree all iso run run-smp run-headless run-uefi run-uefi-smp run-uefi-headless run-ahci run-uefi-ahci run-nvme run-uefi-nvme run-nodisk test-stellar bench-stellar crash-fuzz stellarfs peinfo clean distclean
 
 all: $(KERNEL_ELF)
 
@@ -266,7 +312,7 @@ run-uefi-usb:
 run-nodisk: iso
 	qemu-system-x86_64 -M q35 -cpu max -m 256M -cdrom $(ISO) -serial stdio $(QEMU_EXIT)
 
-TEST_UNITS := stellar mm sched console input usb usbstor lens-types lens nebula helm acpi userland pe pehost apxpack
+TEST_UNITS := stellar mm sched console input hda usb usbstor usbtree ttyline lens-types lens nebula helm desk acpi userland pe pehost apxpack elf elfhost macho machhost names
 
 unit_inc_stellar  := -I$(KDIR)/include
 unit_src_stellar  := $(KDIR)/src/fs/stellar.cpp tools/stellar_host_test.cpp
@@ -276,10 +322,16 @@ unit_inc_console  := -Itools/hostshim -I$(KDIR)/include
 unit_src_console  := tools/console_host_test.cpp
 unit_inc_input    := -Itools/hostshim -I$(KDIR)/include
 unit_src_input    := tools/input_host_test.cpp
+unit_inc_hda      := -Itools/hostshim-std -I$(KDIR)/include
+unit_src_hda      := tools/hda_host_test.cpp
 unit_inc_usb      := -Itools/hostshim -I$(KDIR)/include
 unit_src_usb      := tools/usb_host_test.cpp
 unit_inc_usbstor  := -Itools/hostshim-usb -Itools/hostshim -I$(KDIR)/include
 unit_src_usbstor  := tools/usbstor_host_test.cpp
+unit_inc_usbtree  := -Itools/hostshim-usb -Itools/hostshim -I$(KDIR)/include
+unit_src_usbtree  := tools/usbtree_host_test.cpp
+unit_inc_ttyline  := -Itools/hostshim-std -I$(KDIR)/include
+unit_src_ttyline  := tools/ttyline_host_test.cpp
 unit_inc_sched    := -Itools/hostshim -I$(KDIR)/include
 unit_src_sched    := tools/sched_host_test.cpp
 unit_inc_acpi     := -I$(KDIR)/include
@@ -291,9 +343,20 @@ unit_src_userland := tools/userland_host_test.cpp
 unit_inc_pe       := -I$(KDIR)/include -Itools
 unit_src_pe       := tools/pe_host_test.cpp
 unit_inc_pehost   := -I$(KDIR)/include -Itools
-unit_src_pehost   := tools/pehost_host_test.cpp tools/pehost_lib_test.cpp
+PEHOST_TOWN        = tools/pehost_town.cpp $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/fs/lens_channel.cpp $(KDIR)/src/fs/lens_epoch.cpp
+unit_src_pehost    = tools/pehost_host_test.cpp tools/pehost_lib_test.cpp $(PEHOST_TOWN)
+unit_inc_elfhost  := -I$(KDIR)/include -Itools
+unit_src_elfhost   = $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/fs/lens_channel.cpp $(KDIR)/src/fs/lens_epoch.cpp tools/elfhost_lib_test.cpp
 unit_inc_apxpack  := -I$(KDIR)/include -Itools
 unit_src_apxpack  := tools/apxpack_host_test.cpp
+unit_inc_elf      := -I$(KDIR)/include -Itools
+unit_src_elf      := tools/elf_host_test.cpp
+unit_inc_names    := -Itools/hostshim-std -I$(KDIR)/include
+unit_src_names    := tools/names_host_test.cpp
+unit_inc_macho    := -Itools/hostshim-std -I$(KDIR)/include
+unit_src_macho    := tools/macho_host_test.cpp
+unit_inc_machhost := -I$(KDIR)/include -Iuserland
+unit_src_machhost := tools/machhost_lib_core.cpp
 
 FS_CORE_SRC := $(KDIR)/src/fs/stellar.cpp $(KDIR)/src/fs/nebula.cpp $(KDIR)/src/fs/realm_ram.cpp $(KDIR)/src/fs/realm_stellar.cpp
 LENS_SRC    := $(KDIR)/src/fs/lens.cpp $(KDIR)/src/fs/lens_ops.cpp
@@ -303,7 +366,9 @@ unit_src_nebula   := $(FS_CORE_SRC) $(KDIR)/src/fs/nebula_selftest.cpp tools/neb
 unit_inc_lens     := -I$(KDIR)/include
 unit_src_lens     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_epoch.cpp $(KDIR)/src/fs/lens_batch.cpp $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/fs/lens_channel.cpp $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/fs/realm_sys.cpp tools/lens_host_test.cpp
 unit_inc_helm     := -I$(KDIR)/include
-unit_src_helm     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/shell/helm_core.cpp $(KDIR)/src/shell/helm_builtin.cpp $(KDIR)/src/shell/helm_fs.cpp $(KDIR)/src/shell/helm_text.cpp $(KDIR)/src/shell/helm_rows.cpp $(KDIR)/src/fs/lens_stream.cpp tools/helm_host_test.cpp
+unit_src_helm     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/shell/helm_core.cpp $(KDIR)/src/shell/helm_builtin.cpp $(KDIR)/src/shell/helm_fs.cpp $(KDIR)/src/shell/helm_text.cpp $(KDIR)/src/shell/helm_rows.cpp $(KDIR)/src/shell/helm_words.cpp $(KDIR)/src/shell/helm_undo.cpp $(KDIR)/src/shell/helm_calc.cpp $(KDIR)/src/shell/helm_tour.cpp $(KDIR)/src/fs/lens_stream.cpp tools/helm_host_test.cpp
+unit_inc_desk     := -I$(KDIR)/include
+unit_src_desk     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/shell/helm_core.cpp $(KDIR)/src/shell/helm_builtin.cpp $(KDIR)/src/shell/helm_fs.cpp $(KDIR)/src/shell/helm_text.cpp $(KDIR)/src/shell/helm_rows.cpp $(KDIR)/src/shell/helm_words.cpp $(KDIR)/src/shell/helm_undo.cpp $(KDIR)/src/shell/helm_calc.cpp $(KDIR)/src/shell/helm_tour.cpp $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/console/cornea_font.cpp $(KDIR)/src/shell/desk_sky.cpp $(KDIR)/src/shell/desk_deeds.cpp $(KDIR)/src/shell/desk_mind.cpp $(KDIR)/src/shell/desk_page.cpp $(KDIR)/src/shell/desk_face.cpp $(KDIR)/src/shell/desk.cpp $(KDIR)/src/userland/moon_table.cpp $(KDIR)/src/userland/chorus_table.cpp $(KDIR)/src/userland/comet_table.cpp tools/desk_host_test.cpp
 
 .PHONY: unit-deps print-units
 print-units:
@@ -333,6 +398,11 @@ test-input:
 	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined $(unit_inc_input) $(unit_src_input) -o $(BUILD)/input_host_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/input_host_test
 
+test-hda:
+	@mkdir -p $(BUILD)
+	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined $(unit_inc_hda) $(unit_src_hda) -o $(BUILD)/hda_host_test
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/hda_host_test
+
 test-usb:
 	@mkdir -p $(BUILD)
 	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined $(unit_inc_usb) $(unit_src_usb) -o $(BUILD)/usb_host_test
@@ -343,9 +413,14 @@ test-usbstor:
 	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined $(unit_inc_usbstor) $(unit_src_usbstor) -o $(BUILD)/usbstor_host_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/usbstor_host_test
 
+test-usbtree:
+	@mkdir -p $(BUILD)
+	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined $(unit_inc_usbtree) $(unit_src_usbtree) -o $(BUILD)/usbtree_host_test
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/usbtree_host_test
+
 test-sched:
 	@mkdir -p $(BUILD)
-	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined $(unit_inc_sched) $(unit_src_sched) -o $(BUILD)/sched_host_test
+	g++ -std=c++20 -O1 -g -w -pthread -fsanitize=address,undefined $(unit_inc_sched) $(unit_src_sched) -o $(BUILD)/sched_host_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/sched_host_test
 
 test-userland:
@@ -358,31 +433,55 @@ test-pe:
 	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined $(unit_inc_pe) $(unit_src_pe) -o $(BUILD)/pe_host_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/pe_host_test
 
-test-pehost:
+run-pehost-host:
 	@mkdir -p $(BUILD)
-	g++ -std=c++20 -O1 -g -w -pthread -fsanitize=address,undefined -fno-sanitize-recover=undefined $(unit_inc_pehost) tools/pehost_host_test.cpp -o $(BUILD)/pehost_host_test
-	g++ -std=c++20 -O1 -g -w -pthread -fsanitize=address,undefined -fno-sanitize-recover=undefined $(unit_inc_pehost) tools/pehost_lib_test.cpp -o $(BUILD)/pehost_lib_test
+	g++ -std=c++20 -O1 -g -w -pthread -fsanitize=address,undefined -fno-sanitize-recover=undefined $(unit_inc_pehost) tools/pehost_host_test.cpp $(PEHOST_TOWN) -o $(BUILD)/pehost_host_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/pehost_host_test
+
+run-pehost-lib:
+	@mkdir -p $(BUILD)
+	g++ -std=c++20 -O1 -g -w -pthread -fsanitize=address,undefined -fno-sanitize-recover=undefined $(unit_inc_pehost) tools/pehost_lib_test.cpp -o $(BUILD)/pehost_lib_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/pehost_lib_test
+
+build-peinfo:
+	@mkdir -p $(BUILD)
 	g++ -std=c++20 -O2 -w -I$(KDIR)/include tools/peinfo.cpp -o $(BUILD)/peinfo
+
+test-pehost:
+	$(MAKE) --no-print-directory -j3 --output-sync=target run-pehost-host run-pehost-lib build-peinfo
 	$(BUILD)/pehost_host_test --list-supported | LC_ALL=C sort > $(BUILD)/pe-supported.txt
 	cmp $(BUILD)/pe-supported.txt docs/pe-supported.txt || { echo "docs/pe-supported.txt is stale: run make pe-supported"; exit 1; }
-	$(BUILD)/peinfo --coverage --supported docs/pe-supported.txt $(filter-out %/gaps.exe,$(wildcard tools/pe-samples/bin/*.exe))
+	$(BUILD)/peinfo --coverage --supported docs/pe-supported.txt $(filter-out %/gaps.exe %/stdcxx.exe,$(wildcard tools/pe-samples/bin/*.exe))
 	@$(BUILD)/peinfo --coverage --supported docs/pe-supported.txt tools/pe-samples/bin/gaps.exe tools/pe-samples/bin/stdio.exe > $(BUILD)/pe-gaps.txt; test $$? -eq 1 && \
-	grep -q '^ *1  msvcrt.dll!fopen$$' $(BUILD)/pe-gaps.txt && grep -q '^ *1  msvcrt.dll!qsort$$' $(BUILD)/pe-gaps.txt && grep -q '^ *1  msvcrt.dll!strtol$$' $(BUILD)/pe-gaps.txt && \
+	grep -q '^ *1  msvcrt.dll!_popen$$' $(BUILD)/pe-gaps.txt && grep -q '^ *1  msvcrt.dll!_spawnl$$' $(BUILD)/pe-gaps.txt && \
 	grep -q '1 can run, 1 blocked' $(BUILD)/pe-gaps.txt && \
 	grep '^ *[0-9][0-9]*  ' $(BUILD)/pe-gaps.txt | sed 's/^ *[0-9]*  //' | LC_ALL=C sort > $(BUILD)/pe-gaps-peinfo.txt && \
 	$(BUILD)/pehost_host_test --run tools/pe-samples/bin/gaps.exe 2>&1 | sed -n 's/^\[pehost\] missing import //p' | LC_ALL=C sort > $(BUILD)/pe-gaps-host.txt && \
-	cmp $(BUILD)/pe-gaps-peinfo.txt $(BUILD)/pe-gaps-host.txt && echo "coverage report: a program needing fopen, qsort, strtol and time is reported with exactly those gaps" || { echo "the coverage report for gaps.exe is wrong"; cat $(BUILD)/pe-gaps.txt; exit 1; }
+	cmp $(BUILD)/pe-gaps-peinfo.txt $(BUILD)/pe-gaps-host.txt && echo "coverage report: a program needing _popen and _spawnl is reported with exactly those gaps" || { echo "the coverage report for gaps.exe is wrong"; cat $(BUILD)/pe-gaps.txt; exit 1; }
 	@rm -rf $(BUILD)/pehost-work && mkdir -p $(BUILD)/pehost-work && $(BUILD)/pehost_host_test --run tools/pe-samples/bin/sysio.exe --dlls tools/pe-samples/bin --work $(BUILD)/pehost-work > $(BUILD)/pe-sysio.txt 2>&1; grep -q 'sysio done failures=0' $(BUILD)/pe-sysio.txt && grep -q 'exit status 6' $(BUILD)/pe-sysio.txt && \
 	echo "sysio.exe: a program using the clock, file and search calls runs under the host harness and passes its own checks" || { echo "sysio.exe failed under the host harness"; cat $(BUILD)/pe-sysio.txt; exit 1; }
 	@$(BUILD)/pehost_host_test --run tools/pe-samples/bin/argv.exe --dlls tools/pe-samples/bin 'argv.exe x "a \"q\" b" "" back\' --env 'GREETING=hi there' --env SHELL=helm --stdin 'ab' > $(BUILD)/pe-argv.txt 2>&1; \
-	printf 'argc=5\nargv[0]=<argv.exe>\nargv[1]=<x>\nargv[2]=<a "q" b>\nargv[3]=<>\nargv[4]=<back\\>\ncmdline=<argv.exe x "a \\"q\\" b" "" back\\>\nmodule=<pe.exe>\nGREETING=<hi there>\nSHELL=<helm>\nstdin 2 bytes\nab[host] exit status 5 (0x5)\n' | cmp - $(BUILD)/pe-argv.txt && \
+	printf 'argc=5\nargv[0]=<argv.exe>\nargv[1]=<x>\nargv[2]=<a "q" b>\nargv[3]=<>\nargv[4]=<back\\>\ncmdline=<argv.exe x "a \\"q\\" b" "" back\\>\nmodule=<A:\\pe.exe>\nGREETING=<hi there>\nSHELL=<helm>\nstdin 2 bytes\nab[host] exit status 5 (0x5)\n' | cmp - $(BUILD)/pe-argv.txt && \
 	echo "argv.exe: arguments, environment and standard input reach a program under the host harness exactly as given" || { echo "argv.exe failed under the host harness"; cat $(BUILD)/pe-argv.txt; exit 1; }
 	@rm -rf $(BUILD)/pehost-work && mkdir -p $(BUILD)/pehost-work && $(BUILD)/pehost_host_test --run tools/pe-samples/bin/files.exe --dlls tools/pe-samples/bin --work $(BUILD)/pehost-work > $(BUILD)/pe-files.txt 2>&1; grep -q 'files done failures=0' $(BUILD)/pe-files.txt && grep -q 'exit status 4' $(BUILD)/pe-files.txt && test -z "$$(ls -A $(BUILD)/pehost-work)" && \
 	echo "files.exe: a program that makes, writes, lists, moves, copies and deletes files in subdirectories runs under the host harness against a real directory, and leaves it empty" || { echo "files.exe failed under the host harness"; cat $(BUILD)/pe-files.txt; exit 1; }
 	@$(BUILD)/pehost_host_test --run tools/pe-samples/bin/threads.exe --dlls tools/pe-samples/bin > $(BUILD)/pe-threads.txt 2>&1; grep -q 'threads done failures=0' $(BUILD)/pe-threads.txt && grep -q 'exit status 0' $(BUILD)/pe-threads.txt && \
 	echo "threads.exe: a program with threads, events, mutexes, semaphores, SRW locks and thread-local storage runs under the host harness and passes its own checks" || { echo "threads.exe failed under the host harness"; cat $(BUILD)/pe-threads.txt; exit 1; }
+	@mkdir -p $(BUILD)/pe-song-work && $(BUILD)/pehost_host_test --run tools/pe-samples/bin/song.exe --work $(BUILD)/pe-song-work --sound $(BUILD)/pe-song.raw > $(BUILD)/pe-song.txt 2>&1; grep -q 'song done failures=0' $(BUILD)/pe-song.txt && grep -q 'exit status 0' $(BUILD)/pe-song.txt && test -z "$$(ls -A $(BUILD)/pe-song-work)" && test "$$(head -c 115200 $(BUILD)/pe-song.raw | cksum)" = "2137153876 115200" && \
+	{ $(BUILD)/pehost_host_test --run tools/pe-samples/bin/song.exe --work $(BUILD)/pe-song-work > $(BUILD)/pe-mute.txt 2>&1; grep -q 'song without a speaker failures=0' $(BUILD)/pe-mute.txt && grep -q 'exit status 3' $(BUILD)/pe-mute.txt; } && \
+	echo "song.exe: a program that plays pieces, loops, files and tones hears of each of them in time, loses no sample, and copes without a speaker" || { echo "song.exe failed under the host harness"; cat $(BUILD)/pe-song.txt; exit 1; }
+	@$(BUILD)/pehost_host_test --run tools/pe-samples/bin/net.exe 'net.exe home' > $(BUILD)/pe-net.txt 2>&1; grep -q 'net: home [0-9]* checks, 0 failed' $(BUILD)/pe-net.txt && grep -q 'exit status 0' $(BUILD)/pe-net.txt && \
+	echo "net.exe: a program with sockets, select, polling, network events, completion ports and names passes its own checks against the kernel's own streams" || { echo "net.exe failed under the host harness"; cat $(BUILD)/pe-net.txt; exit 1; }
+	@$(BUILD)/pehost_host_test --run tools/pe-samples/bin/except.exe > $(BUILD)/pe-except.txt 2>&1; grep -q 'except done failures=0' $(BUILD)/pe-except.txt && grep -q 'signal handler ran' $(BUILD)/pe-except.txt && grep -q 'exit status 12' $(BUILD)/pe-except.txt && \
+	echo "except.exe: structured and C++ exceptions of the Microsoft ABI, hardware faults, longjmp and handlers pass under the host harness" || { echo "except.exe failed under the host harness"; cat $(BUILD)/pe-except.txt; exit 1; }
+	@$(BUILD)/pehost_host_test --run tools/pe-samples/bin/gnucxx.exe > $(BUILD)/pe-gnucxx.txt 2>&1; grep -q 'gnucxx done failures=0' $(BUILD)/pe-gnucxx.txt && grep -q 'gnucxx filter c0000005' $(BUILD)/pe-gnucxx.txt && grep -q '0xc0000005' $(BUILD)/pe-gnucxx.txt && \
+	echo "gnucxx.exe: a C++ program built by MinGW, with its own runtime inside, throws and catches under the host harness" || { echo "gnucxx.exe failed under the host harness"; cat $(BUILD)/pe-gnucxx.txt; exit 1; }
+	@mkdir -p $(BUILD)/pe-memory-work && test -z "$$(ls -A $(BUILD)/pe-memory-work)" || { echo "$(BUILD)/pe-memory-work is not empty, so memory.exe cannot be judged by what it leaves there"; exit 1; }
+	@$(BUILD)/pehost_host_test --run tools/pe-samples/bin/memory.exe --dlls tools/pe-samples/bin --work $(BUILD)/pe-memory-work > $(BUILD)/pe-memory.txt 2>&1; grep -q 'memory done failures=0' $(BUILD)/pe-memory.txt && grep -q 'exit status 14' $(BUILD)/pe-memory.txt && test -z "$$(ls -A $(BUILD)/pe-memory-work)" && \
+	echo "memory.exe: a program that reserves memory, maps files, writes code and runs it, imports data from a DLL and delay-loads another passes under the host harness" || { echo "memory.exe failed under the host harness"; cat $(BUILD)/pe-memory.txt; exit 1; }
+	@mkdir -p $(BUILD)/pe-procs-work && test -z "$$(ls -A $(BUILD)/pe-procs-work)" || { echo "$(BUILD)/pe-procs-work is not empty, so procs.exe cannot be judged by what it leaves there"; exit 1; }
+	@$(BUILD)/pehost_host_test --run tools/pe-samples/bin/procs.exe procs.exe --dlls tools/pe-samples/bin --work $(BUILD)/pe-procs-work > $(BUILD)/pe-procs.txt 2>&1; grep -q 'procs done failures=0' $(BUILD)/pe-procs.txt && grep -q 'exit status 21' $(BUILD)/pe-procs.txt && test -z "$$(ls -A $(BUILD)/pe-procs-work)" && \
+	echo "procs.exe: a program that starts children, talks to them through pipes and named pipes and collects their output through a completion port passes under the host harness" || { echo "procs.exe failed under the host harness"; cat $(BUILD)/pe-procs.txt; exit 1; }
 	@mkdir -p $(BUILD)/pe-alone && cp tools/pe-samples/bin/dyn.exe $(BUILD)/pe-alone/ && rm -f $(BUILD)/pe-alone/*.dll; \
 	$(BUILD)/peinfo --coverage --supported docs/pe-supported.txt $(BUILD)/pe-alone/dyn.exe > $(BUILD)/pe-alone.txt; test $$? -eq 1 && grep -q 'dllchain.dll!add3' $(BUILD)/pe-alone.txt && \
 	echo "coverage report: a program whose DLL is not beside it is reported as missing that DLL's imports" || { echo "the coverage report for a program without its DLL is wrong"; cat $(BUILD)/pe-alone.txt; exit 1; }
@@ -390,13 +489,47 @@ test-pehost:
 .PHONY: pe-supported
 pe-supported:
 	@mkdir -p $(BUILD)
-	g++ -std=c++20 -O1 -w $(unit_inc_pehost) tools/pehost_host_test.cpp -o $(BUILD)/pehost_list
+	g++ -std=c++20 -O1 -w $(unit_inc_pehost) tools/pehost_host_test.cpp $(PEHOST_TOWN) -o $(BUILD)/pehost_list
 	$(BUILD)/pehost_list --list-supported | LC_ALL=C sort > docs/pe-supported.txt
 
 test-apxpack: $(USER_DIR)/hello.elf
 	@mkdir -p $(BUILD)
 	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined $(unit_inc_apxpack) $(unit_src_apxpack) -o $(BUILD)/apxpack_host_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/apxpack_host_test $(USER_DIR)/hello.elf
+
+test-elf: $(USER_DIR)/hello.elf
+	@mkdir -p $(BUILD)
+	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined $(unit_inc_elf) $(unit_src_elf) -o $(BUILD)/elf_host_test
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/elf_host_test $(USER_DIR)/hello.elf
+
+test-macho:
+	@mkdir -p $(BUILD)
+	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined $(unit_inc_macho) $(unit_src_macho) -o $(BUILD)/macho_host_test
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/macho_host_test $(wildcard tools/macho-samples/bin/*)
+
+test-names:
+	@mkdir -p $(BUILD)
+	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined $(unit_inc_names) $(unit_src_names) -lresolv -o $(BUILD)/names_host_test
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/names_host_test
+
+test-machhost: $(USER_DIR)/machhost.elf
+	@mkdir -p $(BUILD)
+	@rm -rf $(BUILD)/machhost-work && mkdir $(BUILD)/machhost-work
+	$(USER_CXX) $(MACH_FLAGS) -c $(unit_src_machhost) -o $(BUILD)/machhost_lib_core.o
+	g++ -std=c++20 -O1 -g -w tools/machhost_lib_test.cpp $(BUILD)/machhost_lib_core.o -o $(BUILD)/machhost_lib_test
+	$(BUILD)/machhost_lib_test $(CURDIR)/$(BUILD)/machhost-work
+	sh tools/machhost-samples.sh $(USER_DIR)/machhost.elf
+
+test-elfhost: $(USER_DIR)/machhost.elf
+	@mkdir -p $(BUILD)
+	@rm -rf $(BUILD)/elfhost-work && mkdir $(BUILD)/elfhost-work
+	g++ -std=c++20 -O1 -g -w -pthread -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-sanitize=alignment $(unit_inc_elfhost) $(unit_src_elfhost) -o $(BUILD)/elfhost_lib_test
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/elfhost_lib_test $(CURDIR)/$(BUILD)/elfhost-work
+
+test-ttyline:
+	@mkdir -p $(BUILD)
+	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined $(unit_inc_ttyline) $(unit_src_ttyline) -o $(BUILD)/ttyline_host_test
+	$(BUILD)/ttyline_host_test
 
 test-acpi:
 	@mkdir -p $(BUILD)
@@ -422,6 +555,11 @@ test-helm:
 	@mkdir -p $(BUILD)
 	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize=alignment $(unit_inc_helm) $(unit_src_helm) -o $(BUILD)/helm_host_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/helm_host_test
+
+test-desk:
+	@mkdir -p $(BUILD)
+	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize=alignment $(unit_inc_desk) $(unit_src_desk) -o $(BUILD)/desk_host_test
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/desk_host_test
 
 test-stellar-thread:
 	@mkdir -p $(BUILD)

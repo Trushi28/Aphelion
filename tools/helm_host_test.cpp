@@ -37,15 +37,17 @@ bool present() { return true; }
 
 namespace orbital {
 void yield() { sched_yield(); }
-void yield_contended() { sched_yield(); }
-u64 self_token() { static thread_local char tag; return reinterpret_cast<u64>(&tag); }
-bool WaitQueue::wait_until_for(bool (*)(void*), void*, u64) { return false; }
+void mutex_wait(const u64*, u64) { sched_yield(); }
+void mutex_wake(const u64*) {}
+u64 self_token() { static thread_local u64 tag; return reinterpret_cast<u64>(&tag); }
+bool WaitQueue::wait_until_for(bool (*)(void*), void*, u64, const void*) { return false; }
 u32 WaitQueue::wake_all() { return 0; }
 }
 
 namespace universe {
 u64 alloc(int order) { return reinterpret_cast<u64>(aligned_alloc(4096, PAGE_SIZE << order)); }
-void free(u64, int) {}
+void free(u64 at, int) { ::free(reinterpret_cast<void*>(at)); }
+u64 total_bytes() { return 64ull << 20; }
 }
 
 namespace kheap {
@@ -282,7 +284,7 @@ static void test_shell() {
     CHECK(out_has("etch f", "nothing to write") && g_status == 1, "etch without input");
     CHECK(out_has("say x | etch nodir/f", "cannot write nodir/f: not found") && g_status == 1, "etch into a missing directory");
     CHECK(out_has("say x | etch sys:/version", "read-only realm"), "etch into a read-only realm");
-    CHECK(out_has("say x | etch", "usage: etch") && g_status == 2, "etch needs a file");
+    CHECK(out_has("say x | etch", "usage: write") && g_status == 2, "etch needs a file");
     CHECK(out_has("say x | etch append: maybe f", "yes or no") && g_status == 2, "bad yes/no value");
 
     CHECK(out_is("say \"caf\\u{e9} \\u{20B9}\" | etch \"caf\xC3\xA9 \xE2\x82\xB9.txt\"; beacon caf\xC3\xA9\\ \xE2\x82\xB9.txt", "caf\xC3\xA9 \xE2\x82\xB9\n"), "unicode file name end to end");
@@ -323,7 +325,7 @@ static void test_shell() {
     CHECK(out_has("fade nothing-here", "not found") && g_status == 1, "fade of nothing");
     CHECK(out_has("fade tree: yes /", "not allowed"), "fading the root is refused");
     CHECK(out_has("fade tree: yes ram:/", "not allowed"), "fading a realm root is refused");
-    CHECK(out_has("fade -r x", "cannot fade -r"), "dash words are plain paths");
+    CHECK(out_has("fade -r x", "cannot delete -r"), "dash words are plain paths");
 
     CHECK(out_is("say data | etch src; twin src dst; beacon dst", "data\n"), "twin");
     CHECK(out_has("twin src dst", "already exists; add replace: yes"), "twin refuses to overwrite");
@@ -342,7 +344,7 @@ static void test_shell() {
     CHECK(out_is("drift dst box; beacon box/dst", "new\n"), "drift into directory");
     CHECK(out_is("drift box renamed; beacon renamed/dst", "new\n"), "drift a directory");
     CHECK(out_has("drift renamed renamed/inside", "not supported"), "drift a directory into itself");
-    CHECK(out_has("twin onlyone", "usage: twin") && g_status == 2, "usage error status");
+    CHECK(out_has("twin onlyone", "usage: copy") && g_status == 2, "usage error status");
 
     CHECK(out_has("probe a.txt", "writable"), "probe file");
     CHECK(out_has("probe renamed", "dir"), "probe directory");
@@ -374,7 +376,7 @@ static void test_shell() {
     CHECK(out_has("seek zzz lines", "0 rows") && g_status == 1, "seek with no match");
     CHECK(out_is("say \"caf\\u{e9}\" | seek \"\\u{e9}\" | pick text", "caf\xC3\xA9\n"), "seek a Unicode needle");
     CHECK(out_is("say one | etch other.txt; seek o lines other.txt | pick file | distinct", "lines\nother.txt\n"), "several files add a file column");
-    CHECK(out_has("seek", "usage: seek") && g_status == 2, "seek needs text");
+    CHECK(out_has("seek", "usage: find") && g_status == 2, "seek needs text");
     CHECK(out_has("tally lines | etch c.out; beacon c.out", "19"), "tally a file");
     CHECK(out_is("say \"\\u{20B9}\\u{20B9}\" | tally | etch c.out; beacon c.out", "lines  words  chars  bytes\n    1      1      3      7\n"), "tally text counts characters and bytes");
     CHECK(out_is("say \"10\\n9\\n100\\n-5\" | order number: yes", "-5\n9\n10\n100\n"), "order number: yes");
@@ -391,7 +393,7 @@ static void test_shell() {
     CHECK(out_has("say \"launch loop.hm\" | etch loop.hm; launch loop.hm", "nested too deeply"), "script recursion is bounded");
 
     CHECK(out_has("help", "files and realms"), "help lists tables");
-    CHECK(out_has("help chart", "chart [path]  depth: N"), "help for one command");
+    CHECK(out_has("help chart", "list [path]  depth: N"), "help for one command");
     CHECK(out_has("help syntax", "options") && contains(g_out, "=>") && contains(g_out, "@name"), "help syntax");
     CHECK(out_has("help nosuch", "no such command") && g_status == 1, "help for nothing");
     CHECK(out_has("chart dpth: 2", "does not take the option dpth:") && contains(g_out, "depth: only:") && g_status == 1, "unknown option names the valid ones");
@@ -745,7 +747,7 @@ static int fake_program(helm::Shell&, helm::Io& io, u32 argc, char** argv) {
 static const helm::Command FAKE_PROGRAM = { "program", "name [arguments...]", "a stand-in program", &fake_program };
 
 static char g_last_resolved[64];
-static const helm::Command* fake_resolver(const char* name) {
+static const helm::Command* fake_resolver(helm::Shell&, const char* name) {
     u32 n = 0;
     while (name[n] && n + 1 < sizeof(g_last_resolved)) {
         g_last_resolved[n] = name[n];
@@ -773,6 +775,408 @@ static void test_programs() {
     CHECK(out_is("tool one", "  unknown command: tool\n  try help\n") && g_status == 127, "removing the resolver makes program names unknown again");
 }
 
+static unsigned long long g_seed = 0x9E3779B97F4A7C15ull;
+static u32 rnd(u32 n) {
+    g_seed ^= g_seed << 13;
+    g_seed ^= g_seed >> 7;
+    g_seed ^= g_seed << 17;
+    return static_cast<u32>((g_seed >> 11) % n);
+}
+
+static bool ok_line(const char* line) {
+    const char* got = sh(line);
+    if (g_status == 0) return true;
+    printf("   '%s' gave %d: %s\n", line, g_status, got);
+    return false;
+}
+
+static void test_blocks() {
+    printf("-- blocks, taught words and the last result\n");
+    static helm::parse::Parsed p;
+    using helm::parse::Error;
+    CHECK(helm::parse::parse("each { say a ; { b | c } => d }", p) == Error::Ok && p.pipe_count == 1 && p.word_count == 2, "a block is one word");
+    CHECK(p.words[1].block && p.words[1].quoted && same(p.text(p.words[1]), "say a ; { b | c } => d"), "the block keeps its text, inner blocks included, without outer spaces");
+    CHECK(helm::parse::parse("a { b", p) == Error::OpenBlock, "an open block is its own error");
+    CHECK(helm::parse::parse("a {", p) == Error::OpenBlock && helm::parse::parse("a { b # }", p) == Error::OpenBlock, "a comment hides the closing brace");
+    CHECK(helm::parse::parse("a { say '}' \" } \" \\} }", p) == Error::Ok && p.word_count == 2, "braces inside quotes do not close a block");
+    CHECK(helm::parse::parse("a { b { c }} d", p) == Error::Ok && p.word_count == 3 && same(p.text(p.words[1]), "b { c }"), "two closing braces may touch");
+    CHECK(helm::parse::parse("say {a} a{ }b {}", p) == Error::Ok && p.word_count == 5 && !p.words[1].block && !p.words[2].block && !p.words[4].block, "a brace glued to text stays text");
+
+    sh("go ram:/ ; delete tree: yes missing: yes blk ; plant blk ; go blk");
+    CHECK(out_is("{ say one ; say two } | count", " lines  words  chars  bytes\n     2      2      8      8\n1 row\n"), "a block's whole output goes down one pipe");
+    CHECK(out_is("say in | { read }", "in\n"), "what is piped into a block reaches its first command");
+    CHECK(out_is("repeat 3 { say @it }", "1\n2\n3\n"), "repeat counts its rounds");
+    CHECK(out_is("repeat 0 { say @it }", "") && g_status == 0, "repeat 0 does nothing");
+    CHECK(out_is("repeat 2 { repeat 2 { say @it } ; say outer @it }", "1\n2\nouter 1\n1\n2\nouter 2\n"), "an inner loop hides @it and gives it back");
+    CHECK(out_has("repeat 3 { say @it ; fail }", "stopped at round 1") && g_status == 1, "a loop stops at the first failure");
+    CHECK(out_is("repeat 3 keep: yes { say @it ; fail }", "1\n2\n3\n") && g_status == 1, "keep: yes carries on and still reports the failure");
+    CHECK(out_has("repeat x { ok }", "usage: repeat") && out_has("each { ok }", "nothing to go through") && out_has("say a | each { }", "empty"), "loops explain what they need");
+    CHECK(ok_line("say aa | write a.txt ; say bbbb | write b.txt ; plant dir"), "make a few files");
+    CHECK(out_is("list | order name | each { say @name @kind }", "a.txt file\nb.txt file\ndir dir\n"), "each sees the columns by name");
+    CHECK(out_is("list | where kind = file | each { say @it }", "ram:/blk/a.txt\nram:/blk/b.txt\n"), "@it is the full path of a listed file");
+    CHECK(out_has("list ram:/blk | where kind = file | each { read @it } | count | pick lines", "2"), "each can feed the next stage");
+    CHECK(out_is("say x y | each { say got @it }", "got x y\n"), "lines of text are rows too");
+    CHECK(out_is("list | where kind = file | each { say @it | each { say in @it } }", "in ram:/blk/a.txt\nin ram:/blk/b.txt\n"), "each inside each");
+
+    sh("list | where kind = file | order name");
+    CHECK(out_is("say @1", "ram:/blk/a.txt\n"), "@1 is the first row of the last table");
+    sh("list | where kind = file | order name");
+    CHECK(out_is("go ram:/ ; read @2", "bbbb\n"), "@2 still means the same file after moving elsewhere");
+    sh("list blk | where kind = file | order name");
+    CHECK(out_is("say @{2.name} @{2.kind}", "b.txt file\n"), "@{row.column} is one cell");
+    sh("list blk | where kind = file | order name");
+    CHECK(out_has("say @9", "no row") && g_status != 0, "a row that is not there is refused");
+    CHECK(out_has("say @{1.nope}", "no column") && out_has("say @0", "no row"), "so are a missing column and row 0");
+    CHECK(out_has("delete @99999999999999999999", "no row"), "a huge row number does not wrap");
+    sh("go ram:/blk ; list | where kind = file | order name");
+    CHECK(ok_line("delete @1 @2") && out_is("list | where kind = file | pick name", ""), "rows can be deleted by number");
+    CHECK(ok_line("undo") && out_is("list | where kind = file | order name | pick name", "a.txt\nb.txt\n"), "and brought back together");
+    sh("list | where kind = file | order name | pick size name");
+    CHECK(out_is("read @{1.name}", "aa\n"), "picked columns keep their names");
+    sh("list | where kind = file | order name | pick size name");
+    CHECK(out_is("say @1", "ram:/blk/a.txt\n"), "a picked name still leads to the file");
+    CHECK(out_is("say hello there ; that", "hello there\nhello there\n"), "that repeats text");
+    CHECK(out_is("= 6 * 7 ; say @that", "42\n42\n"), "@that is the first line of the last result");
+    CHECK(out_is("list | where kind = file | order name | pick name ; that | count", "a.txt\nb.txt\n rows\n    2\n1 row\n"), "that repeats rows as rows");
+    CHECK(out_is("say keep ; plant quiet ; that", "keep\nkeep\n"), "a silent command leaves the last result alone");
+    sh("repeat 200000 { say 0123456789 }");
+    CHECK(out_has("that", "not kept"), "a result over the limit is reported, not cut");
+
+    CHECK(ok_line("teach greet who { say hello @who }") && out_is("greet world", "hello world\n"), "a taught word takes its needs by name");
+    CHECK(out_is("greet 'a  ; b @x'", "hello a  ; b @x\n"), "a need is never read as shell text again");
+    CHECK(out_has("greet", "usage: greet who") && g_status == 2 && out_has("greet a b", "usage: greet who"), "the number of needs is checked");
+    CHECK(ok_line("teach big { where size > 2B | order size down: yes }") && out_is("list | big | pick name", "b.txt\na.txt\n"), "rows pass through a taught word as rows");
+    CHECK(out_is("say abc | { count } | pick bytes", " bytes\n     4\n1 row\n"), "a block hands rows on as rows");
+    CHECK(out_is("teach twice x { greet @x ; greet @x } ; twice you", "hello you\nhello you\n"), "taught words can use each other, each with its own needs");
+    CHECK(ok_line("teach loop { loop }") && out_has("loop", "nested too deeply") && g_status != 0, "a word that calls itself is stopped");
+    CHECK(out_has("teach list { ok }", "already a command") && out_has("teach chart { ok }", "already a command") && out_has("teach Bad { ok }", "small letter"), "a word cannot replace a command");
+    CHECK(out_has("teach x it { ok }", "need is a plain name") && out_has("teach x a a { ok }", "same name") && out_has("teach x { a | }", "missing command"), "bad needs and bad blocks are refused");
+    CHECK(out_has("teach | pick word", "greet") && out_has("help greet", "taught"), "taught words are listed");
+    CHECK(ok_line("teach greet who { say bye @who }") && out_is("greet you", "bye you\n"), "teaching again replaces the word");
+    CHECK(out_has("read disk:/helm/words", "teach greet who { say bye @who }"), "words are kept on the disk");
+    CHECK(ok_line("forget loop twice big") && out_has("forget loop", "no such") && !contains(sh("read disk:/helm/words"), "loop"), "forgotten words leave the disk too");
+    {
+        static helm::Shell again;
+        helm::init(again, helm::Sink{&sink_write, nullptr}, false, 40, "ram");
+        helm::words::load(again);
+        g_out_len = 0;
+        CHECK(helm::run_line(again, "greet back") == 0 && same(g_out, "bye back\n"), "a new shell knows the kept words");
+        helm::shutdown(again);
+    }
+    sh("say 'delete tree: yes ram:/blk' | write disk:/helm/words ; say 'teach zzq { ok } ; delete tree: yes ram:/blk' | write append: yes disk:/helm/words ; say 'teach fine { say fine }' | write append: yes disk:/helm/words");
+    {
+        static helm::Shell again;
+        helm::init(again, helm::Sink{&sink_write, nullptr}, false, 40, "ram");
+        helm::words::load(again);
+        g_out_len = 0;
+        g_out[0] = 0;
+        CHECK(helm::run_line(again, "fine") == 0 && same(g_out, "fine\n") && helm::run_line(again, "zzq") == 127, "only single teach lines are read from the file");
+        helm::shutdown(again);
+    }
+    CHECK(out_has("list ram:/ | pick name", "blk"), "nothing else in that file is run");
+
+    CHECK(out_is("teach outer { say mid | each { inner @it } } ; teach inner x { say < @x > } ; outer", "< mid >\n"), "blocks, loops and words nest");
+    CHECK(ok_line("say 'repeat 2 {' | write s ; say '  say a # not }' | write append: yes s ; say \"  say '}'\" | write append: yes s ; say '}' | write append: yes s ; say 'say end' | write append: yes s"), "write a script with a block over several lines");
+    CHECK(out_is("script s", "a\n}\na\n}\nend\n"), "a script block may span lines, with comments");
+    CHECK(out_is("script s | count | pick lines", " lines\n     5\n1 row\n"), "a script's output can be piped");
+    CHECK(ok_line("say 'say a {' | write open") && out_has("script open", "no matching }"), "an unclosed block in a script is reported");
+    CHECK(out_is("teach m { repeat 1 { repeat 1 { repeat 1 { say deep } } } } ; m", "deep\n"), "four levels are fine");
+    sh("forget m outer inner fine greet");
+}
+
+static void test_places() {
+    printf("-- names on their own, guesses and styles\n");
+    sh("go ram:/ ; delete tree: yes missing: yes pl ; plant pl/in parents: yes ; say text | write pl/file");
+    CHECK(out_is("pl ; here", "ram:/pl\n"), "a folder on its own is entered");
+    CHECK(out_is("file", "text\n") && out_is("ram:/pl/file | count | pick words", " words\n     1\n1 row\n"), "a file on its own is shown and can be piped");
+    CHECK(out_is(".. ; here", "ram:/\n") && ok_line("back"), ".. goes up");
+    CHECK(out_has("file extra", "takes no arguments") && g_status == 2, "a file on its own takes no arguments");
+    CHECK(out_is("lst", "  unknown command: lst\n  did you mean list?\n") && g_status == 127, "a slip gets a guess");
+    CHECK(out_has("raed x", "did you mean read") && out_has("ls", "did you mean list") && out_has("rm x", "did you mean delete"), "swapped letters and habits from other shells are recognised");
+    CHECK(out_has("zzqx", "try help") && out_has("x", "try help"), "no guess is better than a wild one");
+    CHECK(out_has("find fil", "file") && out_has("find *le | pick name", "file") && !contains(sh("find *le"), " in"), "find looks for names when there is nothing to search");
+    CHECK(out_has("find ex .", "ram:/pl/file") && g_status == 0 && out_is("find ex . | pick file", "ram:/pl/file\n"), "find searches the files of a folder");
+    CHECK(out_is("find ext *le | pick text", "text\n"), "file names after the text are still expanded");
+    CHECK(sh("find nothing-like-this") && g_status == 1, "find fails when nothing matches");
+    helm::Style st[64];
+    auto style = [&](const char* line, const char* want) {
+        u32 n = cstr::length(line);
+        helm::style_line(*g_sh, line, n, st);
+        static const char code[] = "-CUOTVLB#";
+        char got[65];
+        for (u32 i = 0; i < n; ++i) got[i] = code[static_cast<u32>(st[i])];
+        got[n] = 0;
+        if (same(got, want)) return true;
+        printf("   '%s'\n     got  %s\n     want %s\n", line, got, want);
+        return false;
+    };
+    CHECK(style("list depth: 3 | nope @1", "CCCC-OOOOOO---L-UUUU-VV"), "commands, options, links and values are told apart");
+    CHECK(style("each { say 'a' } # x", "CCCC-B-CCC-TTT-B-###"), "so are blocks, quotes and comments");
+    CHECK(style("say '", "CCC-T") && style("say \"a\\", "CCC-TTT") && style("say @{", "CCC-VV") && style("say \\", "CCC--"), "unfinished input is styled without reading past it");
+    CHECK(style("file ; =1+2 ; say depth:", "CCCC-L-C----L-CCC-------") || style("file ; =1+2 ; say depth:", "CCCC-L-C---" "-L-CCC-------"), "files and sums count as commands; only declared options are options");
+}
+
+struct Tree {
+    char* text;
+    u32 len;
+    u32 cap;
+};
+
+static void tree_add(Tree& t, const char* s, u32 n) {
+    while (t.len + n + 1 > t.cap) {
+        t.cap = t.cap ? t.cap * 2 : 4096;
+        char* bigger = static_cast<char*>(malloc(t.cap));
+        if (t.len) mem::copy(bigger, t.text, t.len);
+        free(t.text);
+        t.text = bigger;
+    }
+    mem::copy(t.text + t.len, s, n);
+    t.len += n;
+    t.text[t.len] = 0;
+}
+
+static void tree_walk(Tree& t, const char* path) {
+    nebula::Listing l;
+    if (lens::text::list(g_sh->cursor, path, &l, true) != nebula::Status::Ok) { tree_add(t, "!", 1); return; }
+    for (u32 i = 0; i < l.count; ++i) {
+        const char* name = l.items[i].name;
+        if (same(name, ".undo")) continue;
+        char full[512];
+        u32 n = cstr::length(path), k = cstr::length(name);
+        mem::copy(full, path, n);
+        if (full[n - 1] != '/') full[n++] = '/';
+        mem::copy(full + n, name, k + 1);
+        tree_add(t, full, n + k);
+        if (l.items[i].kind == nebula::Kind::Dir) {
+            tree_add(t, "/\n", 2);
+            tree_walk(t, full);
+        } else {
+            nebula::Blob b;
+            tree_add(t, "=", 1);
+            if (lens::text::read_file(g_sh->cursor, full, &b) == nebula::Status::Ok) {
+                tree_add(t, reinterpret_cast<const char*>(b.data), static_cast<u32>(b.size));
+                nebula::release(b);
+            }
+            tree_add(t, "\n", 1);
+        }
+    }
+    nebula::release(l);
+}
+
+static Tree tree_now() {
+    Tree t{};
+    tree_add(t, "", 0);
+    tree_walk(t, "ram:/u");
+    tree_walk(t, "disk:/u");
+    return t;
+}
+
+static void test_undo() {
+    printf("-- undo\n");
+    helm::undo::release(*g_sh);
+    sh("go ram:/ ; delete forever: yes tree: yes missing: yes u disk:/u ; plant u disk:/u");
+    helm::undo::release(*g_sh);
+    CHECK(out_has("undo", "nothing to undo") && g_status == 1, "nothing to undo at first");
+    CHECK(ok_line("go u ; say one | write f") && ok_line("say two | write f") && ok_line("say three | write append: yes f"), "write three times");
+    CHECK(ok_line("undo") && out_is("read f", "two\n") && ok_line("undo") && out_is("read f", "one\n") && ok_line("undo") && !contains(sh("list | pick name"), "f"), "each write is taken back in turn");
+    CHECK(ok_line("plant d/e/g parents: yes ; say x | write d/e/x") && ok_line("delete tree: yes d") && ok_line("undo") && out_is("read d/e/x", "x\n"), "a deleted tree comes back");
+    CHECK(ok_line("undo") && !contains(sh("list | pick name"), "d"), "a whole line is one step, parents included");
+    CHECK(ok_line("say a | write a ; say b | write b") && ok_line("move a b replace: yes") && ok_line("undo") && out_is("read a b", "a\nb\n"), "a move over a file gives both back");
+    CHECK(ok_line("copy a b replace: yes") && ok_line("undo") && out_is("read a b", "a\nb\n"), "so does a copy over a file");
+    CHECK(ok_line("move a disk:/u/a") && ok_line("undo") && out_is("read a", "a\n") && !contains(sh("list disk:/u | pick name"), "a"), "a move between realms is taken back");
+    CHECK(ok_line("copy a c") && ok_line("say edited | write append: yes c") && ok_line("undo") && ok_line("undo") && !contains(sh("list | pick name"), "c"), "taking back an edit does not block taking back the copy");
+    CHECK(ok_line("copy a c"), "copy again");
+    CHECK(lens::text::write_file(g_sh->cursor, "c", "outside", 7) == nebula::Status::Ok, "something other than the shell changes the file");
+    CHECK(out_has("undo", "has changed since") && g_status == 1 && out_is("read c", "outside"), "a changed file is not thrown away");
+    CHECK(ok_line("undo force: yes") && !contains(sh("list | pick name"), "c"), "unless forced");
+    CHECK(ok_line("delete a") && lens::text::write_file(g_sh->cursor, "a", "new", 3) == nebula::Status::Ok && out_has("undo", "in the way") && out_is("read a", "new"), "a new file is not overwritten by the old one");
+    sh("delete forever: yes a");
+    CHECK(ok_line("undo") && out_is("read a", "a\n"), "the refused step can be tried again");
+    CHECK(ok_line("delete a") && !contains(sh("list ram:/ | pick name"), "undo") && !contains(sh("outline ram:/"), ".undo") && !contains(sh("list ram:/ depth: 3 | pick name"), ".undo"), "the folder for undo stays out of sight");
+    CHECK(out_has("undo show: yes", "bring back") && out_has("undo show: yes", "ram:/u/a"), "the steps can be listed");
+    CHECK(ok_line("undo") && ok_line("delete forever: yes a") && !contains(sh("undo show: yes | first 1"), "bring back  ram:/u/a\n"), "forever leaves nothing to bring back");
+    CHECK(sh("delete b nothere") && g_status == 1 && ok_line("undo") && out_is("read b", "b\n"), "a half failed command is still taken back");
+    {
+        char steps[4096];
+        const char* now = sh("undo show: yes");
+        mem::copy(steps, now, cstr::length(now) + 1);
+        sh("say x | write nodir/x");
+        const bool failed = g_status == 1;
+        CHECK(failed && out_is("undo show: yes", steps), "a failed write leaves no step");
+    }
+    CHECK(sh("copy b ram:/u/b replace: yes") != nullptr && out_is("read b", "b\n"), "copying a file onto itself keeps it");
+    CHECK(ok_line("repeat 300 { say @it | write m-@it }"), "a command with many changes");
+    CHECK(out_has("repeat 4100 { say @it | write n-1 }", "more than undo can remember"), "says so");
+    CHECK(out_has("go ram:/ ; undo", "undo force: yes") && ok_line("undo force: yes") && !contains(sh("list u | pick name"), "n-1") && contains(sh("list u | pick name"), "m-") && out_has("undo", "nothing to undo") && ok_line("delete tree: yes forever: yes u ; plant u"), "and undoes what it kept");
+    {
+        static helm::Shell again;
+        sh("say left | write ram:/u/left ; delete ram:/u/left");
+        nebula::Info kept;
+        CHECK(lens::text::stat(g_sh->cursor, "ram:/.undo", &kept) == nebula::Status::Ok, "the kept file is there");
+        helm::init(again, helm::Sink{&sink_write, nullptr}, false, 40, "ram");
+        helm::undo::sweep(again);
+        nebula::Info inf;
+        CHECK(lens::text::stat(again.cursor, "ram:/.undo", &inf) == nebula::Status::NotFound, "what an earlier run left is swept away");
+        helm::shutdown(again);
+        helm::undo::release(*g_sh);
+    }
+
+    static const char* names[] = {"a", "b", "c", "d", "d/a", "d/b", "e", "e/d", "e/d/a", "f"};
+    u32 undone = 0, refused = 0;
+    for (u32 round = 0; round < 60; ++round) {
+        helm::undo::release(*g_sh);
+        sh("go ram:/ ; delete forever: yes tree: yes missing: yes u disk:/u ; plant u disk:/u");
+        helm::undo::release(*g_sh);
+        Tree seen[24];
+        bool stepped[24];
+        static char lines[24][256];
+        const u32 steps = 4 + rnd(20);
+        for (u32 i = 0; i < steps; ++i) {
+            seen[i] = tree_now();
+            char line[256];
+            u32 n = 0;
+            auto put = [&](const char* t) { while (*t) line[n++] = *t++; };
+            const u32 parts = 1 + rnd(3);
+            for (u32 k = 0; k < parts; ++k) {
+                if (k) put(" ; ");
+                const char* x = names[rnd(10)];
+                const char* y = names[rnd(10)];
+                const char* rx = rnd(2) ? "ram:/u/" : "disk:/u/";
+                const char* ry = rnd(2) ? "ram:/u/" : "disk:/u/";
+                const bool flag = rnd(3) != 0;
+                switch (rnd(8)) {
+                    case 0: case 1: put("say w"); put(x); put(y); put(" | write "); put(rx); put(x); if (rnd(2)) put(" append: yes"); break;
+                    case 2: put("plant "); put(rx); put(x); if (flag) put(" parents: yes"); break;
+                    case 3: put("delete "); put(rx); put(x); if (flag) put(" tree: yes"); break;
+                    case 4: put("copy "); put(rx); put(x); put(" "); put(ry); put(y); if (flag) put(" tree: yes replace: yes"); break;
+                    case 5: case 6: put("move "); put(rx); put(x); put(" "); put(ry); put(y); if (flag) put(" replace: yes"); break;
+                    case 7: put("spark "); put(rx); put(x); break;
+                }
+            }
+            line[n] = 0;
+            mem::copy(lines[i], line, n + 1);
+            sh(line);
+            Tree after = tree_now();
+            stepped[i] = !same(after.text, seen[i].text);
+            free(after.text);
+        }
+        for (u32 i = steps; i-- > 0;) {
+            Tree before_undo = tree_now();
+            if (!stepped[i] && same(before_undo.text, seen[i].text)) { free(before_undo.text); free(seen[i].text); continue; }
+            const char* said = sh("undo");
+            Tree now = tree_now();
+            bool good = g_status == 0 && same(now.text, seen[i].text);
+            for (u32 again = 0; !good && g_status == 0 && again < 24 && same(now.text, before_undo.text); ++again) {
+                free(now.text);
+                said = sh("undo");
+                now = tree_now();
+                good = g_status == 0 && same(now.text, seen[i].text);
+            }
+            if (g_status != 0) ++refused;
+            ++undone;
+            if (!good) {
+                CHECK(false, "undo gives back exactly the files from before");
+                printf("   round %u step %u: %s\n said %s\n--- want\n%s--- got\n%s", round, i, lines[i], said, seen[i].text, now.text);
+                round = 60;
+                for (u32 k = 0; k <= i; ++k) free(seen[k].text);
+                i = 0;
+                free(now.text);
+                free(before_undo.text);
+                break;
+            }
+            free(now.text);
+            free(before_undo.text);
+            free(seen[i].text);
+        }
+    }
+    CHECK(undone > 300 && refused == 0, "hundreds of random changes were taken back");
+    printf("   %u random changes undone\n", undone);
+    sh("go ram:/");
+}
+
+static bool calc_is(const char* text, const char* want) {
+    char out[helm::calc::ANSWER_BYTES];
+    const char* why = nullptr;
+    bool ok = helm::calc::evaluate(text, 1800000000000ull, out, sizeof(out), &why);
+    const char* got = ok ? out : why;
+    if (got && same(got, want)) return true;
+    printf("   '%s'\n     got  '%s'\n     want '%s'\n", text, got ? got : "(nothing)", want);
+    return false;
+}
+
+static void test_calc() {
+    printf("-- sums\n");
+    CHECK(calc_is("2+3*4", "14") && calc_is("(2+3)*4", "20") && calc_is("2^3^2", "512") && calc_is("-2^2", "-4") && calc_is("10 - 4 - 3", "3") && calc_is("2^-2", "0.25"), "precedence");
+    CHECK(calc_is("0.1 + 0.2", "0.3") && calc_is("1/3", "0.333333333") && calc_is("1/3*3", "1") && calc_is("2/3", "0.666666667") && calc_is("1.0000000001", "1"), "sums are exact inside and rounded only when shown");
+    CHECK(calc_is("0.9999999999", "1") && calc_is("9.9999999995", "10") && calc_is("-7/2", "-3.5") && calc_is("-1/3", "-0.333333333"), "rounding carries");
+    CHECK(calc_is("15% of 240", "36") && calc_is("50%", "0.5") && calc_is("200 + 10%", "200.1"), "percentages");
+    CHECK(calc_is("7 mod 3", "1") && calc_is("-7 mod 3", "2") && calc_is("7.5 mod 2", "1.5"), "remainders");
+    CHECK(calc_is("3GiB / 700MiB", "4.388571429") && calc_is("1.5 GiB", "1.5 GiB") && calc_is("1023B + 1B", "1 KiB") && calc_is("3 * 10MB in MB", "30 MB") && calc_is("1GiB in MiB", "1024 MiB") && calc_is("0B", "0 B"), "sizes");
+    CHECK(calc_is("1536123B", "1.465 MiB") && calc_is("1536123B in B", "1536123 B") && calc_is("2.0 KiB * 2", "4 KiB") && calc_is("-2KiB", "-2 KiB"), "a shown size can be typed back");
+    CHECK(calc_is("90min", "1 h 30 min") && calc_is("1.5h * 4 in min", "360 min") && calc_is("1d + 1s", "1 d 1 s") && calc_is("250ms*4", "1 s") && calc_is("0s", "0 s"), "times");
+    CHECK(calc_is("2026-10-01 + 30d", "2026-10-31") && calc_is("2026-03-01 - 2026-02-01", "28 d") && calc_is("2024-02-28 + 1d", "2024-02-29") && calc_is("2026-10-01T12:30 + 45min", "2026-10-01 13:15"), "dates");
+    CHECK(calc_is("now", "2027-01-15 08:00") && calc_is("now - 2027-01-14", "1 d 8 h"), "now");
+    CHECK(calc_is("1/0", "cannot divide by zero") && calc_is("5 mod 0", "cannot divide by zero") && calc_is("0^-1", "cannot divide by zero"), "division by zero");
+    CHECK(calc_is("2^63", "the answer is too large to work out exactly") && calc_is("2^62", "4611686018427387904") && calc_is("9999999999 * 9999999999", "the answer is too large to work out exactly"), "overflow is reported, never wrapped");
+    CHECK(calc_is("1GiB + 3", "cannot add or take away two different kinds of value") && calc_is("1h * 1h", "cannot multiply two sizes or two times") && calc_is("now + now", "two dates cannot be added") && calc_is("1h in MiB", "that value cannot be shown in that unit"), "kinds do not mix");
+    CHECK(calc_is("(1", "a closing bracket is missing") && calc_is("1 2", "something is left over at the end of the sum") && calc_is("1 +", "a number was expected at the end") && calc_is("5 parsecs", "something is left over at the end of the sum") && calc_is("5x", "unknown unit: sizes are B KiB MiB GiB TiB KB MB GB TB, times are ms s min h d w"), "mistakes are named");
+    CHECK(out_is("= (1 + 2) * 3", "9\n") && out_is("=6*7", "42\n") && out_is("= 1 | read", "1\n") && out_has("= nope", "number was expected"), "sums from the prompt");
+    sh("say 0123456789 | write ram:/ten");
+    CHECK(out_is("list ram:/ten | each { = @size * 100 in B }", "1100 B\n"), "sizes from a table are used exactly");
+    u32 done = 0;
+    for (u32 i = 0; i < 20000; ++i) {
+        long long a = rnd(2000) - 1000ll, b = rnd(2000) - 1000ll, c = rnd(50) + 1ll, d = rnd(9) + 1ll;
+        char text[128], want[64];
+        char op = "+-*"[rnd(3)];
+        extern int snprintf(char*, unsigned long, const char*, ...) asm("snprintf");
+        snprintf(text, sizeof(text), "(%lld %c %lld) * %lld / %lld", a, op, b, c, d);
+        long long top = (op == '+' ? a + b : op == '-' ? a - b : a * b) * c;
+        const bool minus = top < 0;
+        unsigned long long scaled = static_cast<unsigned long long>(minus ? -top : top) * 1000000000ull;
+        unsigned long long q = (scaled * 2 + static_cast<unsigned long long>(d)) / (2 * static_cast<unsigned long long>(d));
+        int n = snprintf(want, sizeof(want), "%s%llu.%09llu", minus ? "-" : "", q / 1000000000ull, q % 1000000000ull);
+        while (want[n - 1] == '0') want[--n] = 0;
+        if (want[n - 1] == '.') want[--n] = 0;
+        if (!calc_is(text, want)) break;
+        ++done;
+    }
+    CHECK(done == 20000, "random sums match a second way of working them out");
+}
+
+static void test_rubbish() {
+    printf("-- rubbish input\n");
+    static const char* bits[] = {"{", "}", " ", " ", " ", ";", "|", "=>", "!>", "'", "\"", "\\", "@", "@{", "@1", "@{1.size}", "@it", "@that", "#", "=", "list", "say", "each", "repeat", "2", "teach", "w", "that", "count", "where", "size", ">", "(", ")", "%", "1KiB", "now", "in", "MiB", "2026-10-01", "-", "*", "?", "ram:", "/", "..", "depth:", "3", "\xE2\x82\xB9", "a", "bars", "undo", "find"};
+    static helm::parse::Parsed p;
+    sh("go ram:/ ; plant junk ; go junk");
+    u32 ran = 0;
+    for (u32 i = 0; i < 12000; ++i) {
+        char* line = static_cast<char*>(malloc(400));
+        u32 n = 0;
+        const u32 count = 1 + rnd(16);
+        for (u32 k = 0; k < count; ++k)
+            for (const char* t = bits[rnd(sizeof(bits) / sizeof(bits[0]))]; *t; ++t) line[n++] = *t;
+        char* exact = static_cast<char*>(malloc(n + 1));
+        mem::copy(exact, line, n);
+        exact[n] = 0;
+        helm::Style* st = static_cast<helm::Style*>(malloc(n ? n : 1));
+        helm::style_line(*g_sh, exact, n, st);
+        helm::parse::Error e = helm::parse::parse(exact, p);
+        char out[helm::calc::ANSWER_BYTES];
+        const char* why = nullptr;
+        bool ok = helm::calc::evaluate(exact, 1800000000000ull, out, sizeof(out), &why);
+        if (!ok && !why) { CHECK(false, "a refused sum says why"); printf("   '%s'\n", exact); }
+        helm::Completion c;
+        if (helm::complete(*g_sh, exact, n, &c)) helm::release(c);
+        if (e == helm::parse::Error::Ok) { sh(exact); ++ran; }
+        free(st);
+        free(exact);
+        free(line);
+    }
+    CHECK(ran > 1000, "thousands of random lines ran without a fault");
+    printf("   %u random lines ran\n", ran);
+    sh("go ram:/ ; delete forever: yes tree: yes missing: yes junk");
+}
+
 int main() {
     g_sectors = 131072;
     g_disk = static_cast<u8*>(calloc(g_sectors, 512));
@@ -787,6 +1191,10 @@ int main() {
     helm::register_fs_commands();
     helm::register_text_commands();
     helm::register_row_commands();
+    helm::register_word_commands();
+    helm::register_undo_commands();
+    helm::register_calc_commands();
+    helm::register_tour_commands();
 
     CHECK(lens::mint_boot_roots().ok(), "mint the boot roots");
     CHECK(lens::mint_boot_console(&g_console).ok(), "mint the console");
@@ -805,6 +1213,11 @@ int main() {
     test_console_lens();
     test_typed_rows();
     test_programs();
+    test_blocks();
+    test_places();
+    test_undo();
+    test_calc();
+    test_rubbish();
     helm::shutdown(shell);
 
     printf("%d checks, %d failed\n", g_checks, g_fail);

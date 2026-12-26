@@ -73,6 +73,37 @@ bool arg_handle_ok(lens::Table& t, lens::Lens arg, i64* error) {
     return true;
 }
 
+struct OwnedLens {
+    lens::Table& table;
+    lens::Lens lens;
+    explicit OwnedLens(lens::Table& t) : table(t) {}
+    OwnedLens(const OwnedLens&) = delete;
+    OwnedLens& operator=(const OwnedLens&) = delete;
+    ~OwnedLens() {
+        if (lens.is_null()) return;
+        TableGuard guard(table.lock);
+        (void)lens::close(table.domain, lens);
+    }
+};
+
+i64 put_text(lens::Table& t, const startup::Strings& strings, u32 bytes, lens::Lens* out) {
+    memobj::Object* o = memobj::create(static_cast<u32>((bytes + PAGE - 1) / PAGE));
+    if (!o) return userabi::ERR_LIMIT;
+    u32 at = 0;
+    startup::write_text(strings, [&](u8 b) {
+        static_cast<u8*>(universe::to_virt(memobj::frame(o, static_cast<u32>(at / PAGE))))[at % PAGE] = b;
+        ++at;
+    });
+    TableGuard guard(t.lock);
+    lens::Result<lens::Lens> r = lens::alloc_slot(t.domain, nullptr, nebula::Node{0, 0}, nebula::Node{0, 0}, lens::Right::Read | lens::Right::Delegate, false, 0, "text", o);
+    if (!r.ok()) {
+        memobj::discard(o);
+        return handleabi::error_of(r.status());
+    }
+    *out = r.value();
+    return 0;
+}
+
 Process* spawn_file(lens::Table& files, lens::Lens file, const char* name, lens::Table* from, lens::Lens arg, lens::Lens arg2, i64* error) {
     i64 scratch = 0;
     if (!error) error = &scratch;
@@ -93,7 +124,7 @@ Process* spawn_file(lens::Table& files, lens::Lens file, const char* name, lens:
         return nullptr;
     }
     const apx::Header& h = loaded.header;
-    Image img{ loaded.buf + h.code_offset, h.code_bytes, h.entry_offset, h.data_pages, h.data_bytes ? loaded.buf + h.data_offset : nullptr, h.data_bytes };
+    Image img{ loaded.buf + h.code_offset, h.code_bytes, h.entry_offset, h.data_pages, h.data_bytes ? loaded.buf + h.data_offset : nullptr, h.data_bytes, (h.flags & apx::FLAG_HIGH) != 0 };
     bool with_arg = from && !arg.is_null();
     Process* p = launch_impl(name ? name : loaded.label, img, with_arg ? from : nullptr, arg, arg2);
     if (!p) *error = userabi::ERR_LIMIT;
@@ -112,20 +143,36 @@ Process* launch_started(const char* name, lens::Table& table, lens::Lens file, c
     i64 scratch = 0;
     if (!error) error = &scratch;
     *error = 0;
+    startup::Strings strings;
+    strings.argv = startup.argv;
+    strings.argc = startup.argc;
+    strings.env = startup.env;
+    strings.envc = startup.envc;
+    strings.terminals = startup.terminals;
+    strings.columns = startup.columns;
+    strings.rows = startup.rows;
+    u32 text = 0;
+    i32 measured = startup::measure(strings, &text);
+    if (measured != startup::OK) {
+        *error = measured == startup::ERR_MALFORMED ? userabi::ERR_INVAL : handleabi::ERR_TOOBIG;
+        return nullptr;
+    }
+    OwnedLens apart(table);
+    if (text > startup::MAX_TEXT && (*error = put_text(table, strings, text, &apart.lens)) != 0) return nullptr;
     lens::Lens handles[startup::MAX_HANDLES];
     u32 count = 0;
     u32 present = 0;
-    const lens::Lens* wanted[startup::SLOT_COUNT] = { &startup.program, &startup.directory, &startup.input, &startup.output, &startup.work };
+    const lens::Lens* wanted[] = { &startup.program, &startup.directory, &startup.input, &startup.output, &startup.work, &startup.errors, &apart.lens, &startup.host, &startup.keys, nullptr, &startup.sound, &startup.comet };
+    static_assert(sizeof(wanted) / sizeof(wanted[0]) == startup::SLOT_COUNT && startup::SHARED == 9 && startup::SOUND == 10 && startup::COMET == startup::SLOT_COUNT - 1, "every start-up slot is listed; the shared one is only for programs to hand on");
     for (u32 slot = 0; slot < startup::SLOT_COUNT; ++slot) {
-        if (wanted[slot]->is_null()) continue;
+        if (!wanted[slot] || wanted[slot]->is_null()) continue;
         present |= 1u << slot;
         handles[count++] = *wanted[slot];
     }
     u8 message[startup::MAX_MESSAGE];
     u32 length = 0;
-    i32 encoded = startup::encode(startup.argv, startup.argc, startup.env, startup.envc, present, message, sizeof(message), &length);
-    if (encoded != startup::OK) {
-        *error = (encoded == startup::ERR_TOO_MANY || encoded == startup::ERR_TOO_LARGE) ? handleabi::ERR_TOOBIG : userabi::ERR_INVAL;
+    if (startup::encode(strings, present, message, sizeof(message), &length) != startup::OK) {
+        *error = userabi::ERR_INVAL;
         return nullptr;
     }
     lens::Lens mine, theirs;
@@ -142,9 +189,11 @@ Process* launch_started(const char* name, lens::Table& table, lens::Lens file, c
         (void)lens::close(table.domain, theirs);
         return nullptr;
     }
+    apart.lens = lens::Lens();
     Process* p = spawn_file(table, file, name, &table, theirs, lens::Lens(), error);
     TableGuard guard(table.lock);
-    (void)lens::close(table.domain, mine);
+    if (p && startup.line) *startup.line = mine;
+    else (void)lens::close(table.domain, mine);
     if (!p) (void)lens::close(table.domain, theirs);
     return p;
 }

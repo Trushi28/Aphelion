@@ -35,7 +35,7 @@ bool vm_owns_frame(Process* p, u64 frame, bool poison) {
     return hit;
 }
 
-void on_user_fault(idt::Frame* f) {
+bool on_user_fault(idt::Frame* f) {
     Process* p = current_process();
     u64 cr2 = 0;
     if (f->vector == 14) asm volatile("mov %%cr2, %0" : "=r"(cr2));
@@ -43,9 +43,13 @@ void on_user_fault(idt::Frame* f) {
         serial::printf("[userland] ring-3 exception %lu with no process attached, halting this core\n", f->vector);
         cpu::hang();
     }
+    cpu::sti();
+    if (divert_fault(p, f, cr2)) {
+        cpu::cli();
+        return true;
+    }
     serial::printf("[userland] pid %u '%s' took exception %lu (error %lx) at rip=%p cr2=%p: terminated\n",
                     p->pid, p->name, f->vector, f->error_code, f->rip, cr2);
-    cpu::sti();
     terminate(p, userabi::fault_status(f->vector));
 }
 
@@ -128,7 +132,10 @@ bool on_user_abort(idt::Frame* f) {
     }
 }
 
-void on_user_return(idt::Frame*) { die_if_killed(); }
+void on_user_return(idt::Frame* f) {
+    die_if_killed();
+    if (Process* p = current_process()) divert_tick(p, f);
+}
 
 bool on_kernel_nmi(idt::Frame*) {
     u32 left = __atomic_load_n(&g_nmi_expected, __ATOMIC_RELAXED);

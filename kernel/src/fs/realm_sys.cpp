@@ -117,8 +117,12 @@ void render_cpus(Text& t) {
 }
 
 void render_tasks(Text& t) {
-    orbital::SatelliteInfo info[64];
-    u32 n = orbital::snapshot(info, 64);
+    auto* info = static_cast<orbital::SatelliteInfo*>(kheap::alloc(sizeof(orbital::SatelliteInfo) * orbital::MAX_TASKS));
+    if (!info) {
+        t.str("error: no memory for the task list\n");
+        return;
+    }
+    u32 n = orbital::snapshot(info, orbital::MAX_TASKS);
     for (u32 i = 0; i < n; ++i) {
         t.str("task.");
         t.num(info[i].id);
@@ -130,6 +134,7 @@ void render_tasks(Text& t) {
         t.field("name", info[i].name);
         t.put('\n');
     }
+    kheap::free(info);
 }
 
 void render_realms(Text& t) {

@@ -14,6 +14,7 @@ USER_CODE_SEL equ 0x23
 SYSRET_KEEP equ 0xCD5
 RFLAGS_INITIAL equ 0x202
 FRAME_VECTOR_SYSCALL equ 0x100
+FRAME_VECTOR_OFFSET equ 15 * 8
 
 syscall_entry:
     swapgs
@@ -48,6 +49,8 @@ syscall_entry:
     call syscall_dispatch
 
     cli
+    cmp qword [rsp + FRAME_VECTOR_OFFSET], FRAME_VECTOR_SYSCALL
+    jne .full_return
 
     pop r15
     pop r14
@@ -78,6 +81,26 @@ syscall_entry:
     mov rsp, [rsp + 24]
     swapgs
     o64 sysret
+
+.full_return:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    swapgs
+    iretq
 
 .bad_rip:
     and rsp, -16

@@ -101,6 +101,7 @@ void init(u32 core) {
     Descriptor desc{ sizeof(c.gdt) - 1, reinterpret_cast<u64>(&c.gdt) };
     gdt_flush(&desc, KCODE_SEL, KDATA_SEL);
     tss_flush(TSS_SEL);
+    cpu::set_gs_base(reinterpret_cast<u64>(&c.local));
     record_loaded_state(core);
 }
 
@@ -148,6 +149,9 @@ void set_kernel_stack(u64 top) {
     current_tss()->rsp0 = top;
     current_local()->kernel_rsp = top;
 }
+
+void note_apic_id(u32 id) { current_local()->apic_tag = id + 1; }
+void note_slot(u32 slot) { current_local()->slot_tag = slot + 1; }
 
 CoreLocal* core_local(u32 core) { return core < MAX_CORES ? &g_core[core].local : nullptr; }
 u64 kernel_stack() { return current_tss()->rsp0; }

@@ -5,6 +5,11 @@ ISO="${ISO:-build/aphelion-usb.iso}"
 SIZE_MIB="${USB_SIZE_MIB:-96}"
 LIMIT="${USB_TIMEOUT:-150}"
 LOG_DIR="${LOG_DIR:-build/ci-logs}"
+ACCEL="${ACCEL:-tcg}"
+case "$ACCEL" in
+    tcg|kvm) export ACCEL ;;
+    *) echo "unknown ACCEL: $ACCEL (tcg or kvm)" >&2; exit 2 ;;
+esac
 DIR="$(mktemp -d)"
 trap 'rm -rf "$DIR"' EXIT
 mkdir -p "$LOG_DIR"
@@ -31,6 +36,7 @@ def digest(path, count=None):
     return h.hexdigest()
 
 
+cpu = ["-enable-kvm", "-cpu", "host,+invtsc"] if os.environ["ACCEL"] == "kvm" else ["-cpu", "max"]
 decoy_before = digest(decoy)
 iso_before = digest(iso)
 
@@ -46,7 +52,7 @@ def fail(reason):
 def launch(tag):
     sock_path = os.path.join(directory, "serial-" + tag)
     proc = subprocess.Popen([
-        "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "256M", "-smp", "2", "-display", "none", "-no-reboot",
+        "qemu-system-x86_64", "-M", "q35", *cpu, "-m", "256M", "-smp", "2", "-display", "none", "-no-reboot",
         "-serial", "unix:%s,server=on,wait=off" % sock_path,
         "-device", "qemu-xhci,id=xhci",
         "-drive", "if=none,id=stick,file=%s,format=raw" % stick,

@@ -34,7 +34,8 @@ bool flush() { return true; }
 }
 namespace universe {
 u64 alloc(int order) { return reinterpret_cast<u64>(aligned_alloc(4096, PAGE_SIZE << order)); }
-void free(u64, int) {}
+void free(u64 at, int) { ::free(reinterpret_cast<void*>(at)); }
+u64 total_bytes() { return 64ull << 20; }
 }
 namespace serial {
 void printf(const char*, ...) {}
@@ -42,7 +43,8 @@ void writeln(const char*) {}
 }
 namespace orbital {
 void yield() {}
-void yield_contended() {}
+void mutex_wait(const u64*, u64) {}
+void mutex_wake(const u64*) {}
 u64 self_token() { return 1; }
 }
 

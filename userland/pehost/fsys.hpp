@@ -311,7 +311,7 @@ inline i64 write_at(i64 handle, u64 offset, const void* buffer, u64 length) {
     const u8* in = static_cast<const u8*>(buffer);
     u64 done = 0;
     while (done < length) {
-        i64 n = g_runtime->fs_write(handle, offset + done, in + done, length - done);
+        i64 n = g_runtime->fs_write(handle, offset == FS_AT_END ? FS_AT_END : offset + done, in + done, length - done);
         if (n < 0) return done ? static_cast<i64>(done) : n;
         if (n == 0) break;
         done += static_cast<u64>(n);
@@ -351,6 +351,8 @@ inline u32 copy_file(const Resolved& from, const Resolved& to, bool fail_if_exis
         }
         offset += static_cast<u64>(got);
     }
+    FsInfo seen{};
+    if (result == 0 && g_runtime->fs_set_time && !from.program && g_runtime->fs_stat && g_runtime->fs_stat(source.handle, &seen) == 0) (void)g_runtime->fs_set_time(target.handle, seen.mtime_ms);
     g_runtime->fs_close(source.handle);
     g_runtime->fs_close(target.handle);
     return result;

@@ -44,7 +44,12 @@ for u in $UNITS; do
         continue
     fi
     make -s unit-deps UNIT="$u" > "$TMP/deps"
-    if [ "$u" = apxpack ]; then find userland -type f >> "$TMP/deps"; fi
+    if [ "$u" = apxpack ] || [ "$u" = elf ]; then find userland -type f >> "$TMP/deps"; fi
+    if [ "$u" = macho ] || [ "$u" = machhost ]; then find tools/macho-samples/bin -type f >> "$TMP/deps"; fi
+    if [ "$u" = machhost ]; then
+        find userland/machhost -type f >> "$TMP/deps"
+        printf '%s\n' tools/machhost_lib_test.cpp tools/machhost-samples.sh >> "$TMP/deps"
+    fi
     hit="$(grep -Fx -f "$TMP/deps" "$TMP/changed" | head -n 1 || true)"
     if [ -n "$hit" ]; then
         picked="$picked $u"
@@ -55,7 +60,7 @@ for u in $UNITS; do
 done
 
 FS_ONLY='^(kernel/src/fs/|kernel/include/cosmos/(stellar|nebula|nebula_path|nebula_realms|lens|lens_channel|lens_text|lens_types)\.hpp$|tools/stellarfs\.cpp$)'
-BOOT_RELEVANT='^(kernel/|limine/|userland/|tools/(ci-boot|ci-shell|ci-usb|crash-fuzz)\.sh$|tools/(bakefont\.py|stellarfs\.cpp)$)'
+BOOT_RELEVANT='^(kernel/|limine/|userland/|rust/|tools/(ci-boot|ci-shell|ci-desk|ci-rust|load-tools|ci-linux|ci-macos|ci-usb|ci-usbkeys|ci-sound|ci-net|crash-fuzz)\.sh$|tools/(linux-samples|elf-samples|macho-samples|pe-samples)/|tools/(bakefont\.py|glass\.py|linux-compare\.py|stellarfs\.cpp)$)'
 
 boot=false
 if $full; then
@@ -107,14 +112,16 @@ elif $boot; then
     fi
 fi
 
+# The KVM boots run the kernel on a real CPU, which has already differed from the
+# emulated one (ENGINEERING 108), so one of them always runs too.
 # One smoke boot on NVMe always runs when the kernel does: the self-tests need a disk.
-boot_matrix='{"disk":"nvme","cores":1}'
+boot_matrix='{"disk":"nvme","cores":1,"accel":"tcg"},{"disk":"nvme","cores":1,"accel":"kvm"}'
 fuzz_matrix='{"disk":"nvme","rounds":16}'
 if $smp; then
-    boot_matrix="$boot_matrix,{\"disk\":\"nvme\",\"cores\":4}"
+    boot_matrix="$boot_matrix,{\"disk\":\"nvme\",\"cores\":2,\"accel\":\"tcg\"},{\"disk\":\"nvme\",\"cores\":4,\"accel\":\"tcg\"},{\"disk\":\"nvme\",\"cores\":4,\"accel\":\"kvm\"},{\"disk\":\"nvme\",\"cores\":2,\"accel\":\"kvm\",\"hpet\":\"off\"}"
 fi
 if $drivers; then
-    boot_matrix="$boot_matrix,{\"disk\":\"ahci\",\"cores\":1},{\"disk\":\"virtio\",\"cores\":1}"
+    boot_matrix="$boot_matrix,{\"disk\":\"ahci\",\"cores\":1,\"accel\":\"tcg\"},{\"disk\":\"virtio\",\"cores\":1,\"accel\":\"tcg\"}"
     fuzz_matrix="$fuzz_matrix,{\"disk\":\"ahci\",\"rounds\":10},{\"disk\":\"virtio\",\"rounds\":10}"
 fi
 boot_matrix="[$boot_matrix]"
@@ -132,5 +139,6 @@ done
 json="$json]"
 echo "units=$json"
 echo "boot=$boot"
+echo "seeds=$full"
 echo "boot_matrix=$boot_matrix"
 echo "fuzz_matrix=$fuzz_matrix"

@@ -1,6 +1,8 @@
-#include "../userland/pehost/ucrt.hpp"
+#include "../userland/pehost/desktop.hpp"
 #include "pe_samples_mingw.hpp"
 #include "pe_linux_threads.hpp"
+#include <wchar.h>
+#include <wctype.h>
 #include <cstdio>
 
 extern "C" {
@@ -21,6 +23,7 @@ unsigned long strcspn(const char*, const char*);
 double copysign(double, double);
 double frexp(double, int*);
 }
+
 
 namespace {
 
@@ -646,8 +649,8 @@ void format_tests() {
     i64 r1 = cvf(sink, "ab%q", 1);
     expect(r1 == -1 && same(sink.text, "ab"), "an unsupported conversion ends formatting with -1 after writing what came before");
     SinkCollect fl;
-    i64 r2 = cvf(fl, "%f", 1);
-    expect(r2 == -1, "floating point conversions are reported as unsupported, not misprinted");
+    i64 r2 = cvf(fl, "%n", 1);
+    expect(r2 == -1, "the store-count conversion is refused, not carried out");
     SinkCollect trailing;
     i64 r3 = cvf(trailing, "100%");
     expect(r3 == -1 || (r3 == 3 && same(trailing.text, "100")), "a lone percent at the end of the format does not read past it");
@@ -814,6 +817,8 @@ void rec_sleep(u32 ms) {
     g_rec.slept = ms;
 }
 
+u32 page_native(const u8* base, u64 page) { return pehost::memory::live_native(reinterpret_cast<u64>(base) + page * 4096); }
+
 pehost::Runtime g_recording = { &rec_exit, &rec_write, &test_map, &rec_protect, &rec_sleep };
 
 void decode_b64(const char* s, u8* out, usize* n) {
@@ -914,7 +919,7 @@ void kernel32_tests() {
     decode_b64(pe_sample_mingw_k32, file, &file_size);
     static pe::Image img;
     pe::parse(file, file_size, &img);
-    u8* base = map_pages(img.size_of_image + 0x20000);
+    u8* base = map_pages(pehost::MAX_IMAGE_PAGES * 4096ull + 0x20000);
     base = reinterpret_cast<u8*>((reinterpret_cast<u64>(base) + 0xFFFF) & ~0xFFFFull);
     pe::map(img, file, file_size, base, img.size_of_image);
     pehost::Prepared prepared{};
@@ -929,9 +934,9 @@ void kernel32_tests() {
     u32 run_count = pe::plan(img, runs, pe::MAX_RUNS);
     bool plan_ok = run_count > 0;
     for (u32 i = 0; i < run_count; ++i) {
-        for (u32 k = 0; k < runs[i].pages; ++k) plan_ok = plan_ok && w.page_prot[runs[i].first_page + k] == runs[i].prot;
+        for (u32 k = 0; k < runs[i].pages; ++k) plan_ok = plan_ok && page_native(base, runs[i].first_page + k) == runs[i].prot;
     }
-    expect(plan_ok && w.page_prot[w.image_pages] == 0, "attach records the planned protection of every image page and nothing beyond");
+    expect(plan_ok && page_native(base, w.image_pages) == 0, "attach records the planned protection of every image page and nothing beyond");
     expect(same(GetCommandLineA(), "C:\\dir\\prog.exe arg \"two words\"") && GetCommandLineW()[0] == 'C' && GetCommandLineW()[1] == ':' && GetCommandLineW()[31] == 0 && GetCommandLineW() == w.command_line_wide,
            "the command line is available as narrow and wide text");
     u16 wide_expect = 0;
@@ -963,7 +968,7 @@ void kernel32_tests() {
     expect(HeapReAlloc(heap, HEAP_REALLOC_IN_PLACE_ONLY, grown, 4u << 20) == nullptr && last_error() == pehost::ERROR_NOT_ENOUGH_MEMORY && HeapSize(heap, 0, grown) >= 1000,
            "HEAP_REALLOC_IN_PLACE_ONLY refuses a move and leaves the block alone");
     set_last_error(0);
-    expect(HeapReAlloc(heap, 0, grown, 64u << 20) == nullptr && last_error() == pehost::ERROR_NOT_ENOUGH_MEMORY && HeapSize(heap, 0, grown) >= 1000, "an impossible size fails with ERROR_NOT_ENOUGH_MEMORY and keeps the block");
+    expect(HeapReAlloc(heap, 0, grown, 128u << 20) == nullptr && last_error() == pehost::ERROR_NOT_ENOUGH_MEMORY && HeapSize(heap, 0, grown) >= 1000, "an impossible size fails with ERROR_NOT_ENOUGH_MEMORY and keeps the block");
     expect(HeapFree(heap, 0, grown) == 1 && HeapFree(heap, 0, nullptr) == 1, "HeapFree accepts a live block and null");
     set_last_error(0);
     expect(HeapFree(heap, 0, grown) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER && HeapFree(heap, 0, &teb) == 0, "freeing it twice or freeing a foreign pointer fails with ERROR_INVALID_PARAMETER");
@@ -971,7 +976,7 @@ void kernel32_tests() {
     expect(HeapAlloc(heap + 16, 0, 8) == nullptr && last_error() == pehost::ERROR_INVALID_HANDLE && HeapFree(0, 0, hz) == 0 && HeapReAlloc(0, 0, hz, 8) == nullptr && HeapSize(0, 0, hz) == ~0ull,
            "a heap handle that is not the process heap is rejected by every call");
     set_last_error(0);
-    expect(HeapAlloc(heap, 0, 64u << 20) == nullptr && last_error() == pehost::ERROR_NOT_ENOUGH_MEMORY, "an allocation past the heap cap fails with ERROR_NOT_ENOUGH_MEMORY");
+    expect(HeapAlloc(heap, 0, 128u << 20) == nullptr && last_error() == pehost::ERROR_NOT_ENOUGH_MEMORY, "an allocation past the heap cap fails with ERROR_NOT_ENOUGH_MEMORY");
     expect(HeapReAlloc(heap, 0, nullptr, 8) == nullptr && HeapSize(heap, 0, &teb) == ~0ull, "reallocating null or sizing a foreign pointer fails");
 
     u32 slots[pehost::TLS_SLOTS];
@@ -1040,7 +1045,8 @@ void kernel32_tests() {
     for (const pehost::ImportTable* t = pehost::all_imports(); t; t = t->next) {
         for (u32 i = 0; i < t->count; ++i) {
             u64 m = GetModuleHandleA(t->items[i].dll);
-            every = every && t->items[i].address != nullptr && GetProcAddress(m, t->items[i].name) == t->items[i].address;
+            if (same(t->items[i].dll, "dbghelp.dll")) every = every && m == 0;
+            else every = every && t->items[i].address != nullptr && GetProcAddress(m, t->items[i].name) == t->items[i].address;
         }
     }
     expect(every, "every import in every table is found by GetProcAddress at its own address");
@@ -1092,44 +1098,48 @@ void kernel32_tests() {
     }
     u8* text = base + text_rva;
     set_last_error(0);
-    expect(VirtualQuery(text + 100, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.base_address == reinterpret_cast<u64>(text) && mbi.allocation_base == self && mbi.protect == 0x20 && mbi.allocation_protect == 0x20 &&
+    expect(VirtualQuery(text + 100, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.base_address == reinterpret_cast<u64>(text) && mbi.allocation_base == self && mbi.protect == 0x20 && mbi.allocation_protect == 0x80 &&
                mbi.state == 0x1000 && mbi.type == 0x1000000 && mbi.region_size >= 4096 && mbi.region_size % 4096 == 0,
            "VirtualQuery on code reports a committed image region, PAGE_EXECUTE_READ, from the page start");
     expect(VirtualQuery(base, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.protect == 2 && mbi.base_address == self, "the headers are PAGE_READONLY");
     u32 data_page = 0;
     for (u32 i = 0; i < w.image_pages; ++i) {
-        if (w.page_prot[i] == (pe::PROT_READ | pe::PROT_WRITE)) data_page = i;
+        if (page_native(base, i) == (pe::PROT_READ | pe::PROT_WRITE)) data_page = i;
     }
     expect(data_page != 0 && VirtualQuery(base + data_page * 4096ull, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.protect == 4, "writable data is PAGE_READWRITE");
-    expect(VirtualQuery(base + img.size_of_image, &mbi, sizeof(mbi)) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER && VirtualQuery(base - 1, &mbi, sizeof(mbi)) == 0 && VirtualQuery(text, &mbi, 47) == 0 && VirtualQuery(text, nullptr, 48) == 0,
-           "addresses outside the image, a short structure and a null structure fail with ERROR_INVALID_PARAMETER");
+    expect(VirtualQuery(base + img.size_of_image, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.state == 0x10000 && mbi.protect == 1 && mbi.type == 0 && mbi.allocation_base == 0 && mbi.base_address == self + img.size_of_image &&
+               VirtualQuery(base - 1, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.state == 0x10000 && mbi.base_address == self - 4096 && mbi.region_size == 4096,
+           "addresses just outside the image are free, up to the next mapping");
+    expect(VirtualQuery(reinterpret_cast<void*>(0x7FFFFFFF0000ull), &mbi, sizeof(mbi)) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER && VirtualQuery(text, &mbi, 47) == 0 && VirtualQuery(text, nullptr, 48) == 0,
+           "addresses past user space, a short structure and a null structure fail with ERROR_INVALID_PARAMETER");
     u32 span = 0;
-    while (data_page + span < w.image_pages && w.page_prot[data_page + span] == w.page_prot[data_page]) ++span;
+    while (data_page + span < w.image_pages && page_native(base, data_page + span) == page_native(base, data_page)) ++span;
     VirtualQuery(base + data_page * 4096ull, &mbi, sizeof(mbi));
     expect(mbi.region_size == span * 4096ull, "a region ends exactly where the protection changes");
 
     u32 old = 0;
     g_rec = Recorder{};
     expect(VirtualProtect(text + 10, 20, 4, &old) == 1 && old == 0x20 && g_rec.protects == 1 && g_rec.protect_at == text && g_rec.protect_bytes == 4096 && g_rec.protect_prot == (pe::PROT_READ | pe::PROT_WRITE) &&
-               w.page_prot[text_rva / 4096] == (pe::PROT_READ | pe::PROT_WRITE),
+               page_native(base, text_rva / 4096) == (pe::PROT_READ | pe::PROT_WRITE),
            "VirtualProtect widens to whole pages, asks the platform, reports the old protection and records the new one");
     expect(VirtualQuery(text, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.protect == 4, "the change is visible to VirtualQuery");
     expect(VirtualProtect(text, 4096, 0x20, &old) == 1 && old == 4 && g_rec.protect_prot == (pe::PROT_READ | pe::PROT_EXEC), "and can be undone");
     set_last_error(0);
-    expect(VirtualProtect(text, 4096, 0x40, &old) == 0 && last_error() == pehost::ERROR_NOT_SUPPORTED && VirtualProtect(text, 4096, 0x80, &old) == 0 && last_error() == pehost::ERROR_NOT_SUPPORTED && g_rec.protects == 2,
-           "writable and executable together is refused, nothing is changed");
+    expect(VirtualProtect(text, 4096, 0x40, &old) == 1 && old == 0x20 && g_rec.protects == 2 && page_native(base, text_rva / 4096) == (pe::PROT_READ | pe::PROT_EXEC) && VirtualQuery(text, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.protect == 0x40 &&
+               VirtualProtect(text, 4096, 0x20, &old) == 1 && old == 0x40 && g_rec.protects == 2,
+           "writable and executable together is recorded, and code stays executable until something writes to it");
     set_last_error(0);
     expect(VirtualProtect(text, 4096, 0x1234, &old) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER && VirtualProtect(text, 0, 4, &old) == 0 && VirtualProtect(base - 4096, 4096, 4, &old) == 0 &&
                VirtualProtect(text, img.size_of_image, 4, &old) == 0 && VirtualProtect(text, 4096, 4, nullptr) == 0 && last_error() == 998 && g_rec.protects == 2,
            "an unknown protection, an empty or outside or overrunning range, and a missing old-protection pointer are refused");
     g_rec.protect_ok = false;
     set_last_error(0);
-    expect(VirtualProtect(text, 4096, 4, &old) == 0 && last_error() == pehost::ERROR_NOT_ENOUGH_MEMORY && w.page_prot[text_rva / 4096] == (pe::PROT_READ | pe::PROT_EXEC), "when the platform refuses, nothing is recorded as changed");
+    expect(VirtualProtect(text, 4096, 4, &old) == 0 && last_error() == pehost::ERROR_NOT_ENOUGH_MEMORY && page_native(base, text_rva / 4096) == (pe::PROT_READ | pe::PROT_EXEC), "when the platform refuses, nothing is recorded as changed");
     g_rec.protect_ok = true;
-    expect(VirtualProtect(text, 4096, 1, &old) == 1 && w.page_prot[text_rva / 4096] == 0 && VirtualQuery(text, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.protect == 1, "PAGE_NOACCESS maps to no rights");
-    expect(VirtualProtect(text, 4096, 2, &old) == 1 && old == 1 && w.page_prot[text_rva / 4096] == pe::PROT_READ, "PAGE_READONLY maps to read");
-    expect(VirtualProtect(text, 4096, 8, &old) == 1 && w.page_prot[text_rva / 4096] == (pe::PROT_READ | pe::PROT_WRITE), "PAGE_WRITECOPY maps to read and write");
-    expect(VirtualProtect(text, 4096, 0x10, &old) == 1 && w.page_prot[text_rva / 4096] == (pe::PROT_READ | pe::PROT_EXEC), "PAGE_EXECUTE maps to read and execute");
+    expect(VirtualProtect(text, 4096, 1, &old) == 1 && page_native(base, text_rva / 4096) == 0 && VirtualQuery(text, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.protect == 1, "PAGE_NOACCESS maps to no rights");
+    expect(VirtualProtect(text, 4096, 2, &old) == 1 && old == 1 && page_native(base, text_rva / 4096) == pe::PROT_READ, "PAGE_READONLY maps to read");
+    expect(VirtualProtect(text, 4096, 8, &old) == 1 && page_native(base, text_rva / 4096) == (pe::PROT_READ | pe::PROT_WRITE), "PAGE_WRITECOPY maps to read and write");
+    expect(VirtualProtect(text, 4096, 0x10, &old) == 1 && page_native(base, text_rva / 4096) == (pe::PROT_READ | pe::PROT_EXEC), "PAGE_EXECUTE maps to read and execute");
     VirtualProtect(text, 4096, 0x20, &old);
 
     char mb[64];
@@ -1144,7 +1154,7 @@ void kernel32_tests() {
     expect(MultiByteToWideChar(65001, MB_ERR_INVALID_CHARS, "a\xFF", 2, wb, 8) == 0 && last_error() == pehost::ERROR_NO_UNICODE_TRANSLATION && MultiByteToWideChar(65001, 0, "a\xFF", 2, wb, 8) == 2 && wb[1] == 0xFFFD,
            "invalid UTF-8 fails with MB_ERR_INVALID_CHARS and is replaced without it");
     set_last_error(0);
-    expect(MultiByteToWideChar(1252, 0, "a", 1, wb, 8) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER && MultiByteToWideChar(65001, 0x100, "a", 1, wb, 8) == 0 && last_error() == pehost::ERROR_INVALID_FLAGS &&
+    expect(MultiByteToWideChar(932, 0, "a", 1, wb, 8) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER && MultiByteToWideChar(65001, 0x100, "a", 1, wb, 8) == 0 && last_error() == pehost::ERROR_INVALID_FLAGS &&
                MultiByteToWideChar(65001, 0, nullptr, 1, wb, 8) == 0 && MultiByteToWideChar(65001, 0, "a", 0, wb, 8) == 0 && MultiByteToWideChar(65001, 0, "a", -2, wb, 8) == 0 && MultiByteToWideChar(65001, 0, "a", 1, nullptr, 4) == 0 &&
                MultiByteToWideChar(65001, 0, "a", 1, wb, -1) == 0,
            "an unsupported code page, unknown flags, a null source, zero or bad length, and a bad buffer are all refused");
@@ -1162,7 +1172,7 @@ void kernel32_tests() {
     expect(WideCharToMultiByte(65001, 0, smile, 2, mb, 8, "?", nullptr) == 0 && WideCharToMultiByte(65001, 0, smile, 2, mb, 8, nullptr, &used) == 0 && WideCharToMultiByte(0, 0, smile, 2, mb, 8, "?", &used) == 4 && used == 0,
            "a default character is an error for UTF-8, accepted for the other code pages, and nothing is ever substituted");
     set_last_error(0);
-    expect(WideCharToMultiByte(1252, 0, smile, 2, mb, 8, nullptr, nullptr) == 0 && WideCharToMultiByte(65001, 0, nullptr, 2, mb, 8, nullptr, nullptr) == 0 && WideCharToMultiByte(65001, 0, smile, 0, mb, 8, nullptr, nullptr) == 0 &&
+    expect(WideCharToMultiByte(932, 0, smile, 2, mb, 8, nullptr, nullptr) == 0 && WideCharToMultiByte(65001, 0, nullptr, 2, mb, 8, nullptr, nullptr) == 0 && WideCharToMultiByte(65001, 0, smile, 0, mb, 8, nullptr, nullptr) == 0 &&
                WideCharToMultiByte(65001, 0, smile, 2, nullptr, 4, nullptr, nullptr) == 0 && WideCharToMultiByte(65001, 0, smile, -2, mb, 8, nullptr, nullptr) == 0,
            "an unsupported code page, a null source, zero or bad length and a bad buffer are refused");
     expect(IsDBCSLeadByteEx(0, 0x81) == 0 && IsDBCSLeadByteEx(932, 0xE0) == 0 && GetACP() == 65001, "there are no double byte lead bytes and the ANSI code page is UTF-8");
@@ -1171,10 +1181,10 @@ void kernel32_tests() {
 }
 
 
-u64 g_rec_sizes[16];
+u64 g_rec_sizes[32];
 u32 g_rec_count = 0;
 u8* recording_map(u64 bytes) {
-    if (g_rec_count < 16) g_rec_sizes[g_rec_count] = bytes;
+    if (g_rec_count < 32) g_rec_sizes[g_rec_count] = bytes;
     ++g_rec_count;
     return test_map(bytes);
 }
@@ -1268,14 +1278,13 @@ void heap_edge_tests() {
     h.init(&recording_map);
     u32 n = 0;
     while (h.alloc(250000)) ++n;
-    static const u64 want[] = { 262144, 524288, 1048576, 2097152, 2097152, 2097152, 253952 };
-    bool sizes = g_rec_count == 7;
-    for (u32 i = 0; i < 7 && i < g_rec_count; ++i) sizes = sizes && g_rec_sizes[i] == want[i];
-    expect(sizes && h.chunks() == 7 && h.mapped() == 8380416 && h.check(), "chunks double from 256 KiB up to 2 MiB, and the last is just big enough once the cap is near");
-    expect(n == 32, "thirty-two 250000 byte blocks fit in the chunks, and no more");
+    bool sizes = g_rec_count == 17;
+    for (u32 i = 0; i < 16 && i < g_rec_count; ++i) sizes = sizes && g_rec_sizes[i] == (i < 5 ? 262144ull << i : 8388608);
+    expect(sizes && g_rec_sizes[16] == 253952 && h.chunks() == 17 && h.mapped() == 100655104 && h.check(), "chunks double from 256 KiB up to 8 MiB, and the last is just big enough once the cap is near");
+    expect(n == 395, "395 blocks of 250000 bytes fit in the chunks, and no more");
     h.init(&test_map);
     u8* edge = static_cast<u8*>(h.alloc(pehost::Heap::CAP - 4096 - 32));
-    expect(edge && h.mapped() == 8384512 && h.mapped() <= pehost::Heap::CAP && h.check() && h.alloc(8192) == nullptr, "a request just under the cap maps exactly what it needs and leaves no room for more");
+    expect(edge && h.mapped() == pehost::Heap::CAP - 4096 && h.mapped() <= pehost::Heap::CAP && h.check() && h.alloc(8192) == nullptr, "a request just under the cap maps exactly what it needs and leaves no room for more");
 }
 
 void cmdline_edge_tests() {
@@ -1342,22 +1351,24 @@ void kernel32_edge_tests() {
     decode_b64(pe_sample_mingw_k32, file, &file_size);
     static pe::Image img;
     pe::parse(file, file_size, &img);
-    u8* base = map_pages(img.size_of_image + 0x20000);
-    base = reinterpret_cast<u8*>((reinterpret_cast<u64>(base) + 0xFFFF) & ~0xFFFFull);
+    u8* base = map_pages(pehost::MAX_IMAGE_PAGES * 4096ull + 0x20000);
+    base = reinterpret_cast<u8*>((reinterpret_cast<u64>(base) + 0x1FFFF) & ~0xFFFFull);
     pe::map(img, file, file_size, base, img.size_of_image);
     pehost::Prepared prepared{};
     prepared.image = img;
     prepared.base = base;
     prepared.peb = &peb;
 
-    static char longline[2100];
-    for (u32 i = 0; i < 2099; ++i) longline[i] = i % 7 == 6 ? ' ' : 'a';
-    longline[2099] = 0;
+    static char longline[pehost::MAX_COMMAND_LINE + 100];
+    for (u32 i = 0; i + 1 < sizeof(longline); ++i) longline[i] = i % 7 == 6 ? ' ' : 'a';
     static char longpath[400];
     for (u32 i = 0; i < 399; ++i) longpath[i] = 'p';
     longpath[399] = 0;
     pehost::World& w = pehost::g_world;
-    for (u32 i = 0; i < pehost::MAX_IMAGE_PAGES; ++i) w.page_prot[i] = 0xAA;
+    constexpr u32 STALE = pe::PROT_WRITE;
+    pehost::memory::reset();
+    expect(pehost::memory::note(reinterpret_cast<u64>(base), pehost::MAX_IMAGE_PAGES * 4096ull, pehost::memory::Kind::Image, 0x80, STALE) && page_native(base, 0) == STALE && page_native(base, pehost::MAX_IMAGE_PAGES - 1) == STALE,
+           "a stale record covers every page before the next attach");
     pehost::attach(prepared, pehost::all_imports(), pehost::Config{ longline, longpath });
     u32 cl = 0;
     while (w.command_line[cl]) ++cl;
@@ -1367,11 +1378,11 @@ void kernel32_edge_tests() {
     while (w.command_line_wide[wl]) ++wl;
     expect(cl == pehost::MAX_COMMAND_LINE - 1 && mp == pehost::MAX_MODULE_PATH - 1 && wl == cl && w.command_line[0] == 'a' && w.command_line[cl - 1] == longline[cl - 1],
            "an over-long command line and module path are truncated to fit with a terminator, and the wide copy matches");
-    bool beyond_clear = w.page_prot[w.image_pages] == 0xAA || w.page_prot[w.image_pages] == 0;
+    bool beyond_clear = page_native(base, w.image_pages) == 0;
     bool inside_set = true;
-    for (u32 i = 0; i < w.image_pages; ++i) inside_set = inside_set && w.page_prot[i] != 0xAA;
+    for (u32 i = 0; i < w.image_pages; ++i) inside_set = inside_set && page_native(base, i) != STALE && page_native(base, i) != 0;
     bool all_clear = true;
-    for (u32 i = w.image_pages; i < pehost::MAX_IMAGE_PAGES; ++i) all_clear = all_clear && w.page_prot[i] == 0;
+    for (u32 i = w.image_pages; i < pehost::MAX_IMAGE_PAGES; ++i) all_clear = all_clear && page_native(base, i) == 0;
     expect(inside_set && all_clear && beyond_clear, "attach overwrites stale protection for every page, inside and beyond the image");
 
     pehost::attach(prepared, pehost::all_imports(), pehost::Config{ "C:\\dir\\prog.exe", "C:\\dir\\prog.exe" });
@@ -1469,14 +1480,14 @@ void kernel32_edge_tests() {
         for (u32 k = 0; k < runs[i].pages; ++k) {
             u32 page = runs[i].first_page + k;
             u32 end = page;
-            while (end < w.image_pages && w.page_prot[end] == w.page_prot[page]) ++end;
+            while (end < w.image_pages && page_native(base, end) == page_native(base, page)) ++end;
             u8* at = base + page * 4096ull;
             regions = regions && VirtualQuery(at + 4095, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.base_address == reinterpret_cast<u64>(at) && mbi.region_size == (end - page) * 4096ull;
         }
     }
     expect(regions, "VirtualQuery reports the true region for every planned run, from the last byte of each of its pages: the base is the page and the size runs to where the protection changes");
-    expect(VirtualQuery(base + (w.image_pages - 1) * 4096ull, &mbi, sizeof(mbi)) == sizeof(mbi) && VirtualQuery(base + w.image_pages * 4096ull - 1, &mbi, sizeof(mbi)) == sizeof(mbi) && VirtualQuery(base + w.image_pages * 4096ull, &mbi, sizeof(mbi)) == 0,
-           "the last image byte is queryable and the next is not");
+    expect(VirtualQuery(base + (w.image_pages - 1) * 4096ull, &mbi, sizeof(mbi)) == sizeof(mbi) && VirtualQuery(base + w.image_pages * 4096ull - 1, &mbi, sizeof(mbi)) == sizeof(mbi) && VirtualQuery(base + w.image_pages * 4096ull, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.state == 0x10000,
+           "the last image byte belongs to the image and the next is free");
 
     u64 text_rva = 0;
     for (u32 i = 0; i < img.section_count; ++i) {
@@ -1490,18 +1501,18 @@ void kernel32_edge_tests() {
     g_rec = Recorder{};
     expect(VirtualProtect(text + 4095, 2, 4, &old) == 1 && g_rec.protect_bytes == 8192 && g_rec.protect_at == text, "a range straddling a page boundary covers both pages");
     u32 first_page = static_cast<u32>(text_rva / 4096);
-    expect(w.page_prot[first_page] == (pe::PROT_READ | pe::PROT_WRITE) && w.page_prot[first_page + 1] == (pe::PROT_READ | pe::PROT_WRITE) && w.page_prot[first_page - 1] != (pe::PROT_READ | pe::PROT_WRITE),
+    expect(page_native(base, first_page) == (pe::PROT_READ | pe::PROT_WRITE) && page_native(base, first_page + 1) == (pe::PROT_READ | pe::PROT_WRITE) && page_native(base, first_page - 1) != (pe::PROT_READ | pe::PROT_WRITE),
            "exactly the pages in the range are recorded as changed");
     VirtualProtect(text, 8192, 0x20, &old);
     g_rec = Recorder{};
     u8* at_base = base;
-    expect(VirtualProtect(at_base, 1, 2, &old) == 1 && g_rec.protect_at == base && g_rec.protect_bytes == 4096, "protecting the first byte of the image works");
+    expect(VirtualProtect(at_base, 1, 4, &old) == 1 && old == 2 && g_rec.protect_at == base && g_rec.protect_bytes == 4096, "protecting the first byte of the image works");
     u64 whole = static_cast<u64>(w.image_pages) * 4096;
     g_rec = Recorder{};
-    expect(VirtualProtect(base + whole - 1, 1, 2, &old) == 1 && g_rec.protect_at == base + whole - 4096 && VirtualProtect(base + whole - 1, 2, 2, &old) == 0, "the last byte of the image can be protected and one more cannot");
+    expect(VirtualProtect(base + whole - 1, 1, 4, &old) == 1 && g_rec.protect_at == base + whole - 4096 && VirtualProtect(base + whole - 1, 2, 4, &old) == 0, "the last byte of the image can be protected and one more cannot");
     expect(VirtualProtect(base, whole, 2, &old) == 1 && g_rec.protect_bytes == whole && VirtualProtect(base, whole + 1, 2, &old) == 0, "the whole image can be protected and not one byte more");
     set_last_error(0);
-    expect(VirtualProtect(base + whole, 1, 2, &old) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER && VirtualProtect(base - 1, 1, 2, &old) == 0, "just past either end is invalid");
+    expect(VirtualProtect(base + whole, 1, 2, &old) == 0 && last_error() == pehost::ERROR_INVALID_ADDRESS && VirtualProtect(base - 1, 1, 2, &old) == 0, "just past either end is invalid");
     g_rec = Recorder{};
     expect(VirtualProtect(base + whole + 4096, 1, 2, &old) == 0 && VirtualProtect(base + 3 * whole, 8, 2, &old) == 0 && g_rec.protects == 0, "well past the end is invalid and nothing is asked of the platform");
     pehost::attach(prepared, pehost::all_imports(), pehost::Config{ "C:\\dir\\prog.exe", "C:\\dir\\prog.exe" });
@@ -1513,7 +1524,7 @@ void kernel32_edge_tests() {
         u32 n = w.image_pages;
         MemoryBasicInformation q;
         u32 old_prot = 0;
-        bool readable_tail = w.page_prot[n - 1] == pe::PROT_READ && w.page_prot[n - 2] == pe::PROT_READ && w.page_prot[n] == 0;
+        bool readable_tail = page_native(base, n - 1) == pe::PROT_READ && page_native(base, n - 2) == pe::PROT_READ && page_native(base, n) == 0;
         bool two_pages = VirtualQuery(base + (n - 2) * 4096ull, &q, sizeof(q)) == sizeof(q) && q.protect == 2 && q.region_size == 8192;
         bool revoked = VirtualProtect(base + (n - 1) * 4096ull, 1, 1, &old_prot) == 1;
         bool one_page = VirtualQuery(base + (n - 1) * 4096ull, &q, sizeof(q)) == sizeof(q) && q.protect == 1 && q.region_size == 4096;
@@ -1524,7 +1535,7 @@ void kernel32_edge_tests() {
         pehost::attach(fewer, pehost::all_imports(), pehost::Config{ "p", "p" });
         u32 m = w.image_pages;
         bool clipped = true;
-        for (u32 i = m; i < pehost::MAX_IMAGE_PAGES; ++i) clipped = clipped && w.page_prot[i] == 0;
+        for (u32 i = m; i < pehost::MAX_IMAGE_PAGES; ++i) clipped = clipped && page_native(base, i) == 0;
         expect(m == n - 3, "an image shrunk by a page has one page fewer");
         expect(clipped, "protections are never recorded beyond the end of the image");
     }
@@ -1635,18 +1646,25 @@ void msvcrt_tests() {
     g_rec = Recorder{};
     expect(crt::puts("line") == 0 && g_rec.writes == 2 && g_rec.last_stream == 1 && same(g_rec.last_text, "\n"), "puts writes the text and a newline to standard output");
     expect(crt::fflush(nullptr) == 0 && crt::fflush(&g_iob[1]) == 0 && crt::fflush(&g_iob[2]) == 0 && crt::fflush(&g_iob[0]) == 0 && crt::fflush(&other) == -1, "fflush succeeds on the standard streams");
+    char room[64];
+    expect(crt::setvbuf(&g_iob[1], nullptr, 4, 0) == 0 && crt::setvbuf(&g_iob[2], room, 0, sizeof(room)) == 0 && crt::setvbuf(&g_iob[0], nullptr, 0x40, 2) == 0 && crt::setvbuf(&g_iob[1], room, 0, 0x7FFFFFFF) == 0,
+           "setvbuf accepts the three modes with a size the C runtime allows");
+    crt::errno_ref() = 0;
+    bool refused = crt::setvbuf(&g_iob[1], room, 0, 1) != 0 && crt::setvbuf(&g_iob[1], room, 0x40, 0x80000000ull) != 0 && crt::setvbuf(&g_iob[1], room, 1, 64) != 0;
+    expect(refused && crt::errno_ref() == 22, "setvbuf refuses a size below 2 or above INT_MAX and an unknown mode with EINVAL");
+    expect(crt::setvbuf(&other, room, 0, 64) != 0 && crt::errno_ref() == 9, "setvbuf refuses a stream it does not know");
 
     g_rec = Recorder{};
     expect(crt::printf("v=%d", 42) == 4 && g_rec.last_stream == 1 && same(g_rec.last_text, "v=42") && crt::fprintf(&g_iob[2], "e%s", "rr") == 3 && g_rec.last_stream == 2, "printf and fprintf reach the console streams");
     *crt::_errno() = 0;
-    expect(crt::printf("%f", 1) == -1 && *crt::_errno() == ERR_INVAL && crt::fprintf(&other, "x") == -1, "an unsupported conversion or stream makes printf fail");
+    expect(crt::printf("%n", 1) == -1 && *crt::_errno() == ERR_INVAL && crt::fprintf(&other, "x") == -1, "an unsupported conversion or stream makes printf fail");
     char buf[16];
     expect(crt::sprintf(buf, "%d-%s", 5, "ab") == 4 && same(buf, "5-ab") && crt::_snprintf(buf, 16, "%u", 9u) == 1 && same(buf, "9"), "sprintf and _snprintf");
 
     void* m = crt::malloc(100);
     expect(m != nullptr && pehost::g_world.heap.owns(m), "malloc allocates from the process heap");
     *crt::_errno() = 0;
-    expect(crt::malloc(64u << 20) == nullptr && *crt::_errno() == ERR_NOMEM && crt::calloc(~0ull, 2) == nullptr && *crt::_errno() == ERR_NOMEM, "malloc past the cap and an overflowing calloc fail with ENOMEM");
+    expect(crt::malloc(128u << 20) == nullptr && *crt::_errno() == ERR_NOMEM && crt::calloc(~0ull, 2) == nullptr && *crt::_errno() == ERR_NOMEM, "malloc past the cap and an overflowing calloc fail with ENOMEM");
     u8* c = static_cast<u8*>(crt::calloc(7, 9));
     bool zero = c != nullptr;
     for (u32 i = 0; zero && i < 63; ++i) zero = c[i] == 0;
@@ -1664,7 +1682,7 @@ void msvcrt_tests() {
     u8* r2 = static_cast<u8*>(crt::malloc(30));
     for (u32 i = 0; i < 30; ++i) r2[i] = static_cast<u8>(i);
     *crt::_errno() = 0;
-    expect(crt::realloc(r2, 64u << 20) == nullptr && *crt::_errno() == ERR_NOMEM && pehost::g_world.heap.owns(r2) && r2[29] == 29, "a failed realloc leaves the old block valid");
+    expect(crt::realloc(r2, 128u << 20) == nullptr && *crt::_errno() == ERR_NOMEM && pehost::g_world.heap.owns(r2) && r2[29] == 29, "a failed realloc leaves the old block valid");
     crt::free(r2);
     crt::free(m);
 
@@ -1719,6 +1737,37 @@ void msvcrt_tests() {
     crt::strcat(s1, "zw");
     expect(same(s1, "xyzw") && crt::strcpy(s1, "") == s1 && crt::strlen(s1) == 0, "strcpy and strcat");
     static const u16 w3[] = { 'a', 'b', 'c', 0 };
+    {
+        u32 rng = 11, wrong = 0;
+        auto roll = [&](u32 n) { rng = rng * 1103515245u + 12345u; return (rng >> 16) % n; };
+        static const u16 letters[] = { 'a', 'A', 'b', 'B', '[', 0xE9, 0xC9, 0xFFFD };
+        auto sign = [](i64 v) { return (v > 0) - (v < 0); };
+        for (u32 round = 0; round < 20000; ++round) {
+            u16 a[24], b[24], c[48];
+            wchar_t wa[24], wb[24], wc[48], fa[24], fb[24];
+            const u32 na = roll(9), nb = roll(9), n = roll(12);
+            for (u32 i = 0; i <= na; ++i) wa[i] = a[i] = i < na ? letters[roll(8)] : 0;
+            for (u32 i = 0; i <= nb; ++i) wb[i] = b[i] = i < nb ? (i < na && roll(4) ? a[i] : letters[roll(8)]) : 0;
+            for (u32 i = 0; i <= na; ++i) fa[i] = wa[i] < 128 ? towlower(static_cast<wint_t>(wa[i])) : wa[i];
+            for (u32 i = 0; i <= nb; ++i) fb[i] = wb[i] < 128 ? towlower(static_cast<wint_t>(wb[i])) : wb[i];
+            const wchar_t* hit = ::wcspbrk(wa, wb);
+            const u16* mine = crt::wcspbrk(a, b);
+            bool ok = sign(crt::wcscmp(a, b)) == sign(::wcscmp(wa, wb)) && sign(crt::wcsncmp(a, b, n)) == sign(::wcsncmp(wa, wb, n)) &&
+                      sign(crt::_wcsicmp(a, b)) == sign(::wcscmp(fa, fb)) && sign(crt::_wcsnicmp(a, b, n)) == sign(::wcsncmp(fa, fb, n)) &&
+                      crt::wcsspn(a, b) == ::wcsspn(wa, wb) && crt::wcscspn(a, b) == ::wcscspn(wa, wb) && (hit ? mine == a + (hit - wa) : mine == nullptr);
+            for (u32 i = 0; i < 48; ++i) wc[i] = c[i] = 7;
+            ok = ok && crt::wcsncpy(c, a, n) == c;
+            ::wcsncpy(wc, wa, n);
+            for (u32 i = 0; i < 48; ++i) ok = ok && c[i] == wc[i];
+            crt::wcscpy(c, a);
+            ::wcscpy(wc, wa);
+            ok = ok && crt::wcsncat(c, b, n) == c;
+            ::wcsncat(wc, wb, n);
+            for (u32 i = 0; i < 48; ++i) ok = ok && c[i] == wc[i];
+            wrong += !ok;
+        }
+        expect(wrong == 0, "comparing, searching and bounded copying of wide strings give what the C library here gives, over 20,000 random pairs");
+    }
     expect(crt::wcslen(w3) == 3 && crt::wcslen(w3 + 3) == 0 && crt::getenv("PATH") == nullptr, "wcslen and getenv");
     {
         u32 ctype_bad = 0;
@@ -1806,7 +1855,7 @@ void msvcrt_tests() {
 
     expect(crt::__setusermatherr(reinterpret_cast<void*>(8)) == nullptr && crt::__setusermatherr(nullptr) == reinterpret_cast<void*>(8), "__setusermatherr returns the previous handler");
     crt::__set_app_type(1);
-    expect(g_app_type == 1 && crt::___lc_codepage_func() == 0 && crt::___mb_cur_max_func() == 1 && crt::__C_specific_handler(nullptr, nullptr, nullptr, nullptr) == 1, "start-up helpers");
+    expect(g_app_type == 1 && crt::___lc_codepage_func() == 0 && crt::___mb_cur_max_func() == 1, "start-up helpers");
     crt::_lock(8);
     crt::_unlock(8);
 
@@ -1865,12 +1914,27 @@ void msvcrt_tests() {
     for (u32 i = 0; i < 32; ++i) full = full && crt::_onexit(reinterpret_cast<void*>(&ms_say_one)) != nullptr;
     expect(full && crt::_onexit(reinterpret_cast<void*>(&ms_say_one)) == nullptr && crt::atexit(reinterpret_cast<void*>(&ms_say_one)) == -1 && crt::atexit(nullptr) == -1, "32 exit handlers fit, the 33rd is refused");
     crt::reset();
-    for (u32 i = 0; i < 70; ++i) {
-        pehost::g_world.command_line[i * 2] = 'a';
-        pehost::g_world.command_line[i * 2 + 1] = ' ';
+    static char many[pehost::MAX_COMMAND_LINE];
+    constexpr u32 MANY = pehost::MAX_COMMAND_LINE / 2 - 1;
+    for (u32 i = 0; i < MANY; ++i) {
+        many[i * 2] = static_cast<char>('a' + i % 26);
+        many[i * 2 + 1] = ' ';
     }
-    pehost::g_world.command_line[140] = 0;
-    expect(crt::__getmainargs(&argc, &argv, &envp, 0, nullptr) == -1, "a command line with too many arguments makes __getmainargs fail");
+    char* kept_line = pehost::g_world.command_line;
+    pehost::g_world.command_line = many;
+    bool each = crt::__getmainargs(&argc, &argv, &envp, 0, nullptr) == 0 && argc == static_cast<i32>(MANY) && argv[MANY] == nullptr;
+    for (u32 i = 0; each && i < MANY; ++i) each = argv[i][0] == static_cast<char>('a' + i % 26) && argv[i][1] == 0;
+    expect(each, "the longest command line gives every one of its 16,383 arguments");
+    pehost::g_world.command_line = kept_line;
+    crt::reset();
+    pehost::g_extra = pehost::Extra{};
+    expect(crt::getenv("ANY") == nullptr && pehost::win32::SetEnvironmentVariableA("Any", "thing=1") == 1 && pehost::win32::SetEnvironmentVariableA("Two", "") == 1, "a variable set before the C runtime looks");
+    crt::reset();
+    const char* any = crt::getenv("ANY");
+    expect(any && strncmp(any, "thing=1", 8) == 0 && crt::getenv("Two") && crt::getenv("Two")[0] == 0 && crt::getenv("An") == nullptr && crt::getenv("Anyy") == nullptr, "getenv finds a variable by its whole name in any case and gives everything after the first equals sign");
+    expect(crt::__getmainargs(&argc, &argv, &envp, 0, nullptr) == 0 && strncmp(envp[0], "Any=thing=1", 12) == 0 && strncmp(envp[1], "Two=", 5) == 0 && envp[2] == nullptr, "main gets the environment as NAME=value strings ended by a null");
+    pehost::g_extra = pehost::Extra{};
+    crt::reset();
 }
 
 }
@@ -2012,13 +2076,13 @@ void ucrt_tests() {
     expect(u::_configure_narrow_argv(0) == 0 && *u::__p___argc() == 0 && (*u::__p___argv())[0] == nullptr, "mode 0 means no arguments");
     u::reset();
     expect(u::_configure_wide_argv(0) == 0 && *u::__p___argc() == 0 && (*u::__p___wargv())[0] == nullptr, "mode 0 for the wide vector means no arguments either");
-    for (u32 i = 0; i < 70; ++i) {
+    for (u32 i = 0; i < 700; ++i) {
         w.command_line[i * 2] = 'a';
         w.command_line[i * 2 + 1] = ' ';
     }
-    w.command_line[140] = 0;
+    w.command_line[1400] = 0;
     u::reset();
-    expect(u::_configure_narrow_argv(1) == crt::ERR_NOMEM && u::_configure_wide_argv(1) == crt::ERR_NOMEM, "a command line with too many arguments is ENOMEM");
+    expect(u::_configure_narrow_argv(1) == 0 && u::_configure_wide_argv(1) == 0 && *u::__p___argc() == 700 && wide_is((*u::__p___wargv())[699], "a") && (*u::__p___wargv())[700] == nullptr, "seven hundred arguments arrive in both widths");
     w.command_line[0] = 0;
     u::reset();
     expect(u::_configure_narrow_argv(1) == 0 && *u::__p___argc() == 0 && (*u::__p___argv())[0] == nullptr && u::_configure_wide_argv(1) == 0 && (*u::__p___wargv())[0] == nullptr, "an empty command line has no arguments");
@@ -2042,7 +2106,7 @@ void ucrt_tests() {
     g_rec = Recorder{};
     expect(fpr(0, &crt::g_iob[1], "n=%d %s", 12, "ok") == 7 && g_rec.last_stream == 1 && same(g_rec.last_text, "n=12 ok") && fpr(4, &crt::g_iob[2], "e") == 1 && g_rec.last_stream == 2, "__stdio_common_vfprintf prints to the standard streams whatever the options");
     *crt::_errno() = 0;
-    expect(fpr(0, &crt::g_iob[0], "x") == -1 && *crt::_errno() == crt::ERR_BADF && fpr(0, &crt::g_iob[1], "%f", 1) == -1 && *crt::_errno() == crt::ERR_INVAL, "an unusable stream or an unsupported conversion fails");
+    expect(fpr(0, &crt::g_iob[0], "x") == -1 && *crt::_errno() == crt::ERR_BADF && fpr(0, &crt::g_iob[1], "%n", 1) == -1 && *crt::_errno() == crt::ERR_INVAL, "an unusable stream or an unsupported conversion fails");
     expect(u::__stdio_common_vfwprintf(0, &crt::g_iob[1], nullptr, nullptr, pehost::fmt::VaList{}) == -1, "wide printf reports failure");
 
     char buf[16];
@@ -2069,9 +2133,9 @@ void ucrt_tests() {
     expect(snp(0, buf, ~0ull, "%d", 42) == 2 && same(buf, "42"), "an unbounded count behaves like sprintf");
     *crt::_errno() = 0;
     fill();
-    expect(snp(2, buf, 8, "%f", 1) == -1 && buf[0] == 0 && *crt::_errno() == crt::ERR_INVAL, "a failing conversion returns -1 with an empty string");
+    expect(snp(2, buf, 8, "%n", 1) == -1 && buf[0] == 0 && *crt::_errno() == crt::ERR_INVAL, "a failing conversion returns -1 with an empty string");
     fill();
-    expect(snp(0, buf, 0, "%f", 1) == -1 && buf[0] == 'Z', "a failing conversion with no buffer writes nothing");
+    expect(snp(0, buf, 0, "%n", 1) == -1 && buf[0] == 'Z', "a failing conversion with no buffer writes nothing");
 
     crt::reset();
     g_rec = Recorder{};
@@ -2104,8 +2168,8 @@ void ucrt_tests() {
 
     g_two_count = 0;
     u32 registered = 0;
-    while (registered < 4000000 && u::_register_onexit_function(&table, reinterpret_cast<void*>(&order_two)) == 0) ++registered;
-    expect(registered < 4000000 && registered >= 8 && table.last - table.first == registered && table.last <= table.end, "registration fails cleanly when the heap cannot grow the table");
+    while (registered < 20000000 && u::_register_onexit_function(&table, reinterpret_cast<void*>(&order_two)) == 0) ++registered;
+    expect(registered < 20000000 && registered >= 8 && table.last - table.first == registered && table.last <= table.end, "registration fails cleanly when the heap cannot grow the table");
     void** keep = table.first;
     expect(u::_register_onexit_function(&table, reinterpret_cast<void*>(&order_two)) == -1 && table.first == keep && table.last - table.first == registered, "a failed registration leaves the table as it was");
     expect(u::_execute_onexit_table(&table) == 0 && g_two_count == registered, "and every registered entry still runs");
@@ -2655,23 +2719,20 @@ void extended_tests() {
         u64 l = 1;
         AcquireSRWLockShared(&l);
     });
-    ChildResult raised = in_child([] { RaiseException(0xE0001234u, 0, 0, nullptr); });
-    ChildResult unwound = in_child([] { RtlUnwind(nullptr, nullptr, nullptr, nullptr); });
-    ChildResult virtual_unwound = in_child([] { RtlVirtualUnwind(0, 0, 0, nullptr, nullptr, nullptr, nullptr, nullptr); });
     expect(infinite.exited && static_cast<u32>(infinite.code) == STATUS_POSSIBLE_DEADLOCK && contains(infinite.out, "no other thread can end"), "an infinite wait that nothing can end stops the process instead of hanging");
     expect(contended.exited && static_cast<u32>(contended.code) == STATUS_POSSIBLE_DEADLOCK && shared_blocked.exited && static_cast<u32>(shared_blocked.code) == STATUS_POSSIBLE_DEADLOCK,
            "taking a lock nobody can release stops the process");
-    expect(raised.exited && static_cast<u32>(raised.code) == 0xE0001234u && contains(raised.out, "status 0xE0001234") && unwound.exited && static_cast<u32>(unwound.code) == STATUS_NOT_SUPPORTED &&
-               virtual_unwound.exited && static_cast<u32>(virtual_unwound.code) == STATUS_NOT_SUPPORTED && contains(unwound.out, "unwinding is not supported"),
-           "an exception that nothing can handle or unwind ends the process with its code and says why");
     pehost::g_runtime = &ext;
 
-    u8 context[1232];
+    alignas(16) u8 context[1232];
     for (u8& b : context) b = 0xCC;
-    RtlCaptureContext(context);
+    RtlCaptureContextEntry(reinterpret_cast<pehost::seh::Context*>(context));
+    u64 captured_rsp, captured_rip;
+    __builtin_memcpy(&captured_rsp, context + 0x98, 8);
+    __builtin_memcpy(&captured_rip, context + 0xF8, 8);
     u64 base_out = 77;
-    expect(*reinterpret_cast<u32*>(context + 0x30) == 0x10000F && context[0] == 0 && context[1231] == 0 && RtlLookupFunctionEntry(0x1000, &base_out, nullptr) == nullptr && base_out == 0 && UnhandledExceptionFilter(nullptr) == 0,
-           "context capture fills a CONTEXT and function lookup finds no unwind data");
+    expect(*reinterpret_cast<u32*>(context + 0x30) == 0x10000F && captured_rsp <= reinterpret_cast<u64>(context) && reinterpret_cast<u64>(context) - captured_rsp < 0x100000 && captured_rip != 0 && RtlLookupFunctionEntry(0x1000, &base_out, nullptr) == nullptr && base_out == 0 && UnhandledExceptionFilter(nullptr) == 0,
+           "context capture records the caller and function lookup finds no unwind data outside a program");
     alignas(4096) static u8 fake_image[8192];
     w.image = fake_image;
     w.image_pages = 2;
@@ -2723,7 +2784,20 @@ void extended_tests() {
     expect(GetFileType(HANDLE_STDOUT) == 3 && GetFileType(HANDLE_STDIN) == 3 && GetFileType(0x100) == 0 && last_error() == pehost::ERROR_INVALID_HANDLE, "standard handles are character devices and unknown handles are not files");
     expect(GetConsoleMode(HANDLE_STDOUT, nullptr) == 0 && last_error() == pehost::ERROR_INVALID_HANDLE && SetConsoleMode(HANDLE_STDOUT, 0) == 0 && GetConsoleScreenBufferInfo(HANDLE_STDOUT, nullptr) == 0 && ReadConsoleW(HANDLE_STDIN, nullptr, 0, nullptr, nullptr) == 0,
            "console queries fail as they do for a redirected handle");
-    expect(GetConsoleOutputCP() == 65001 && GetConsoleCP() == 65001 && GetOEMCP() == 65001 && SetConsoleCtrlHandler(nullptr, 1) == 0 && last_error() == pehost::ERROR_NOT_SUPPORTED && SetStdHandle(0xFFFFFFF5u, 1) == 0, "code pages are UTF-8 and handler and handle changes are refused");
+    expect(GetConsoleOutputCP() == 65001 && GetConsoleCP() == 65001 && GetOEMCP() == 65001, "code pages are UTF-8");
+    expect(SetStdHandle(0xFFFFFFF5u, 0x77) == 1 && GetStdHandle(0xFFFFFFF5u) == 0x77 && GetStdHandle(0xFFFFFFF4u) == HANDLE_STDERR && SetStdHandle(0xFFFFFFF5u, HANDLE_STDOUT) == 1 && GetStdHandle(0xFFFFFFF5u) == HANDLE_STDOUT && SetStdHandle(1, 2) == 0 && last_error() == pehost::ERROR_INVALID_HANDLE,
+           "a standard handle can be replaced and put back, and a wrong name is refused");
+    {
+        void* one = &g_stdin_feed;
+        void* two = &g_stdin_taken;
+        bool room = SetConsoleCtrlHandler(nullptr, 1) == 1;
+        for (u32 i = 0; i < MAX_CONTROL_HANDLERS; ++i) room = room && SetConsoleCtrlHandler(one, 1) == 1;
+        bool full = SetConsoleCtrlHandler(two, 1) == 0 && last_error() == pehost::ERROR_NOT_ENOUGH_MEMORY;
+        bool missing = SetConsoleCtrlHandler(two, 0) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER;
+        bool gone = true;
+        for (u32 i = 0; i < MAX_CONTROL_HANDLERS; ++i) gone = gone && SetConsoleCtrlHandler(one, 0) == 1;
+        expect(room && full && missing && gone && SetConsoleCtrlHandler(one, 0) == 0, "console handlers are kept, removed one at a time, and a missing or seventeenth one is refused");
+    }
 
     u32 written = 99;
     g_rec = Recorder{};
@@ -2757,8 +2831,13 @@ void extended_tests() {
     expect(SetFilePointerEx(fh, -100, &pos, 1) == 0 && last_error() == pehost::ERROR_NEGATIVE_SEEK && SetFilePointerEx(fh, 0, &pos, 3) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER && SetFilePointerEx(fh, 0, &pos, 1) == 1 && pos == 11,
            "a seek before the start or with a bad method fails and keeps the position");
     expect(SetFilePointerEx(fh, 500, &pos, 0) == 1 && ReadFile(fh, buf, 4, &got, nullptr) == 1 && got == 0 && SetFilePointerEx(fh, 0, &pos, 1) == 1 && pos == 500, "seeking past the end is allowed and reads nothing there");
-    expect(ReadFile(fh, buf, 4, &got, &got) == 0 && last_error() == pehost::ERROR_NOT_SUPPORTED && got == 0 && SetEndOfFile(fh) == 0 && last_error() == pehost::ERROR_ACCESS_DENIED && SetEndOfFile(0x104) == 0 && last_error() == pehost::ERROR_INVALID_HANDLE,
-           "overlapped reads and truncation are refused");
+    pehost::Overlapped at{};
+    at.offset = 6;
+    expect(ReadFile(fh, buf, 4, &got, &at) == 1 && got == 4 && strncmp(buf, "worl", 4) == 0 && at.internal == 0 && at.transferred == 4 && SetFilePointerEx(fh, 0, &pos, 1) == 1 && pos == 10, "a read with an OVERLAPPED starts at its offset and moves the position of an ordinary handle");
+    at.offset = 11;
+    expect(ReadFile(fh, buf, 4, &got, &at) == 0 && last_error() == pehost::ERROR_HANDLE_EOF && got == 0 && at.internal == pehost::STATUS_END_OF_FILE && WriteFile(fh, buf, 4, &got, nullptr) == 0, "and at the end of the file it fails with the end-of-file error");
+    expect(SetEndOfFile(fh) == 0 && last_error() == pehost::ERROR_ACCESS_DENIED && SetEndOfFile(0x104) == 0 && last_error() == pehost::ERROR_INVALID_HANDLE,
+           "truncation is refused");
     g_stdin_feed = "";
     g_stdin_taken = 0;
     expect(ReadFile(HANDLE_STDIN, buf, 4, &got, nullptr) == 1 && got == 0 && ReadFile(0x104, buf, 4, &got, nullptr) == 0 && last_error() == pehost::ERROR_INVALID_HANDLE && GetFileSizeEx(0x104, &size) == 0 && SetFilePointerEx(0x104, 0, &pos, 0) == 0,
@@ -2773,8 +2852,8 @@ void extended_tests() {
     expect(CreateFileA("dir\\a.txt", 0x80000000u, 1, nullptr, 3, 0, 0) == INVALID_HANDLE && last_error() == pehost::ERROR_PATH_NOT_FOUND && CreateFileA("..", 0x80000000u, 1, nullptr, 3, 0, 0) == INVALID_HANDLE && CreateFileA(nullptr, 0, 0, nullptr, 3, 0, 0) == INVALID_HANDLE && last_error() == pehost::ERROR_INVALID_PARAMETER,
            "a path with a separator is not found and a null name is invalid");
     expect(CreateFileA("a.txt", 0x40000000u, 1, nullptr, 3, 0, 0) == INVALID_HANDLE && last_error() == pehost::ERROR_ACCESS_DENIED && CreateFileA("a.txt", 0x80000000u, 1, nullptr, 2, 0, 0) == INVALID_HANDLE && last_error() == pehost::ERROR_ACCESS_DENIED &&
-               CreateFileA("a.txt", 0x80000000u, 1, nullptr, 3, 0x40000000u, 0) == INVALID_HANDLE && last_error() == pehost::ERROR_NOT_SUPPORTED && g_fake_opened == 2,
-           "write access, creating dispositions and overlapped files are refused before the file is touched");
+               g_fake_opened == 2,
+           "write access and creating dispositions are refused before the file is touched");
     u64 bh = CreateFileW(wide("b.dat"), 0x80000000u, 1, nullptr, 3, 0, 0);
     expect(bh == 0x100 && CreateFileW(wide("nope"), 0x80000000u, 1, nullptr, 3, 0, 0) == INVALID_HANDLE && last_error() == pehost::ERROR_FILE_NOT_FOUND && CreateFileW(nullptr, 0, 0, nullptr, 3, 0, 0) == INVALID_HANDLE && last_error() == pehost::ERROR_INVALID_PARAMETER,
            "the wide open is the narrow open");
@@ -2835,10 +2914,7 @@ void extended_tests() {
     expect(GetTempPathA(8, temp) == 1 && same(temp, "\\") && GetTempPathA(1, temp) == 2, "the temporary directory is the root");
     u16 wtemp[8] = { 7, 7, 7, 7, 7, 7, 7, 7 };
     expect(GetTempPathW(8, wtemp) == 1 && wtemp[0] == '\\' && wtemp[1] == 0 && GetTempPathW(1, wtemp) == 2, "the wide temporary directory is the root, and a buffer of one is too small");
-    expect(AreFileApisANSI() == 1 && RtlCaptureStackBackTrace(0, 8, nullptr, nullptr) == 0, "the file APIs are ANSI and no stack is captured");
-    u32 stack_hash = 5;
-    void* frames[4];
-    expect(RtlCaptureStackBackTrace(0, 4, frames, &stack_hash) == 0 && stack_hash == 0, "a stack capture reports no frames and a zero hash");
+    expect(AreFileApisANSI() == 1, "the file APIs are ANSI");
     FlushProcessWriteBuffers();
     set_last_error(0);
     expect(CreateHardLinkW(nullptr, nullptr, nullptr) == 0 && last_error() == pehost::ERROR_NOT_SUPPORTED, "hard links are refused as unsupported");
@@ -2870,26 +2946,38 @@ void extended_tests() {
     longv[299] = 0;
     longv[255] = 0;
     expect(SetEnvironmentVariableA("A=B", "x") == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER && SetEnvironmentVariableA("", "x") == 0 && SetEnvironmentVariableA(nullptr, "x") == 0 && SetEnvironmentVariableA("L", longv) == 1, "bad names are rejected and a 255 character value fits");
-    longv[255] = 'v';
-    longv[256] = 0;
-    expect(SetEnvironmentVariableA("L2", longv) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER, "a 256 character value does not fit");
+    static char huge[MAX_ENV_TEXT + 2];
+    for (u32 i = 0; i < MAX_ENV_TEXT; ++i) huge[i] = 'v';
+    huge[MAX_ENV_TEXT - 2] = 0;
+    static char back[MAX_ENV_TEXT + 2];
+    expect(SetEnvironmentVariableA("L2", huge) == 1 && GetEnvironmentVariableA("L2", back, sizeof(back)) == MAX_ENV_TEXT - 2 && strlen(back) == MAX_ENV_TEXT - 2, "a name and value of 32,767 characters together fit and come back whole");
+    huge[MAX_ENV_TEXT - 2] = 'v';
+    huge[MAX_ENV_TEXT - 1] = 0;
+    expect(SetEnvironmentVariableA("L2", huge) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER, "one character more does not");
+    static u16 wide_name[300];
+    for (u32 i = 0; i < 299; ++i) wide_name[i] = 0x20AC;
+    static char narrow_name[900];
+    for (u32 i = 0; i < 299; ++i) narrow_name[i * 3] = '\xE2', narrow_name[i * 3 + 1] = '\x82', narrow_name[i * 3 + 2] = '\xAC';
+    expect(SetEnvironmentVariableW(wide_name, wide("euro")) == 1 && GetEnvironmentVariableA(narrow_name, ebuf, 300) == 4 && same(ebuf, "euro") && GetEnvironmentVariableW(wide_name, webuf, 16) == 4, "a wide name that needs three bytes a character is kept whole");
+    expect(env_seed("SEED=a=b") && GetEnvironmentVariableA("seed", ebuf, 300) == 3 && same(ebuf, "a=b") && !env_seed("=C:=x") && !env_seed("NOVALUE") && !env_seed(""), "start-up entries split at the first equals sign and nameless ones are skipped");
     g_extra = Extra{};
     bool env_full = true;
     char nm[8];
     for (u32 i = 0; i < MAX_ENV; ++i) {
         nm[0] = 'N';
-        nm[1] = static_cast<char>('a' + i / 10);
-        nm[2] = static_cast<char>('a' + i % 10);
-        nm[3] = 0;
+        nm[1] = static_cast<char>('0' + i / 100);
+        nm[2] = static_cast<char>('0' + i / 10 % 10);
+        nm[3] = static_cast<char>('0' + i % 10);
+        nm[4] = 0;
         env_full = env_full && SetEnvironmentVariableA(nm, "v") == 1;
     }
-    expect(env_full && SetEnvironmentVariableA("OneTooMany", "v") == 0 && last_error() == pehost::ERROR_NOT_ENOUGH_MEMORY, "the table holds 32 variables and the next one fails");
+    expect(env_full && SetEnvironmentVariableA("OneTooMany", "v") == 0 && last_error() == pehost::ERROR_NOT_ENOUGH_MEMORY, "the table holds 256 variables and the next one fails");
     g_extra = Extra{};
 
-    expect(GetUserDefaultLCID() == 0x409 && GetSystemDefaultLCID() == 0x409 && IsValidLocale(0x409, 1) == 1 && IsValidLocale(0x411, 1) == 0 && IsValidCodePage(65001) == 1 && IsValidCodePage(1252) == 0, "locale and code page validity");
+    expect(GetUserDefaultLCID() == 0x409 && GetSystemDefaultLCID() == 0x409 && IsValidLocale(0x409, 1) == 1 && IsValidLocale(0x411, 1) == 0 && IsValidCodePage(65001) == 1 && IsValidCodePage(932) == 0, "locale and code page validity");
     u8 cpinfo[20];
     for (u8& b : cpinfo) b = 0xAA;
-    expect(GetCPInfo(65001, cpinfo) == 1 && *reinterpret_cast<u32*>(cpinfo) == 4 && cpinfo[4] == '?' && cpinfo[5] == 0 && cpinfo[19] == 0 && GetCPInfo(1252, cpinfo) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER && GetCPInfo(65001, nullptr) == 0, "GetCPInfo describes UTF-8");
+    expect(GetCPInfo(65001, cpinfo) == 1 && *reinterpret_cast<u32*>(cpinfo) == 4 && cpinfo[4] == '?' && cpinfo[5] == 0 && cpinfo[19] == 0 && GetCPInfo(932, cpinfo) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER && GetCPInfo(65001, nullptr) == 0, "GetCPInfo describes UTF-8");
     g_locale_hits = 0;
     expect(EnumSystemLocalesW(&locale_callback, 1) == 1 && g_locale_hits == 1 && wide_is(g_locale_first, "00000409") && EnumSystemLocalesW(nullptr, 1) == 0, "locale enumeration lists en-US once");
     u16 li[16];
@@ -3042,10 +3130,6 @@ void extended_tests() {
                FormatMessageA(0x200, nullptr, 5, 0, fm, 100, nullptr) == 0 && last_error() == pehost::ERROR_INVALID_PARAMETER && FormatMessageA(0x400, nullptr, 5, 0, fm, 100, nullptr) == 0 && last_error() == pehost::ERROR_NOT_SUPPORTED,
            "an unknown message, a short buffer, a missing source and a string source are all reported");
 
-    set_last_error(0);
-    expect(CreateProcessA(nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr, nullptr) == 0 && last_error() == pehost::ERROR_NOT_SUPPORTED && CreateNamedPipeA("x", 0, 0, 0, 0, 0, 0, nullptr) == INVALID_HANDLE && CreateIoCompletionPort(INVALID_HANDLE, 0, 0, 0) == 0 &&
-               CreatePipe(nullptr, nullptr, nullptr, 0) == 0 && GetProcessId(1) == 0 && GetExitCodeProcess(1, nullptr) == 0 && ReleaseSemaphore(1, 1, nullptr) == 0 && OpenSemaphoreA(0, 0, "x") == 0,
-           "the process, pipe and completion port stubs fail with ERROR_NOT_SUPPORTED");
     expect(WaitForSingleObject(1, 0) == 0xFFFFFFFFu && last_error() == pehost::ERROR_INVALID_HANDLE && GetDriveTypeW(wide("C:\\")) == 1, "waiting on an unknown handle fails and drives are of unknown type");
 
     namespace vc = pehost::vcrt;
@@ -3071,18 +3155,15 @@ void extended_tests() {
     FakeTypeInfo ta{ nullptr, nullptr, ".?AVfoo@@" }, tb{ nullptr, nullptr, ".?AVfoo@@" }, tc{ nullptr, nullptr, ".?AVbar@@" };
     expect(vc::__std_type_info_compare(&ta, &ta) == 0 && vc::__std_type_info_compare(&ta, &tb) == 0 && vc::__std_type_info_compare(&ta, &tc) > 0 && vc::__std_type_info_compare(&tc, &ta) < 0, "type information compares by decorated name");
     expect(vc::__std_type_info_hash(&ta) == vc::__std_type_info_hash(&tb) && vc::__std_type_info_hash(&ta) != vc::__std_type_info_hash(&tc), "and hashes by it");
-    expect(vc::_get_purecall_handler() == nullptr && vc::_set_purecall_handler(reinterpret_cast<void*>(0x10)) == nullptr && vc::_set_purecall_handler(nullptr) == reinterpret_cast<void*>(0x10) && vc::_set_se_translator(reinterpret_cast<void*>(0x20)) == nullptr &&
-               vc::_set_se_translator(nullptr) == reinterpret_cast<void*>(0x20) && vc::__uncaught_exception() == 0 && vc::__uncaught_exceptions() == 0 && vc::__processing_throw() != nullptr && vc::__current_exception() != vc::__current_exception_context() &&
-               vc::__CxxFrameHandler3(nullptr, nullptr, nullptr, nullptr) == 1 && vc::__CxxFrameHandler4(nullptr, nullptr, nullptr, nullptr) == 1,
-           "handler registration returns the previous handler and the exception state accessors exist");
+    expect(vc::_get_purecall_handler() == nullptr && vc::_set_purecall_handler(reinterpret_cast<void*>(0x10)) == nullptr && vc::_set_purecall_handler(nullptr) == reinterpret_cast<void*>(0x10),
+           "handler registration returns the previous handler");
     pehost::g_runtime = &g_child_runtime;
     ChildResult purecall = in_child([] { vc::_purecall(); });
     ChildResult overrun = in_child([] { vc::__report_gsfailure(0); });
-    ChildResult thrown = in_child([] { vc::_CxxThrowException(nullptr, nullptr); });
     ChildResult terminated = in_child([] { vc::__std_terminate(); });
     pehost::g_runtime = &ext;
     expect(purecall.exited && purecall.code == 3 && contains(purecall.out, "pure virtual") && overrun.exited && static_cast<u32>(overrun.code) == 0xC0000409u && contains(overrun.out, "stack buffer overrun"), "a pure virtual call and a stack overrun end the process with their codes and a message");
-    expect(thrown.exited && static_cast<u32>(thrown.code) == 0xE06D7363u && contains(thrown.out, "C++ exceptions are not supported") && terminated.exited && terminated.code == 3 && contains(terminated.out, "terminate it"), "a thrown C++ exception and std::terminate end the process and say why");
+    expect(terminated.exited && terminated.code == 3 && contains(terminated.out, "terminate it"), "std::terminate ends the process and says why");
 
     u64 address = 0;
     const pehost::ImportTable* all_tables = pehost::all_imports();
@@ -3692,7 +3773,7 @@ struct MemNode {
     bool used;
     bool dir;
     char path[64];
-    u8 data[512];
+    u8 data[65536];
     u64 size;
 };
 
@@ -3795,9 +3876,11 @@ i64 mem_fs_write(i64 slot, u64 offset, const void* buffer, u64 length) {
     int n = static_cast<int>(g_mem_slot[slot]);
     if (n < 0 || g_mem[n].dir) return pehost::FS_WRONG_TYPE;
     if (g_mem_space == 0) return pehost::FS_NO_SPACE;
+    if (offset == pehost::FS_AT_END) offset = g_mem[n].size;
     if (offset + length > sizeof(g_mem[n].data)) return pehost::FS_NO_SPACE;
     u64 take = length < g_mem_write_cap ? length : g_mem_write_cap;
     if (g_mem_space > 0 && take > static_cast<u64>(g_mem_space)) take = static_cast<u64>(g_mem_space);
+    for (u64 i = g_mem[n].size; i < offset; ++i) g_mem[n].data[i] = 0;
     for (u64 i = 0; i < take; ++i) g_mem[n].data[offset + i] = static_cast<const u8*>(buffer)[i];
     if (offset + take > g_mem[n].size) g_mem[n].size = offset + take;
     if (g_mem_space > 0) g_mem_space -= static_cast<i64>(take);
@@ -4046,13 +4129,15 @@ void fsys_tests() {
     int seen = 0;
     bool balanced = false;
     if (s != INVALID_HANDLE) {
-        balanced = g_mem_opens == g_mem_closes;
+        balanced = g_mem_opens == g_mem_closes + 1;
         do {
             ++seen;
         } while (FindNextFileA(s, find));
+        balanced = balanced && g_mem_opens == g_mem_closes + 1;
         FindClose(s);
+        balanced = balanced && g_mem_opens == g_mem_closes;
     }
-    expect(seen == 1 && balanced, "fsys: a search lists the working directory and holds no host handle between calls");
+    expect(seen == 1 && balanced, "fsys: a search lists the working directory, holds one host handle, and FindClose returns it");
     s = FindFirstFileA("..\\*", find);
     expect(s != INVALID_HANDLE && (*reinterpret_cast<u32*>(find) & 0x10) != 0, "fsys: a search names another directory with dot-dot");
     if (s != INVALID_HANDLE) FindClose(s);
@@ -4094,9 +4179,84 @@ void fsys_tests() {
     pehost::g_runtime = &g_recording;
 }
 
+#include "pehost_crt_tests.hpp"
+
+#include "pehost_seh_tests.hpp"
+#include "pehost_stdlib_tests.hpp"
+#include "pehost_memory_tests.hpp"
+#include "pehost_io_tests.hpp"
+#include "pehost_console_tests.hpp"
+#include "pehost_desktop_tests.hpp"
+#include "pehost_sound_tests.hpp"
+
+PEHOST_WINAPI i32 bounded_scan(const char* from, u64 bytes, const char* f, ...) {
+    pehost::fmt::VaList args;
+    __builtin_ms_va_start(args, f);
+    const i32 n = pehost::ucrt::__stdio_common_vsscanf(0, from, bytes, f, nullptr, args);
+    __builtin_ms_va_end(args);
+    return n;
+}
+
+PEHOST_WINAPI i32 measured_scan(const char* from, const char* f, ...) {
+    pehost::fmt::VaList args;
+    __builtin_ms_va_start(args, f);
+    const i32 n = pehost::ucrt::__stdio_common_vsscanf(pehost::ucrt::SCAN_MEASURED, from, ~0ull, f, nullptr, args);
+    __builtin_ms_va_end(args);
+    return n;
+}
+
+void scan_tests() {
+    using pehost::msvcrt::sscanf;
+    static const char* const formats[] = { "%d%n", "%i%n", "%u%n", "%x%n", "%o%n", "%3d%n", " %d , %n", "%d%%%n", "%hd%n", "%hhd%n" };
+    static const char* const inputs[] = { "12", " -34x", "0x1F", "077", "+9", "abc", "", "  ", "12345678", "5 6", "7 , ", "8%", "-", "70000 300", "0", "00x1" };
+    bool good = true;
+    for (const char* f : formats)
+        for (const char* s : inputs) {
+            i32 a = -1, an = -1, b = -1, bn = -1;
+            const i32 x = sscanf(s, f, &a, &an), y = ::sscanf(s, f, &b, &bn);
+            if (x == y && a == b && an == bn) continue;
+            printf("sscanf(\"%s\", \"%s\"): %d %d %d, not %d %d %d\n", s, f, x, a, an, y, b, bn);
+            good = false;
+        }
+    expect(good, "numbers are scanned as the C library scans them");
+    static const char* const texts[] = { "%s", "%5s", "%[a-z]", "%[^a-z]", "%[]x]", "%[^]x]", "%3c", "%2[0-9-]", "%[a-]", "HTTP/%*s %3s" };
+    static const char* const words[] = { "hello world", "ABC def", "]x]yz", "12-34", " lead", "", "abc", "a-b-c", "HTTP/1.1 200 OK" };
+    good = true;
+    for (const char* f : texts)
+        for (const char* s : words) {
+            char a[64] = {}, b[64] = {};
+            const i32 x = sscanf(s, f, a), y = ::sscanf(s, f, b);
+            if (x == y && !memcmp(a, b, 64)) continue;
+            printf("sscanf(\"%s\", \"%s\"): %d [%s], not %d [%s]\n", s, f, x, a, y, b);
+            good = false;
+        }
+    expect(good, "and words too");
+    double real = 0;
+    float half = 0;
+    i32 small[2] = { 1, 1 };
+    i64 big = 0;
+    expect(sscanf("2.5e3 -.5", "%lf%f", &real, &half) == 2 && real == 2500 && half == -.5f, "fractions of both sizes");
+    expect(sscanf("5000000007", "%ld", &small[0]) == 1 && small[1] == 1 && sscanf("5000000007", "%lld", &big) == 1 && big == 5000000007 && sscanf("-6000000000", "%I64d", &big) == 1 && big == -6000000000, "a long is 32 bits and a long long 64");
+    char after = 0, more[8] = {};
+    expect(sscanf("2.5x", "%lf%c", &real, &after) == 2 && after == 'x' && sscanf("-7e+y", "%d%4s", &small[0], more) == 2 && !strcmp(more, "e+y"), "what follows a number is not swallowed");
+    expect(bounded_scan("12345", 3, "%d", &small[0]) == 1 && small[0] == 123, "no more is read than there is");
+    char room[4] = {};
+    expect(measured_scan("abc", "%s", room, 4u) == 1 && !strcmp(room, "abc") && measured_scan("abcd", "%s", room, 4u) == 0 && room[0] == 0, "a measured word must fit");
+    u16 wide[8] = {};
+    expect(sscanf("wide", "%ls", wide) == 1 && wide[0] == 'w' && wide[3] == 'e' && wide[4] == 0, "a wide word");
+    expect(pehost::msvcrt::_strnicmp("Content-Length: 5", "content-length:", 15) == 0 && pehost::msvcrt::_stricmp("abc", "ABD") < 0 && pehost::msvcrt::_stricmp("abc", "AB") > 0, "words are compared without regard to case");
+}
+
 int main(int argc, char** argv) {
     g_quick = argc > 1 && argv[1][0] == '-' && argv[1][1] == 'q';
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "desktop")) {
+        kernel32_tests();
+        desktop_tests::run();
+        sound_tests::run();
+        printf("%s\n", g_failures ? "FAILED" : "all passed");
+        return g_failures ? 1 : 0;
+    }
     heap_tests();
     codec_tests();
     format_tests();
@@ -4107,11 +4267,23 @@ int main(int argc, char** argv) {
     kernel32_edge_tests();
     msvcrt_tests();
     msvcrt_edge_tests();
+    scan_tests();
     ucrt_tests();
     extended_tests();
     module_tests();
     thread_tests();
+    exception_tests();
+    library_tests();
+    memory_tests::run();
     fsys_tests();
+    io_tests::run();
+    console_tests::run();
+    desktop_tests::run();
+    sound_tests::run();
+    number_tests();
+    locale_tests();
+    runtime_tests();
+    pehost::msvcrt::stream_tests();
     printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

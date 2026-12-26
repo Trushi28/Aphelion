@@ -52,7 +52,7 @@ struct Guard {
 
 const term::Palette THEME = {
     {
-        0x14161F, 0xFF6B7A, 0x9BE38A, 0xFFC96B, 0x6EA8FF, 0xC792EA, 0x5CE1E6, 0xC5CCD6,
+        VOID, 0xFF6B7A, 0x9BE38A, 0xFFC96B, 0x6EA8FF, 0xC792EA, 0x5CE1E6, 0xC5CCD6,
         0x4B5263, 0xFF8E9A, 0xB8F2A5, 0xFFE08F, 0x93C0FF, 0xDDB3FF, 0x8CF0F5, 0xF4F7FB,
     },
     TEXT,
@@ -291,6 +291,13 @@ u32 enable_scrollback(term::Cell* memory, usize bytes) {
     if (lines == 0) return 0;
     g_term.set_history(memory, static_cast<u32>(lines));
     return static_cast<u32>(lines);
+}
+
+bool enable_second_screen(term::Cell* memory, usize bytes) {
+    Guard g;
+    if (!g_ready || !memory || bytes / sizeof(term::Cell) < static_cast<usize>(g_cols) * g_rows) return false;
+    g_term.set_alternate(memory);
+    return true;
 }
 
 bool scroll_view(i32 lines) {

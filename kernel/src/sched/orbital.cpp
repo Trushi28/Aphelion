@@ -30,7 +30,8 @@ struct FsMsr {
 
 }
 
-constexpr int MAX_SATELLITES = 64;
+constexpr int MAX_SATELLITES = MAX_TASKS;
+constexpr u32 WAKE_BATCH = 64;
 constexpr int STACK_ORDER = 3;
 constexpr u32 MAX_CORES = 256;
 constexpr u32 IDLE_SLOT_BASE = MAX_SATELLITES;
@@ -70,6 +71,22 @@ static u64 g_idle_ticks[MAX_CORES] = {};
 static Satellite* g_zombies = nullptr;
 static cpu::Spinlock g_zombie_lock;
 static cpu::Spinlock g_pool_lock;
+
+struct PoolHold {
+    u64 flags;
+    PoolHold() : flags(cpu::irq_save()) { g_pool_lock.lock(); }
+    ~PoolHold() {
+        g_pool_lock.unlock();
+        cpu::irq_restore(flags);
+    }
+    PoolHold(const PoolHold&) = delete;
+    PoolHold& operator=(const PoolHold&) = delete;
+};
+
+static void give_pool_slot(Satellite* s) {
+    PoolHold hold;
+    __atomic_store_n(&s->in_use, false, __ATOMIC_RELEASE);
+}
 
 static Satellite* g_dying[MAX_CORES] = {};
 static cpu::Spinlock* g_release_after[MAX_CORES] = {};
@@ -330,12 +347,17 @@ static bool build_satellite(Satellite* s, const char* name, EntryFn entry, void*
     s->wait_next = nullptr;
     s->sleep_next = nullptr;
     s->waiting_on = nullptr;
+    s->wait_key = nullptr;
     s->timed = false;
     s->has_deadline = false;
     s->id = 0;
     s->exit_status = 0;
     s->last_core = 0;
     s->run_ticks = 0;
+    s->metered_at = 0;
+    s->meter = Meter{};
+    s->shared_meter = nullptr;
+    s->in_user = false;
     s->created_ms = clock::uptime_ms();
     s->blocked_ms = s->created_ms;
     fpu::init_state(s->fpu);
@@ -380,19 +402,26 @@ static void reap_zombies() {
     bool reaped = false;
     while (z) {
         Satellite* next_z = z->next;
-        serial::printf("[orbital] reaping satellite '%s' (%s)\n", z->name,
-                        z->guarded ? "stack slot returned" : "freeing its stack");
         if (!z->guarded) universe::free(reinterpret_cast<u64>(z->stack_base) - g_hhdm, STACK_ORDER);
-        g_pool_lock.lock();
-        __atomic_store_n(&z->in_use, false, __ATOMIC_RELEASE);
-        g_pool_lock.unlock();
+        give_pool_slot(z);
         reaped = true;
         z = next_z;
     }
     if (reaped) g_exit_queue.wake_all();
 }
 
+static void charge(Satellite* s, u64 now) {
+    const u64 spent = now - s->metered_at;
+    s->metered_at = now;
+    if (static_cast<i64>(spent) <= 0) return;
+    __atomic_fetch_add(s->in_user ? &s->meter.user : &s->meter.kernel, spent, __ATOMIC_RELAXED);
+    if (Meter* m = s->shared_meter) __atomic_fetch_add(s->in_user ? &m->user : &m->kernel, spent, __ATOMIC_RELAXED);
+}
+
 static void arrive(Satellite* old, Satellite* next) {
+    const u64 now = cpu::rdtsc();
+    charge(old, now);
+    next->metered_at = now;
     if (fpu::usable()) {
         fpu::save(old->fpu);
         fpu::restore(next->fpu);
@@ -511,11 +540,11 @@ NORETURN void exit_current() { exit_with(0); }
 static void wake_due_sleepers() {
     if (__atomic_load_n(&g_next_wake, __ATOMIC_ACQUIRE) > clock::uptime_ms()) return;
     struct Due { Satellite* s; u32 epoch; };
-    Due due[MAX_SATELLITES];
+    Due due[WAKE_BATCH];
     u32 n = 0;
     g_sleep_lock.lock();
     u64 now = clock::uptime_ms();
-    while (g_sleepers && g_sleepers->wake_at <= now && n < MAX_SATELLITES) {
+    while (g_sleepers && g_sleepers->wake_at <= now && n < WAKE_BATCH) {
         Satellite* s = g_sleepers;
         g_sleepers = s->sleep_next;
         s->sleep_next = nullptr;
@@ -540,6 +569,7 @@ static void timer_tick_handler(idt::Frame*) {
     clock::tick(me);
     Satellite* cur = g_current[me];
     if (!cur) return;
+    charge(cur, cpu::rdtsc());
 
     wake_due_sleepers();
 
@@ -645,15 +675,14 @@ Satellite* spawn(const char* name, EntryFn entry, void* arg) {
 }
 
 static Satellite* take_pool_slot() {
-    g_pool_lock.lock();
-    Satellite* s = nullptr;
-    for (auto& cand : g_pool) if (!cand.in_use) { s = &cand; break; }
-    if (s) {
-        s->id = 0;
-        s->in_use = true;
+    PoolHold hold;
+    for (Satellite& s : g_pool) {
+        if (s.in_use) continue;
+        s.id = 0;
+        s.in_use = true;
+        return &s;
     }
-    g_pool_lock.unlock();
-    return s;
+    return nullptr;
 }
 
 Satellite* spawn_in(const char* name, EntryFn entry, void* arg, constellation::Space* space, u32* id_out) {
@@ -665,9 +694,7 @@ Satellite* spawn_in(const char* name, EntryFn entry, void* arg, constellation::S
     if (!s) return nullptr;
 
     if (!build_satellite(s, name, entry, arg, 0, &satellite_trampoline, space)) {
-        g_pool_lock.lock();
-        __atomic_store_n(&s->in_use, false, __ATOMIC_RELEASE);
-        g_pool_lock.unlock();
+        give_pool_slot(s);
         return nullptr;
     }
     s->id = __atomic_add_fetch(&g_next_id, 1u, __ATOMIC_RELAXED);
@@ -692,19 +719,44 @@ void yield() {
     cpu::sti();
 }
 
-void yield_contended() {
-    cpu::cli();
+namespace {
+
+constexpr u32 MUTEX_QUEUES = 64;
+WaitQueue g_mutex_queues[MUTEX_QUEUES];
+
+WaitQueue& mutex_queue(const u64* word) {
+    return g_mutex_queues[((reinterpret_cast<u64>(word) >> 3) * 0x9E3779B97F4A7C15ull) >> 58];
+}
+static_assert(MUTEX_QUEUES == 1u << (64 - 58), "the hash must cover every queue");
+static_assert(alignof(Satellite) >= 4, "a mutex word keeps its contended flag in the low bits of the owner");
+
+struct MutexWait {
+    const u64* word;
+    u64 contended;
+};
+
+bool mutex_released(void* p) {
+    auto* w = static_cast<MutexWait*>(p);
+    return (__atomic_load_n(w->word, __ATOMIC_ACQUIRE) & w->contended) == 0;
+}
+
+}
+
+void mutex_wait(const u64* word, u64 contended) {
+    u64 f = cpu::irq_save();
     u32 me = apic::id();
-    Satellite* cur = g_current[me];
-    if (cur == &g_idle[me]) {
+    bool idle = g_current[me] == &g_idle[me];
+    cpu::irq_restore(f);
+    if (idle) {
         cpu::sti();
+        cpu::pause();
         return;
     }
-    mlfq::pin_lowest(*cur);
-    g_lock[me].lock();
-    reschedule_locked(me, Leave::Requeue);
-    cpu::sti();
+    MutexWait w{ word, contended };
+    mutex_queue(word).wait_until_for(&mutex_released, &w, FOREVER, word);
 }
+
+void mutex_wake(const u64* word) { mutex_queue(word).wake_one(word); }
 
 u64 self_token() {
     u64 flags = cpu::irq_save();
@@ -721,6 +773,34 @@ Satellite* current() {
     cpu::irq_restore(f);
     return cur;
 }
+
+static Satellite* change_mode(bool user) {
+    const u64 f = cpu::irq_save();
+    Satellite* s = g_current[apic::id()];
+    charge(s, cpu::rdtsc());
+    s->in_user = user;
+    cpu::irq_restore(f);
+    return s;
+}
+
+Satellite* enter_kernel() { return change_mode(false); }
+
+void enter_user(Satellite* self) {
+    const u64 f = cpu::irq_save();
+    charge(self, cpu::rdtsc());
+    self->in_user = true;
+    cpu::irq_restore(f);
+}
+
+void share_meter(Meter* shared) {
+    const u64 f = cpu::irq_save();
+    g_current[apic::id()]->shared_meter = shared;
+    cpu::irq_restore(f);
+}
+
+Meter read_meter(const Meter& m) { return { __atomic_load_n(&m.user, __ATOMIC_RELAXED), __atomic_load_n(&m.kernel, __ATOMIC_RELAXED) }; }
+
+Meter settle_meter() { return read_meter(enter_kernel()->meter); }
 
 u32 current_id() {
     Satellite* cur = current();
@@ -806,7 +886,7 @@ void WaitQueue::wait_until(bool (*ready)(void*), void* arg) {
     wait_until_for(ready, arg, FOREVER);
 }
 
-bool WaitQueue::wait_until_for(bool (*ready)(void*), void* arg, u64 timeout_ms) {
+bool WaitQueue::wait_until_for(bool (*ready)(void*), void* arg, u64 timeout_ms, const void* key) {
     const bool forever = timeout_ms == FOREVER;
     const u64 deadline = forever ? 0 : saturating_deadline(clock::uptime_ms(), timeout_ms);
     for (;;) {
@@ -834,6 +914,7 @@ bool WaitQueue::wait_until_for(bool (*ready)(void*), void* arg, u64 timeout_ms) 
         cur->state = State::Blocked;
         cur->wait_next = nullptr;
         cur->waiting_on = this;
+        cur->wait_key = key;
         cur->has_deadline = !forever;
         if (tail_) tail_->wait_next = cur; else head_ = cur;
         tail_ = cur;
@@ -879,12 +960,13 @@ static void finish_queue_wake(Satellite* s) {
     make_ready(s);
 }
 
-u32 WaitQueue::wake_one() {
+u32 WaitQueue::wake_one(const void* key) {
     u64 f = cpu::irq_save();
     lock_.lock();
     Satellite* won = nullptr;
     Satellite* prev = nullptr;
     for (Satellite* it = head_; it; prev = it, it = it->wait_next) {
+        if (key && it->wait_key != key) continue;
         if (!claim(it, it->epoch)) continue;
         if (prev) prev->wait_next = it->wait_next;
         else head_ = it->wait_next;

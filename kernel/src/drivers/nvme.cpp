@@ -9,6 +9,7 @@
 #include <cosmos/apic.hpp>
 #include <cosmos/orbital.hpp>
 #include <cosmos/dma.hpp>
+#include <cosmos/iowake.hpp>
 
 namespace nvme {
 
@@ -110,6 +111,7 @@ static u64 g_capacity_sectors = 0;
 static IrqMode g_mode = IrqMode::Polled;
 static bool g_use_irq = false;
 static u32 g_irq_count = 0;
+static iowake::Halt g_halt;
 static u16 g_last_status = 0;
 
 static pci::Device g_found{};
@@ -146,7 +148,7 @@ static bool map_region(u64 phys_base) {
 
 static void* alloc_pages(u64 bytes) { return dma::alloc(bytes).virt; }
 static u64 virt_to_phys(void* v, u64 len = 1) { return dma::phys(v, len); }
-static u8* io_bounce_for(u32 slot) { return g_io_bounce_pool + static_cast<u64>(slot) * 4096; }
+static u8* io_bounce_for(u32 slot) { return g_io_bounce_pool + static_cast<u64>(slot) * blockdev::REQUEST_BYTES; }
 
 static void scan_cb(const pci::Device& d, void*) {
     if (g_found_flag) return;
@@ -168,6 +170,7 @@ const char* completion_mode() {
 static void completion_isr(idt::Frame*) {
     apic::eoi();
     __atomic_fetch_add(&g_irq_count, 1, __ATOMIC_SEQ_CST);
+    g_halt.completed();
 }
 
 static bool wait_ready(bool want, u64 limit) {
@@ -179,6 +182,8 @@ static bool wait_ready(bool want, u64 limit) {
     }
     return false;
 }
+
+static bool entry_ready(const Queue& q) { return (q.cq[q.cq_head].status & 1u) == q.phase; }
 
 static bool execute(Queue& q, Sqe& cmd) {
     static u16 next_cid = 1;
@@ -194,8 +199,9 @@ static bool execute(Queue& q, Sqe& cmd) {
     u64 irq_flags = cpu::irq_save();
     bool done = false;
     for (u64 spins = 0; spins < COMMAND_SPINS; ++spins) {
-        if ((q.cq[q.cq_head].status & 1u) == q.phase) { done = true; break; }
-        if (g_use_irq) { cpu::sti_halt(); cpu::cli(); } else cpu::io_wait();
+        if (entry_ready(q)) { done = true; break; }
+        if (g_use_irq) g_halt.until_interrupt([&q] { return entry_ready(q); });
+        else cpu::io_wait();
     }
     if (!done) {
         cpu::irq_restore(irq_flags);
@@ -234,7 +240,7 @@ static bool identify(u32 cns, u32 nsid) {
     return admin(ADMIN_IDENTIFY, nsid, virt_to_phys(g_ident), cns, 0);
 }
 
-static void submit_io(u32 slot, u64 lba, bool write) {
+static void submit_io(u32 slot, u64 lba, u32 sectors, bool write) {
     u16 cid = static_cast<u16>(slot + 1);
     Sqe& cmd = g_io.sq[g_io.sq_tail];
     cmd = Sqe{};
@@ -243,6 +249,7 @@ static void submit_io(u32 slot, u64 lba, bool write) {
     cmd.prp1 = virt_to_phys(io_bounce_for(slot));
     cmd.cdw10 = static_cast<u32>(lba);
     cmd.cdw11 = static_cast<u32>(lba >> 32);
+    cmd.cdw12 = sectors - 1;
     g_slot_done[slot] = false;
     g_io.sq_tail = static_cast<u16>((g_io.sq_tail + 1) % g_io.depth);
 }
@@ -256,8 +263,9 @@ static bool drain_io(u32 pending) {
     u64 waits = 0;
     u64 irq_flags = cpu::irq_save();
     while (pending > 0) {
-        if ((g_io.cq[g_io.cq_head].status & 1u) != g_io.phase) {
-            if (g_use_irq) { cpu::sti_halt(); cpu::cli(); } else cpu::io_wait();
+        if (!entry_ready(g_io)) {
+            if (g_use_irq) g_halt.until_interrupt([] { return entry_ready(g_io); });
+            else cpu::io_wait();
             if (++waits > COMMAND_SPINS) {
                 cpu::irq_restore(irq_flags);
                 serial::writeln("[nvme] I/O batch timed out");
@@ -282,8 +290,9 @@ static bool drain_io(u32 pending) {
     return true;
 }
 
-static bool run_io_batch(u64 start_lba, u32 n, bool write) {
-    for (u32 i = 0; i < n; ++i) submit_io(i, start_lba + i, write);
+static bool run_io_batch(u64 start_lba, u32 sectors, bool write) {
+    const u32 n = blockdev::requests_for(sectors);
+    for (u32 i = 0; i < n; ++i) submit_io(i, start_lba + i * blockdev::REQUEST_SECTORS, blockdev::request_sectors(sectors, i), write);
     ring_io_sq_doorbell();
     if (!drain_io(n)) return false;
     bool ok = true;
@@ -478,7 +487,7 @@ bool init(u64 hhdm_offset) {
     void* icq = alloc_pages(universe::PAGE_SIZE);
     g_ident = static_cast<u8*>(alloc_pages(4096));
     g_admin_bounce = static_cast<u8*>(alloc_pages(4096));
-    g_io_bounce_pool = static_cast<u8*>(alloc_pages(4096ull * MAX_INFLIGHT));
+    g_io_bounce_pool = static_cast<u8*>(alloc_pages(static_cast<u64>(blockdev::REQUEST_BYTES) * MAX_INFLIGHT));
     if (!asq || !acq || !isq || !icq || !g_ident || !g_admin_bounce || !g_io_bounce_pool) {
         serial::writeln("[nvme] out of DMA memory");
         return false;
@@ -575,10 +584,9 @@ bool HalDevice::read_sectors(u64 start_sector, u64 count, void* buf) {
         return true;
     }
     while (count > 0) {
-        u32 batch = static_cast<u32>(count < g_io_max_inflight ? count : g_io_max_inflight);
+        const u32 batch = blockdev::batch_sectors(count, g_io_max_inflight);
         if (!run_io_batch(start_sector, batch, false)) return false;
-        for (u32 i = 0; i < batch; ++i)
-            __builtin_memcpy(dst + static_cast<u64>(i) * 512, io_bounce_for(i), 512);
+        __builtin_memcpy(dst, io_bounce_for(0), static_cast<u64>(batch) * 512);
         dst += static_cast<u64>(batch) * 512;
         start_sector += batch;
         count -= batch;
@@ -595,9 +603,8 @@ bool HalDevice::write_sectors(u64 start_sector, u64 count, const void* buf) {
         return true;
     }
     while (count > 0) {
-        u32 batch = static_cast<u32>(count < g_io_max_inflight ? count : g_io_max_inflight);
-        for (u32 i = 0; i < batch; ++i)
-            __builtin_memcpy(io_bounce_for(i), src + static_cast<u64>(i) * 512, 512);
+        const u32 batch = blockdev::batch_sectors(count, g_io_max_inflight);
+        __builtin_memcpy(io_bounce_for(0), src, static_cast<u64>(batch) * 512);
         if (!run_io_batch(start_sector, batch, true)) return false;
         src += static_cast<u64>(batch) * 512;
         start_sector += batch;

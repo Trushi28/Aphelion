@@ -4,7 +4,7 @@
 
 namespace nebula {
 
-constexpr u64 RAM_LIMIT_BYTES = 48ull << 20;
+constexpr u64 RAM_LIMIT_BYTES = 96ull << 20;
 constexpr u32 RAM_MAX_ITEMS = 2048;
 
 Realm* ram_realm();

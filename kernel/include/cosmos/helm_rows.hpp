@@ -10,6 +10,7 @@ enum class Kind : u8 { Text, Int, Size, Time, Flag };
 constexpr u32 MAX_COLUMNS = 12;
 constexpr u32 NAME_BYTES = 24;
 constexpr u32 NOTE_BYTES = 160;
+constexpr u32 BASE_BYTES = 512;
 constexpr u32 NULL_LEN = 0xFFFFFFFFu;
 constexpr u64 LIMIT_BYTES = 8ull << 20;
 
@@ -36,6 +37,8 @@ struct Table {
     i32 body;
     bool failed;
     char note[NOTE_BYTES];
+    char* base;
+    i32 base_col;
 };
 
 void begin(Table& t);
@@ -47,6 +50,9 @@ void set_text(Table& t, u32 row, u32 col, const char* s);
 void set_num(Table& t, u32 row, u32 col, u64 v);
 void set_null(Table& t, u32 row, u32 col);
 void set_note(Table& t, const char* s);
+bool set_base(Table& t, u32 col, const char* folder);
+u32 full_text(const Table& t, u32 row, u32 col, char* out, u32 cap, bool exact);
+void move_to(Table& dst, Table& src);
 
 i32 find_column(const Table& t, const char* name);
 bool is_null(const Table& t, u32 row, u32 col);
@@ -61,7 +67,7 @@ bool copy_row(Table& dst, const Table& src, u32 row);
 
 u32 format_cell(const Table& t, u32 row, u32 col, char* out, u32 cap);
 
-void render(Writer& w, const Table& t);
+void render(Writer& w, const Table& t, bool numbered = false);
 void flatten(Writer& w, const Table& t);
 
 bool parse_value(Kind kind, const char* text, u64* out);

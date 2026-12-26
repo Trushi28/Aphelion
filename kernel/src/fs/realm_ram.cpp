@@ -109,6 +109,17 @@ public:
     Status create_file(Node dir, const char* name, Node* out) override { return create(dir, name, Kind::File, out); }
     Status make_dir(Node dir, const char* name, Node* out) override { return create(dir, name, Kind::Dir, out); }
 
+    Status set_time(Node node, u64 mtime_ms) override {
+        Guard g(lock_);
+        Status gate = gate_writes();
+        if (gate != Status::Ok) return gate;
+        Item* it = get(node);
+        if (!it) return Status::NotFound;
+        save(static_cast<u32>(node.id));
+        it->mtime = mtime_ms;
+        return Status::Ok;
+    }
+
     Status remove(Node dir, const char* name) override {
         Guard g(lock_);
         Status gate = gate_writes();
@@ -152,7 +163,6 @@ public:
         s.parent = static_cast<u32>(to_dir.id);
         copy(s.name, to);
         u64 now = clock::now_ms();
-        s.mtime = now;
         fd->mtime = now;
         td->mtime = now;
         return Status::Ok;

@@ -1,4 +1,5 @@
 #pragma once
+#include <cosmos/crc32.hpp>
 #include <cosmos/types.hpp>
 #include <cosmos/userabi.hpp>
 
@@ -12,6 +13,10 @@ constexpr u64 MAX_CODE_BYTES = static_cast<u64>(userabi::MAX_CODE_PAGES) * PAGE;
 constexpr u64 MAX_DATA_BYTES = static_cast<u64>(userabi::MAX_DATA_PAGES) * PAGE;
 constexpr u64 MAX_FILE_BYTES = HEADER_BYTES + MAX_CODE_BYTES + MAX_DATA_BYTES;
 constexpr u32 SECTION_ALIGN = 16;
+constexpr u32 FLAG_HIGH = 1;
+constexpr u32 FLAG_MASK = FLAG_HIGH;
+
+constexpr u64 code_base(u32 flags) { return (flags & FLAG_HIGH) ? userabi::HIGH_CODE_BASE : userabi::CODE_BASE; }
 
 enum class Status : u8 {
     Ok = 0,
@@ -90,12 +95,7 @@ struct Crc {
     u32 state;
     constexpr Crc() : state(0xFFFFFFFFu) {}
     constexpr void feed(const u8* p, usize n) {
-        u32 s = state;
-        for (usize i = 0; i < n; ++i) {
-            s ^= p[i];
-            for (int k = 0; k < 8; ++k) s = (s >> 1) ^ (0xEDB88320u & (0u - (s & 1u)));
-        }
-        state = s;
+        state = crc32::update(state, p, n);
     }
     constexpr u32 value() const { return ~state; }
 };
@@ -114,7 +114,7 @@ struct Parsed {
 constexpr bool range_ok(u64 off, u64 len, u64 total) { return off <= total && len <= total - off; }
 
 constexpr Status check_header(const Header& h, u64 file_size) {
-    if (h.flags != 0) return Status::BadFlags;
+    if ((h.flags & ~FLAG_MASK) != 0) return Status::BadFlags;
     if (h.code_bytes == 0) return Status::BadCodeRange;
     if (h.code_bytes > MAX_CODE_BYTES) return Status::CodeTooLarge;
     if (h.data_pages > userabi::MAX_DATA_PAGES) return Status::TooManyDataPages;
@@ -197,10 +197,11 @@ constexpr u64 pack_size(u64 code_bytes, u64 data_bytes) {
 }
 
 constexpr bool pack(const u8* code, u32 code_bytes, u32 entry_offset, u32 data_pages, const u8* data, u32 data_bytes, u8* out,
-                    usize cap, usize* written) {
+                    usize cap, usize* written, u32 flags = 0) {
     u64 total = pack_size(code_bytes, data_bytes);
     if (total > cap) return false;
     Header h{};
+    h.flags = flags;
     h.code_offset = HEADER_BYTES;
     h.code_bytes = code_bytes;
     h.entry_offset = entry_offset;

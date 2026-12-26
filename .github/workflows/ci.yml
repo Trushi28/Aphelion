@@ -24,6 +24,7 @@ jobs:
     outputs:
       units: ${{ steps.plan.outputs.units }}
       boot: ${{ steps.plan.outputs.boot }}
+      seeds: ${{ steps.plan.outputs.seeds }}
       boot_matrix: ${{ steps.plan.outputs.boot_matrix }}
       fuzz_matrix: ${{ steps.plan.outputs.fuzz_matrix }}
     steps:
@@ -50,7 +51,8 @@ jobs:
                 {
                   echo 'units=[]'
                   echo 'boot=false'
-                  echo 'boot_matrix=[{"disk":"nvme","cores":1}]'
+                  echo 'seeds=false'
+                  echo 'boot_matrix=[{"disk":"nvme","cores":1,"accel":"tcg"}]'
                   echo 'fuzz_matrix=[{"disk":"nvme","rounds":16}]'
                 } | tee -a "$GITHUB_OUTPUT"
                 exit 0
@@ -88,13 +90,19 @@ jobs:
         run: make test-iso MENU_TIMEOUT=0
 
       - name: Build the shell image
-        run: make iso MENU_TIMEOUT=0 ISO=build/aphelion-shell.iso
+        run: make iso FACE=line MENU_TIMEOUT=0 ISO=build/aphelion-shell.iso
+
+      - name: Build the desk image
+        run: make iso MENU_TIMEOUT=0 ISO=build/aphelion-desk.iso
 
       - name: Build the USB image
-        run: make iso PROFILE=usb MENU_TIMEOUT=0 ISO=build/aphelion-usb.iso
+        run: make iso FACE=line PROFILE=usb MENU_TIMEOUT=0 ISO=build/aphelion-usb.iso
 
       - name: Build host filesystem tools
         run: make stellarfs
+
+      - name: Build the Rust sample programs
+        run: make rust
 
       - uses: actions/upload-artifact@v4
         with:
@@ -102,8 +110,11 @@ jobs:
           path: |
             build/aphelion-test.iso
             build/aphelion-shell.iso
+            build/aphelion-desk.iso
             build/aphelion-usb.iso
             build/stellarfs
+            build/userland/machhost.elf
+            build/rust/*.apx
           if-no-files-found: error
 
   boot:
@@ -123,7 +134,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils
-      - name: Boot on ${{ matrix.disk }}, ${{ matrix.cores }} core(s)
+      - name: Allow KVM
+        if: matrix.accel == 'kvm'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Boot on ${{ matrix.disk }}, ${{ matrix.cores }} core(s), ${{ matrix.accel }}${{ matrix.hpet == 'off' && ', no HPET' || '' }}
+        env:
+          ACCEL: ${{ matrix.accel }}
+          HPET: ${{ matrix.hpet || 'on' }}
         run: tools/ci-boot.sh ${{ matrix.disk }} ${{ matrix.cores }}
       - name: Boot timings
         if: always()
@@ -136,7 +156,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: boot-logs-${{ matrix.disk }}-${{ matrix.cores }}
+          name: boot-logs-${{ matrix.disk }}-${{ matrix.cores }}-${{ matrix.accel }}${{ matrix.hpet == 'off' && '-nohpet' || '' }}
           path: build/ci-logs
           if-no-files-found: ignore
 
@@ -162,6 +182,182 @@ jobs:
           path: build/ci-logs
           if-no-files-found: ignore
 
+  desk:
+    needs: iso
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: build
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils vim less sqlite3
+      - name: Boot the desk
+        run: tools/ci-desk.sh 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: boot-logs-desk
+          path: build/ci-logs
+          if-no-files-found: ignore
+
+  rust:
+    needs: iso
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: build
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils
+      - name: Test the Rust crates on the host
+        run: make test-rust
+      - name: Run a Rust program on Aphelion
+        run: tools/ci-rust.sh 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: boot-logs-rust
+          path: build/ci-logs
+          if-no-files-found: ignore
+
+  sound:
+    needs: iso
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: build
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential qemu-system-x86 qemu-utils
+      - name: Allow KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Play and record, and compare every sample
+        env:
+          ACCEL: kvm
+          JOBS: 1
+        run: |
+          chmod +x build/stellarfs
+          tools/ci-sound.sh 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: boot-logs-sound
+          path: build/ci-logs
+          if-no-files-found: ignore
+
+  network:
+    needs: iso
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: build
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential qemu-system-x86 qemu-utils
+      - name: Allow KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Bring, offer and talk, and compare every checksum
+        env:
+          ACCEL: kvm
+          JOBS: 2
+        run: |
+          chmod +x build/stellarfs
+          tools/ci-net.sh 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: boot-logs-network
+          path: build/ci-logs
+          if-no-files-found: ignore
+
+  linux:
+    needs: iso
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: build
+      - name: Install QEMU and the programs that are compared
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils build-essential bc gawk jq lua5.4 make ninja-build sqlite3 xz-utils zstd
+      - name: Allow KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run Linux programs on Aphelion and compare them with Linux
+        env:
+          ACCEL: kvm
+        run: |
+          chmod +x build/stellarfs
+          tools/ci-linux.sh 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: boot-logs-linux
+          path: build/ci-logs
+          if-no-files-found: ignore
+
+  macos:
+    needs: iso
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+          path: build
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils zstd
+      - name: Allow KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run macOS programs on Aphelion and compare them with the same loader on Linux
+        env:
+          ACCEL: kvm
+        run: |
+          chmod +x build/stellarfs build/userland/machhost.elf
+          tools/ci-macos.sh 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: boot-logs-macos
+          path: build/ci-logs
+          if-no-files-found: ignore
+
   usb:
     needs: iso
     runs-on: ubuntu-latest
@@ -177,6 +373,8 @@ jobs:
           sudo apt-get install -y qemu-system-x86 qemu-utils
       - name: Boot from a USB stick
         run: tools/ci-usb.sh
+      - name: Type on USB keyboards behind hubs
+        run: tools/ci-usbkeys.sh 2
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -212,9 +410,28 @@ jobs:
           path: build/ci-logs
           if-no-files-found: ignore
 
+  seeds:
+    needs: plan
+    if: needs.plan.outputs.seeds == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential nasm xorriso mtools qemu-system-x86 qemu-utils
+      - name: Syscall fuzzer with fixed seeds
+        run: tools/ci-seeds.sh nvme 1 1 2 3 5 8 13 21 34
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: boot-logs-seeds
+          path: build/ci-logs
+          if-no-files-found: ignore
+
   ci-ok:
     if: always()
-    needs: [plan, host-tests, iso, boot, shell, usb, crash-fuzz]
+    needs: [plan, host-tests, iso, boot, shell, desk, rust, linux, macos, usb, sound, network, crash-fuzz, seeds]
     runs-on: ubuntu-latest
     steps:
       - name: Everything that ran passed

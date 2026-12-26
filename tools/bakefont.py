@@ -423,6 +423,10 @@ def draw_shape(cp, w, h, baseline):
             d.ellipse([cxs - rr, cys - rr, cxs + rr, cys + rr], outline=255, width=lw)
         else:
             d.ellipse([cxs - rr, cys - rr, cxs + rr, cys + rr], fill=255)
+    elif cp in (0x25D0, 0x25D1):
+        box = [cxs - r, cys - r, cxs + r, cys + r]
+        d.ellipse(box, outline=255, width=max(2, lw * 2 // 3))
+        d.pieslice(box, *((90, 270) if cp == 0x25D0 else (270, 450)), fill=255)
     elif cp in (0x25A0, 0x25A1, 0x25AA, 0x25AB):
         rr = r * (0.7 if cp in (0x25AA, 0x25AB) else 0.95)
         box = [cxs - rr, cys - rr, cxs + rr, cys + rr]
@@ -532,7 +536,7 @@ def draw_shape(cp, w, h, baseline):
     return big.resize((w, h), Image.BOX)
 
 
-SHAPES = [0x25CF, 0x25CB, 0x25E6, 0x25A0, 0x25A1, 0x25AA, 0x25AB, 0x25B2, 0x25BC, 0x25B6, 0x25C0, 0x25B8, 0x25BE, 0x25C2,
+SHAPES = [0x25CF, 0x25CB, 0x25D0, 0x25D1, 0x25E6, 0x25A0, 0x25A1, 0x25AA, 0x25AB, 0x25B2, 0x25BC, 0x25B6, 0x25C0, 0x25B8, 0x25BE, 0x25C2,
           0x25B4, 0x25C6, 0x25C7, 0x2713, 0x2714, 0x2717, 0x2718, 0x2605, 0x2606, 0x2190, 0x2192, 0x2194, 0x2195,
           0x21B5, 0x23CE, 0x20B9, 0x2264, 0x2265, 0x2260, 0x2248, FALLBACK_CP]
 
@@ -640,7 +644,33 @@ def contact_sheet(path, w, h, cps, glyphs, cols=48):
     sheet.save(path)
 
 
+def extend(path):
+    import struct
+    data = open(path, 'rb').read()
+    magic, version, count = struct.unpack_from('<4sII', data)
+    if magic != b'CRNA' or version != 1:
+        sys.exit("not a font file of this version: " + path)
+    descs = [struct.unpack_from('<8I', data, 12 + 32 * i) for i in range(count)]
+    faces = []
+    for i, (w, h, baseline, n, off_cps, off_reg, off_bold, off_bits) in enumerate(descs):
+        end = descs[i + 1][4] if i + 1 < count else len(data)
+        blob = bytearray(data[off_bits:end])
+        table = lambda off: list(struct.unpack_from('<%dI' % n, data, off))
+        rows = dict(zip(table(off_cps), zip(table(off_reg), table(off_bold))))
+        missing = sorted(synthesized_cps() - set(rows))
+        for cp in missing:
+            rows[cp] = (len(blob), None)
+            blob.extend(pack_glyph(quantize(synth_glyph(cp, w, h, baseline))))
+        cps = sorted(rows)
+        bold = [None if rows[c][1] in (None, 0xFFFFFFFF) else rows[c][1] for c in cps]
+        faces.append((w, h, baseline, cps, [rows[c][0] for c in cps], bold, bytes(blob)))
+        print("face %dx%d: added %s" % (w, h, " ".join("U+%04X" % c for c in missing) or "nothing"))
+    emit(path, faces)
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--extend":
+        return extend(sys.argv[2])
     ap = argparse.ArgumentParser()
     ap.add_argument("font_dir")
     ap.add_argument("out_cpp")

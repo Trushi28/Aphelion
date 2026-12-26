@@ -10,8 +10,11 @@ bool rx_irq_enabled();
 void poll_rx();
 u64 rx_bytes();
 u64 tx_drops();
+u64 lines_between();
 void putc(char c);
 void console_write(const char* s, u32 n);
+void enter_panic();
+bool selftest();
 void write(const char* s);
 void writeln(const char* s);
 

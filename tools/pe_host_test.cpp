@@ -1776,7 +1776,7 @@ static void mingw_tests() {
     u32 applied = 99;
 
     expect(kn > 0 && pe::parse(k, kn, &img) == S::Ok, "gnu ld: the freestanding kernel32 program parses");
-    expect(!img.has_relocations && img.relocatable && !img.is_dll && img.subsystem == 3 && img.section_count == 5, "gnu ld: it has no relocation table, is movable, and has five sections");
+    expect(!img.has_relocations && img.relocatable && !img.is_dll && img.subsystem == 3 && img.section_count == 7, "gnu ld: it has no relocation table, is movable, and has seven sections");
     expect(invariants(img, kn) && plan_ok(img), "gnu ld: the invariants hold and the plan is valid");
     u8* im = new_image(img);
     pe::map(img, k, kn, im, img.size_of_image);
@@ -1791,17 +1791,17 @@ static void mingw_tests() {
     expect(tn > 0 && pe::parse(t, tn, &img) == S::Ok, "gnu ld: the stripped C program parses");
     expect(img.has_relocations && img.relocatable && img.subsystem == 3 && img.stack_reserve == 0x200000, "gnu ld: it has a relocation table, is movable and asks for a 2 MiB stack");
     expect(invariants(img, tn) && plan_ok(img), "gnu ld: the C program satisfies the invariants");
-    bool wx = false, has_crt = false;
+    bool wx = false, has_tls = false;
     for (u32 i = 0; i < img.section_count; ++i) {
         if ((img.sections[i].prot & pe::PROT_WRITE) && (img.sections[i].prot & pe::PROT_EXEC)) wx = true;
-        if (text_eq(img.sections[i].name, ".CRT")) has_crt = true;
+        if (text_eq(img.sections[i].name, ".tls")) has_tls = true;
     }
-    expect(!wx && has_crt, "gnu ld: no writable executable section, and the .CRT section is present");
+    expect(!wx && has_tls && img.section_count == 10, "gnu ld: ten sections, none writable and executable, and the .tls section is present");
     im = new_image(img);
     pe::map(img, t, tn, im, img.size_of_image);
-    expect(pe::relocate(img, im, 0x200000000ull, &applied) == S::Ok && applied == 47, "gnu ld: all 47 relocations apply");
+    expect(pe::relocate(img, im, 0x200000000ull, &applied) == S::Ok && applied == 45, "gnu ld: all 45 relocations apply");
     count = 0;
-    expect(pe::bind_imports(img, im, resolve_logging, &count, &rep) == S::Ok && rep.libraries == 2 && rep.imports == 47 && rep.resolved == 47, "gnu ld: 47 imports from two libraries bind");
+    expect(pe::bind_imports(img, im, resolve_logging, &count, &rep) == S::Ok && rep.libraries == 2 && rep.imports == 40 && rep.resolved == 40, "gnu ld: 40 imports from two libraries bind");
     expect(pe::tls_info(img, im, 0x200000000ull, &tls) == S::Ok && tls.present && tls.callback_count == 2 && tls.template_bytes == 8, "gnu ld: the TLS directory has an 8 byte template and two callbacks");
     bool callbacks_ok = true;
     for (u32 i = 0; i < tls.callback_count; ++i) {
@@ -1811,7 +1811,7 @@ static void mingw_tests() {
     expect(callbacks_ok, "gnu ld: both TLS callbacks point into the code section after relocation");
     pe::map(img, t, tn, im, img.size_of_image);
     pe::relocate(img, im, 0x200000000ull);
-    expect(pe::bind_imports(img, im, reject_msvcrt, nullptr, &rep) == S::UnresolvedImport && rep.missing == 34 && rep.resolved == 13, "gnu ld: refusing msvcrt.dll reports its 34 imports and binds none");
+    expect(pe::bind_imports(img, im, reject_msvcrt, nullptr, &rep) == S::UnresolvedImport && rep.missing == 26 && rep.resolved == 14, "gnu ld: refusing msvcrt.dll reports its 26 imports and binds none");
     bool named = rep.first[0].dll[0] == 'm' && rep.first[0].name[0] != 0;
     expect(named, "gnu ld: the first missing import names its DLL and function");
     free(im);

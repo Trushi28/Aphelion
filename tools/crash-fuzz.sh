@@ -13,6 +13,12 @@ FRESH_EVERY="${FRESH_EVERY:-4}"
 FULL_EVERY="${FULL_EVERY:-6}"
 LIMIT="${BOOT_TIMEOUT:-150}"
 LOG_DIR="${LOG_DIR:-build/ci-logs}"
+ACCEL="${ACCEL:-tcg}"
+case "$ACCEL" in
+    tcg) CPU="-cpu max" ;;
+    kvm) CPU="-enable-kvm -cpu host,+invtsc" ;;
+    *) echo "unknown ACCEL: $ACCEL (tcg or kvm)" >&2; exit 2 ;;
+esac
 
 mkdir -p "$LOG_DIR"
 IMG="$(mktemp)"
@@ -36,7 +42,7 @@ magic_at() { od -An -v -tx1 -j "$1" -N8 "$IMG" | tr -d '\n' | sed 's/^ *//'; }
 new_image() { rm -f "$IMG"; qemu-img create -f raw "$IMG" 64M >/dev/null; }
 
 start_qemu() {
-    qemu-system-x86_64 -M q35 -cpu max -m 256M -smp "$CORES" -cdrom "$ISO" ${DRIVE:-$DISK} \
+    qemu-system-x86_64 -M q35 $CPU -m 256M -smp "$CORES" -cdrom "$ISO" ${DRIVE:-$DISK} \
         -serial "file:$1" -display none -no-reboot >/dev/null 2>&1 &
     qpid=$!
 }

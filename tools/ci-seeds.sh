@@ -8,6 +8,8 @@ fi
 
 DISK_KIND="$1"
 CORES="$2"
+NAME="$DISK_KIND-$CORES"
+if [ "${ACCEL:-tcg}" != tcg ]; then NAME="$NAME-$ACCEL"; fi
 shift 2
 FAILED=""
 
@@ -31,12 +33,12 @@ for SEED in "$@"; do
         FAILED="$FAILED $SEED"
         continue
     fi
-    if ! grep -aq "syscall fuzzer.*status 0" "$LOGS/$DISK_KIND-$CORES-fresh.log"; then
+    if ! grep -aq "syscall fuzzer.*status 0" "$LOGS/$NAME-fresh.log"; then
         echo "FAIL (seed $SEED): the fuzzer line is missing or not status 0 in $LOGS"
         FAILED="$FAILED $SEED"
         continue
     fi
-    if ! grep -aq "syscalls succeeded at least once, seed $SEED" "$LOGS/$DISK_KIND-$CORES-fresh.log"; then
+    if ! grep -aq "syscalls succeeded at least once, seed $SEED" "$LOGS/$NAME-fresh.log"; then
         echo "FAIL (seed $SEED): the run did not report the seed it was given, see $LOGS"
         FAILED="$FAILED $SEED"
         continue

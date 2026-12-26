@@ -5,7 +5,7 @@
 #include <cosmos/cpu.hpp>
 #include <cosmos/vmm.hpp>
 
-extern "C" u64 isr_stub_table[43];
+extern "C" u64 isr_stub_table[44];
 
 namespace idt {
 
@@ -22,7 +22,7 @@ struct PACKED Descriptor { u16 limit; u64 base; };
 
 alignas(16) static Gate g_idt[256];
 static Handler g_handlers[256];
-static Handler g_user_fault;
+static AbortHandler g_user_fault;
 static AbortHandler g_user_abort;
 static Handler g_user_return;
 static AbortHandler g_kernel_nmi;
@@ -53,6 +53,7 @@ static const char* exception_name(u64 v) {
 }
 
 static void default_panic(Frame* f) {
+    serial::enter_panic();
     u64 cr2; asm volatile("mov %%cr2, %0" : "=r"(cr2));
     serial::printf("\n!!! UNHANDLED INTERRUPT: %s (vector %lu, error %lu)\n",
                     exception_name(f->vector), f->vector, f->error_code);
@@ -78,7 +79,10 @@ static bool user_fault_vector(u64 v) { return v < 32 && !user_abort_vector(v); }
 
 extern "C" void isr_dispatch(Frame* f) {
     if ((f->cs & 3) == 3) {
-        if (user_fault_vector(f->vector) && g_user_fault) g_user_fault(f);
+        if (user_fault_vector(f->vector) && g_user_fault && g_user_fault(f)) {
+            if (g_user_return) g_user_return(f);
+            return;
+        }
         if (user_abort_vector(f->vector) && g_user_abort && g_user_abort(f)) return;
     } else if (f->vector == 2 && g_kernel_nmi && g_kernel_nmi(f)) {
         return;
@@ -90,7 +94,7 @@ extern "C" void isr_dispatch(Frame* f) {
 }
 
 void set_handler(u8 vector, Handler h) { g_handlers[vector] = h; }
-void set_user_fault_handler(Handler h) { g_user_fault = h; }
+void set_user_fault_handler(AbortHandler h) { g_user_fault = h; }
 void set_user_abort_handler(AbortHandler h) { g_user_abort = h; }
 void set_user_return_handler(Handler h) { g_user_return = h; }
 void set_kernel_nmi_handler(AbortHandler h) { g_kernel_nmi = h; }
@@ -120,11 +124,11 @@ void init() {
         if (v == 18) ist = gdt::IST_MCE;
         set_gate(static_cast<u8>(v), isr_stub_table[v], gdt::KCODE_SEL, ist, TYPE_INTR64);
     }
-    for (int v = 32; v < 40; ++v)
+    for (int v = 32; v < 41; ++v)
         set_gate(static_cast<u8>(v), isr_stub_table[v], gdt::KCODE_SEL, 0, TYPE_INTR64);
-    set_gate(0xFF, isr_stub_table[40], gdt::KCODE_SEL, 0, TYPE_INTR64);
-    set_gate(VEC_TLB_SHOOTDOWN, isr_stub_table[41], gdt::KCODE_SEL, 0, TYPE_INTR64);
-    set_gate(VEC_RESCHED, isr_stub_table[42], gdt::KCODE_SEL, 0, TYPE_INTR64);
+    set_gate(0xFF, isr_stub_table[41], gdt::KCODE_SEL, 0, TYPE_INTR64);
+    set_gate(VEC_TLB_SHOOTDOWN, isr_stub_table[42], gdt::KCODE_SEL, 0, TYPE_INTR64);
+    set_gate(VEC_RESCHED, isr_stub_table[43], gdt::KCODE_SEL, 0, TYPE_INTR64);
 
     load_idtr();
 }

@@ -13,6 +13,7 @@ constexpr u64 NO_CACHE = 1ull << 4;
 constexpr u64 HUGE_PAGE = 1ull << 7;
 constexpr u64 PAT_4K = 1ull << 7;
 constexpr u64 PAT_2M = 1ull << 12;
+constexpr u64 NO_ACCESS = 1ull << 9;
 constexpr u64 NO_EXECUTE = 1ull << 63;
 
 constexpr u64 USER_LIMIT = 0x0000800000000000ull;

@@ -72,6 +72,13 @@ public:
 
     u32 row_text(u32 row, char* out, u32 max) const;
 
+    void set_alternate(Cell* storage);
+    bool alternate() const { return alternate_; }
+    u32 alternates() const { return alternates_; }
+    bool app_cursor_keys() const { return app_cursor_; }
+    bool newline_mode() const { return newline_; }
+    u32 take_reply(char* out, u32 max);
+
     void set_history(Cell* storage, u32 lines);
     u32 history_count() const { return hist_count_; }
     u32 history_capacity() const { return hist_cap_; }
@@ -81,7 +88,7 @@ public:
     const Cell& view_cell(u32 col, u32 row) const;
 
 private:
-    enum class State : u8 { Ground, Escape, Csi, Osc, OscEscape, Charset };
+    enum class State : u8 { Ground, Escape, EscapeSkip, Csi, Osc, OscEscape, Charset };
 
     Cell blank() const;
     Cell& at(u32 col, u32 row) { return grid_[row * cols_ + col]; }
@@ -126,6 +133,15 @@ private:
     void save_cursor();
     void restore_cursor();
     void reset();
+    void soft_reset();
+    void screen_mode(u32 mode, bool set);
+    void private_mode(bool set);
+    void enter_alternate();
+    void leave_alternate();
+    void report(u32 what);
+    void reply(const char* text);
+    void reply_number(u32 value);
+    u32 color_params(u32 at, u32* target) const;
     u32 param(u32 index, u32 fallback) const;
 
     Cell* grid_ = nullptr;
@@ -158,11 +174,26 @@ private:
     u32 hist_count_ = 0;
     u32 view_ = 0;
 
+    static constexpr u32 REPLY_BYTES = 64;
+    Cell* alt_ = nullptr;
+    bool alternate_ = false;
+    u32 alternates_ = 0;
+    bool app_cursor_ = false;
+    bool newline_ = true;
+    bool line_drawing_[2] = {};
+    u8 charset_ = 0;
+    u8 designating_ = 0;
+    u32 last_cp_ = 0;
+    char reply_[REPLY_BYTES] = {};
+    u32 reply_used_ = 0;
+
     State state_ = State::Ground;
     u32 params_[MAX_PARAMS] = {};
     u32 param_count_ = 0;
     bool param_seen_ = false;
-    bool private_ = false;
+    u32 sub_ = 0;
+    u8 prefix_ = 0;
+    u8 between_ = 0;
     utf8::Decoder decoder_{};
 };
 

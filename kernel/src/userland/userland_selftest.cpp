@@ -1,3 +1,4 @@
+#include <cosmos/hda.hpp>
 #include <cosmos/userland.hpp>
 #include <cosmos/bootcfg.hpp>
 #include <cosmos/userabi.hpp>
@@ -7,6 +8,7 @@
 #include <cosmos/fpu.hpp>
 #include <cosmos/clock.hpp>
 #include <cosmos/lens_channel.hpp>
+#include <cosmos/userland_apps.hpp>
 #include <cosmos/lens_text.hpp>
 #include <cosmos/apx.hpp>
 #include <cosmos/fileabi.hpp>
@@ -16,6 +18,8 @@
 #include <cosmos/pmm.hpp>
 #include <cosmos/serial.hpp>
 #include <cosmos/startup.hpp>
+#include <cosmos/timesrc.hpp>
+#include <cosmos/cpu.hpp>
 
 extern "C" const u8 isr_common[];
 extern "C" const u8 isr_paranoid[];
@@ -59,6 +63,32 @@ extern "C" const u8 pe_sysio_start[];
 extern "C" const u8 pe_sysio_end[];
 extern "C" const u8 pe_threads_start[];
 extern "C" const u8 pe_threads_end[];
+extern "C" const u8 pe_except_start[];
+extern "C" const u8 pe_except_end[];
+extern "C" const u8 pe_gnucxx_start[];
+extern "C" const u8 pe_gnucxx_end[];
+extern "C" const u8 pe_memory_start[];
+extern "C" const u8 pe_memory_end[];
+extern "C" const u8 elf_linux_start[];
+extern "C" const u8 elf_linux_end[];
+extern "C" const u8 elf_linuxpie_start[];
+extern "C" const u8 elf_linuxpie_end[];
+extern "C" const u8 mac_suite_start[];
+extern "C" const u8 mac_suite_end[];
+extern "C" const u8 mac_base_start[];
+extern "C" const u8 mac_base_end[];
+extern "C" const u8 mac_extra_start[];
+extern "C" const u8 mac_extra_end[];
+extern "C" const u8 mac_plugin_start[];
+extern "C" const u8 mac_plugin_end[];
+extern "C" const u8 apx_elfhost_start[];
+extern "C" const u8 apx_elfhost_end[];
+extern "C" const u8 pe_procs_start[];
+extern "C" const u8 pe_procs_end[];
+extern "C" const u8 pe_dlldata_start[];
+extern "C" const u8 pe_dlldata_end[];
+extern "C" const u8 pe_dlllate_start[];
+extern "C" const u8 pe_dlllate_end[];
 extern "C" const u8 pe_thrdll_start[];
 extern "C" const u8 pe_thrdll_end[];
 
@@ -98,6 +128,7 @@ BLOB_DECL(threadfault);
 BLOB_DECL(spinner);
 BLOB_DECL(joinhang);
 BLOB_DECL(threadlimit);
+static_assert(userabi::MAX_LIVE_THREADS == 40, "threadlimit in blobs.asm carries the same number");
 BLOB_DECL(chanecho);
 BLOB_DECL(chanwait);
 BLOB_DECL(chanlimits);
@@ -105,6 +136,7 @@ BLOB_DECL(peer_a);
 BLOB_DECL(peer_b);
 BLOB_DECL(vmbasic);
 BLOB_DECL(vmnx);
+BLOB_DECL(vmnone);
 BLOB_DECL(vmwro);
 BLOB_DECL(vmwrx);
 BLOB_DECL(vmgone);
@@ -126,7 +158,7 @@ namespace {
 
 constexpr u64 WAIT_MS = 30000;
 constexpr u32 WORKERS = 6;
-constexpr u32 SNAPSHOT_MAX = 64;
+constexpr u32 SNAPSHOT_MAX = 128;
 
 struct Case {
     const char* name;
@@ -159,10 +191,11 @@ const Case g_cases[] = {
     CASE(lastchild, 2, 66),
     CASE(groupexit, 2, 33),
     CASE(threadfault, 2, userabi::fault_status(6)),
-    CASE(threadlimit, 2, 0),
+    CASE(threadlimit, 4, 0),
     CASE(chanlimits, 2, 0),
     CASE(vmbasic, 2, 0),
     CASE(vmnx, 2, userabi::fault_status(14)),
+    CASE(vmnone, 2, userabi::fault_status(14)),
     CASE(vmwro, 2, userabi::fault_status(14)),
     CASE(vmwrx, 2, userabi::fault_status(14)),
     CASE(vmgone, 2, userabi::fault_status(14)),
@@ -364,6 +397,43 @@ bool run_kill() {
     serial::printf("[userland] kill of a process that already exited: %s, status stays %d%s\n",
                     late ? "wrongly accepted" : "refused", status, good ? "" : "  <-- wrong");
     return ok && good;
+}
+
+u64 kill_cycles() {
+    cpu::lfence();
+    return cpu::rdtsc();
+}
+
+bool run_kill_latency() {
+    constexpr u32 ROUNDS = 21;
+    u64 khz = timesrc::tsc_khz();
+    if (khz == 0) {
+        serial::writeln("[userland] kill latency: skipped, the TSC frequency is unknown");
+        return true;
+    }
+    u64 took[ROUNDS];
+    for (u32 r = 0; r < ROUNDS; ++r) {
+        Process* p = launch("spinner", image_of(ublob_spinner, ublob_spinner_end, 2));
+        if (!p) return false;
+        for (u32 waited = 0; waited < 5000 && live_threads(p) != 3; waited += 5) orbital::sleep_ms(5);
+        u64 phase = kill_cycles() + khz * r / 2;
+        while (kill_cycles() < phase) cpu::pause();
+        u64 started = kill_cycles();
+        bool good = kill(p);
+        i32 status = 0;
+        good = wait(p, &status, WAIT_MS) && status == userabi::STATUS_KILLED && good;
+        u64 us = (kill_cycles() - started) * 1000 / khz;
+        good = good && reap(p);
+        if (!good) {
+            serial::printf("[userland] kill latency round %u ended with status %d  <-- wrong\n", r, status);
+            return false;
+        }
+        u32 at = r;
+        for (; at > 0 && took[at - 1] > us; --at) took[at] = took[at - 1];
+        took[at] = us;
+    }
+    serial::printf("[userland] kill latency over %u kills of a process with three spinning threads: median %lu us, worst %lu us\n", ROUNDS, took[ROUNDS / 2], took[ROUNDS - 1]);
+    return true;
 }
 
 lens::Table g_kernel_handles;
@@ -645,13 +715,18 @@ bool put_blob(lens::Domain& d, lens::Lens dir, const char* name, const u8* begin
 }
 
 struct Captured {
-    char text[1024];
+    char text[2048];
     u32 length;
 };
 
-void capture_into(void* ctx, const char* text, u32 length) {
-    Captured* c = static_cast<Captured*>(ctx);
-    for (u32 i = 0; i < length && c->length + 1 < sizeof(c->text); ++i) c->text[c->length++] = text[i];
+void capture_from(lens::Domain& d, lens::Lens from, Captured* c) {
+    for (;;) {
+        u32 room = static_cast<u32>(sizeof(c->text)) - 1 - c->length;
+        if (room == 0) break;
+        lens::Result<usize> got = lens::read(d, from, 0, lens::Bytes(reinterpret_cast<u8*>(c->text) + c->length, room));
+        if (!got.ok() || got.value() == 0) break;
+        c->length += static_cast<u32>(got.value());
+    }
     c->text[c->length] = 0;
 }
 
@@ -716,13 +791,17 @@ bool run_started(lens::Table& K, lens::Lens root, lens::Lens apps, const Started
     captured.text[0] = 0;
     i64 error = -1;
     Process* p = nullptr;
+    lens::Lens printed;
+    if (ready) ready = lens::make_pipe(K.domain, sizeof(captured.text), &printed, &startup.output).ok();
     if (ready) {
-        set_console(&capture_into, &captured);
         p = launch_started(label, K, file, startup, &error);
     }
     i32 status = -1;
     bool finished = p && wait(p, &status, WAIT_MS);
-    set_console(nullptr, nullptr);
+    if (!printed.is_null()) {
+        capture_from(K.domain, printed, &captured);
+        (void)lens::close(K.domain, printed);
+    }
     bool good = finished && status == want_status && same_text(captured.text, want_text);
     good = (p && reap(p)) && good;
     serial::printf("[userland] %s: status %d, expected %d, output %s%s\n", what, status, want_status, same_text(captured.text, want_text) ? "as expected" : "DIFFERS", good ? "" : "  <-- wrong");
@@ -731,24 +810,26 @@ bool run_started(lens::Table& K, lens::Lens root, lens::Lens apps, const Started
     return good;
 }
 
-bool run_pe(lens::Table& K, lens::Lens root, lens::Lens apps, const char* name, i32 want) {
+bool run_hosted(lens::Table& K, lens::Lens root, lens::Lens apps, const char* host_name, const char* name, i32 want) {
     const char* argv[] = { name };
     Startup startup;
     startup.argv = argv;
     startup.argc = 1;
-    lens::Result<lens::Lens> host = lens::open_at(K.domain, apps, "pehost", lens::Right::Read | lens::Right::Execute);
+    lens::Result<lens::Lens> host = lens::open_at(K.domain, apps, host_name, lens::Right::Read | lens::Right::Execute);
     lens::Result<lens::Lens> prog = lens::open_at(K.domain, apps, name, lens::Right::Read | lens::Right::Delegate);
-    lens::Result<lens::Lens> library = lens::open_at(K.domain, root, "h3-selftest/apps", lens::Right::Read | lens::Right::Enumerate | lens::Right::Delegate);
+    lens::Result<lens::Lens> library = lens::open_at(K.domain, root, "h3-selftest/apps", lens::Right::Read | lens::Right::Enumerate | lens::Right::Execute | lens::Right::Delegate);
     (void)lens::remove_tree(K.domain, root, "h3-selftest/pework");
     bool made = lens::mkdir(K.domain, root, "h3-selftest/pework").ok();
-    lens::Result<lens::Lens> work = made ? lens::open_at(K.domain, root, "h3-selftest/pework", lens::RIGHTS_READ_WRITE | lens::Right::Delegate) : lens::Result<lens::Lens>::fail(lens::Status::NotFound);
+    lens::Result<lens::Lens> work = made ? lens::open_at(K.domain, root, "h3-selftest/pework", lens::RIGHTS_READ_WRITE | lens::Right::Execute | lens::Right::Delegate) : lens::Result<lens::Lens>::fail(lens::Status::NotFound);
     i64 error = -1;
     Process* p = nullptr;
-    if (host.ok() && prog.ok() && library.ok() && work.ok()) {
+    lens::Result<lens::Lens> own = lens::open_at(K.domain, apps, host_name, lens::Right::Read | lens::Right::Execute | lens::Right::Delegate);
+    if (host.ok() && prog.ok() && library.ok() && work.ok() && own.ok()) {
         startup.program = prog.value();
+        startup.host = own.value();
         startup.directory = library.value();
         startup.work = work.value();
-        p = launch_started("pehost", K, host.value(), startup, &error);
+        p = launch_started(host_name, K, host.value(), startup, &error);
     }
     i32 status = -1;
     bool good = p && wait(p, &status, WAIT_MS) && status == want;
@@ -760,13 +841,15 @@ bool run_pe(lens::Table& K, lens::Lens root, lens::Lens apps, const char* name, 
         left_clean = listed.ok() && listed.value().visited == 0;
         if (check.ok()) (void)lens::close(K.domain, check.value());
     }
-    serial::printf("[userland] %s through the PE host: status %d, expected %d%s\n", name, status, want, good ? "" : "  <-- wrong");
+    serial::printf("[userland] %s through %s: status %d, expected %d%s\n", name, host_name, status, want, good ? "" : "  <-- wrong");
     if (!left_clean) serial::printf("[userland]   the work directory was not left empty\n");
     good = good && left_clean;
     (void)lens::remove_tree(K.domain, root, "h3-selftest/pework");
     if (host.ok()) (void)lens::close(K.domain, host.value());
     return good;
 }
+
+bool run_pe(lens::Table& K, lens::Lens root, lens::Lens apps, const char* name, i32 want) { return run_hosted(K, root, apps, "pehost", name, want); }
 
 bool run_files() {
     lens::Table& K = g_kernel_handles;
@@ -797,6 +880,13 @@ bool run_files() {
                put_apx(K.domain, apps, "bad", ublob_apxspin, ublob_apxspin_end, 0, nullptr, 0) &&
                lens::put(K.domain, apps, "hello", lens::ConstBytes(apx_hello_start, static_cast<usize>(apx_hello_end - apx_hello_start))).ok() &&
                put_blob(K.domain, apps, "pehost", apx_pehost_start, apx_pehost_end) &&
+               put_blob(K.domain, apps, "elfhost", apx_elfhost_start, apx_elfhost_end) &&
+               put_blob(K.domain, apps, "linux.elf", elf_linux_start, elf_linux_end) &&
+               put_blob(K.domain, apps, "linuxpie.elf", elf_linuxpie_start, elf_linuxpie_end) &&
+               put_blob(K.domain, apps, "macos", mac_suite_start, mac_suite_end) &&
+               put_blob(K.domain, apps, "libbase.dylib", mac_base_start, mac_base_end) &&
+               put_blob(K.domain, apps, "libextra.dylib", mac_extra_start, mac_extra_end) &&
+               put_blob(K.domain, apps, "plugin.dylib", mac_plugin_start, mac_plugin_end) &&
                put_blob(K.domain, apps, "sysfuzz", apx_sysfuzz_start, apx_sysfuzz_end) &&
                put_blob(K.domain, apps, "console.exe", pe_console_start, pe_console_end) &&
                put_blob(K.domain, apps, "k32.exe", pe_k32_start, pe_k32_end) &&
@@ -815,6 +905,12 @@ bool run_files() {
                put_blob(K.domain, apps, "files.exe", pe_files_start, pe_files_end) &&
                put_blob(K.domain, apps, "threads.exe", pe_threads_start, pe_threads_end) &&
                put_blob(K.domain, apps, "thrdll.dll", pe_thrdll_start, pe_thrdll_end) &&
+               put_blob(K.domain, apps, "except.exe", pe_except_start, pe_except_end) &&
+               put_blob(K.domain, apps, "gnucxx.exe", pe_gnucxx_start, pe_gnucxx_end) &&
+               put_blob(K.domain, apps, "memory.exe", pe_memory_start, pe_memory_end) &&
+               put_blob(K.domain, apps, "procs.exe", pe_procs_start, pe_procs_end) &&
+               put_blob(K.domain, apps, "dlldata.dll", pe_dlldata_start, pe_dlldata_end) &&
+               put_blob(K.domain, apps, "dlllate.dll", pe_dlllate_start, pe_dlllate_end) &&
                put_blob(K.domain, apps, "echo", apx_echo_start, apx_echo_end) &&
                lens::put(K.domain, apps, "short", lens::text_bytes("APX1 is not enough")).ok() &&
                lens::put(K.domain, apps, "empty", lens::ConstBytes(nullptr, 0)).ok();
@@ -901,10 +997,23 @@ bool run_files() {
         pe = run_pe(K, root, apps, "sysio.exe", 6) && pe;
         pe = run_pe(K, root, apps, "files.exe", 4) && pe;
         pe = run_pe(K, root, apps, "threads.exe", 0) && pe;
+        pe = run_pe(K, root, apps, "except.exe", 12) && pe;
+        pe = run_pe(K, root, apps, "gnucxx.exe", static_cast<i32>(0xC0000005u)) && pe;
+        pe = run_pe(K, root, apps, "memory.exe", 14) && pe;
+        pe = run_pe(K, root, apps, "procs.exe", 21) && pe;
         pe = run_pe(K, root, apps, "dllmath.dll", static_cast<i32>(0xC000007Bu)) && pe;
         pe = run_pe(K, root, apps, "short", static_cast<i32>(0xC000007Bu)) && pe;
         pe = run_pe(K, root, apps, "hello", static_cast<i32>(0xC000007Bu)) && pe;
         ok = pe && ok;
+    }
+    {
+        bool elf = run_hosted(K, root, apps, "elfhost", "linux.elf", 11);
+        elf = run_hosted(K, root, apps, "elfhost", "linuxpie.elf", 11) && elf;
+        elf = run_hosted(K, root, apps, "elfhost", "macos", 0) && elf;
+        elf = run_hosted(K, root, apps, "elfhost", "plugin.dylib", 127) && elf;
+        elf = run_hosted(K, root, apps, "elfhost", "short", 126) && elf;
+        elf = run_hosted(K, root, apps, "elfhost", "console.exe", 126) && elf;
+        ok = elf && ok;
     }
     {
         const char* echo_args[] = { "echo", "one", "two words" };
@@ -920,8 +1029,21 @@ bool run_files() {
                               "a native program that checks its own start-up message") && started;
         started = run_started(K, root, apps, Started{ "argv.exe", true, tricky, 5, env, 2, "ab\ncd\n", 6 }, 5,
                               "argc=5\nargv[0]=<argv.exe>\nargv[1]=<x>\nargv[2]=<a \"q\" b>\nargv[3]=<>\nargv[4]=<back\\>\n"
-                              "cmdline=<argv.exe x \"a \\\"q\\\" b\" \"\" back\\>\nmodule=<argv.exe>\nGREETING=<hi there>\nSHELL=<helm>\nstdin 6 bytes\nab\ncd\n",
+                              "cmdline=<argv.exe x \"a \\\"q\\\" b\" \"\" back\\>\nmodule=<A:\\argv.exe>\nGREETING=<hi there>\nSHELL=<helm>\nstdin 6 bytes\nab\ncd\n",
                               "a Windows program given arguments, an environment and standard input") && started;
+        constexpr u32 LONG_TEXT = 1500;
+        static char long_input[LONG_TEXT + 1];
+        static char long_output[LONG_TEXT + 160];
+        for (u32 i = 0; i < LONG_TEXT; ++i) long_input[i] = static_cast<char>('a' + (i * 7 + i / 26) % 26);
+        const char head[] = "argc=1\nargv[0]=<argv.exe>\ncmdline=<argv.exe>\nmodule=<A:\\argv.exe>\nGREETING=<unset>\nSHELL=<unset>\nstdin 1500 bytes\n";
+        u32 at = 0;
+        while (head[at]) {
+            long_output[at] = head[at];
+            ++at;
+        }
+        for (u32 i = 0; i < LONG_TEXT; ++i) long_output[at + i] = long_input[i];
+        started = run_started(K, root, apps, Started{ "argv.exe", true, tricky, 1, nullptr, 0, long_input, LONG_TEXT }, 1, long_output,
+                              "a Windows program that prints 1,500 bytes in one call") && started;
         ok = started && ok;
     }
     {
@@ -929,13 +1051,14 @@ bool run_files() {
         lens::Result<lens::Lens> plain = lens::open_at(K.domain, apps, "hello", lens::Right::Read);
         bool refused_ok = echo.ok() && plain.ok();
         if (refused_ok) {
-            const char* many[startup::MAX_ARGS + 1];
+            static const char* many[startup::MAX_ARGS + 1];
             for (u32 i = 0; i <= startup::MAX_ARGS; ++i) many[i] = "x";
             const char* holes[] = { "a", nullptr };
-            char big[startup::MAX_MESSAGE];
+            static char big[startup::MAX_LONG_TEXT + 1];
             for (u32 i = 0; i + 1 < sizeof(big); ++i) big[i] = 'a';
             big[sizeof(big) - 1] = 0;
             const char* fat[] = { big };
+            (void)sweep_detached();
             u32 before = live_processes();
             u32 handles_before = lens::live_count(K.domain);
             i64 e1 = 0, e2 = 0, e3 = 0, e4 = 0;
@@ -1031,9 +1154,114 @@ bool run_files() {
     return ok;
 }
 
+constexpr u32 TOGETHER = 4;
+constexpr u32 TOGETHER_LINES = 1200;
+constexpr u32 TOGETHER_LINE = 20;
+constexpr u64 MEET_MS = 10000;
+
+volatile u32 g_met = 0;
+
+struct Runner {
+    u32 id;
+    char* input;
+    u64 seen;
+    bool matches;
+    bool met;
+    apps::Report report;
+    volatile u32 finished;
+};
+
+void runner_line(u32 id, u32 line, char* out) {
+    const char pattern[] = "runner 0 line 00000\n";
+    for (u32 i = 0; i < TOGETHER_LINE; ++i) out[i] = pattern[i];
+    out[7] = static_cast<char>('0' + id);
+    for (u32 i = 0; i < 5; ++i) {
+        out[18 - i] = static_cast<char>('0' + line % 10);
+        line /= 10;
+    }
+}
+
+void runner_emit(void* ctx, const char* text, u32 length) {
+    Runner* r = static_cast<Runner*>(ctx);
+    if (r->seen == 0) {
+        __atomic_add_fetch(&g_met, 1u, __ATOMIC_ACQ_REL);
+        u64 until = clock::uptime_ms() + MEET_MS;
+        while (__atomic_load_n(&g_met, __ATOMIC_ACQUIRE) < TOGETHER && clock::uptime_ms() < until) orbital::sleep_ms(2);
+        r->met = __atomic_load_n(&g_met, __ATOMIC_ACQUIRE) >= TOGETHER;
+    }
+    for (u32 i = 0; i < length; ++i, ++r->seen) {
+        char want = r->seen == 0 ? static_cast<char>('0' + r->id) : r->seen == 1 ? '\n' : 0;
+        if (r->seen >= 2) want = r->seen - 2 < TOGETHER_LINES * TOGETHER_LINE ? r->input[r->seen - 2] : 0;
+        r->matches = r->matches && text[i] == want;
+    }
+}
+
+void runner_task(void* ctx) {
+    Runner* r = static_cast<Runner*>(ctx);
+    char digit[2] = { static_cast<char>('0' + r->id), 0 };
+    const char* args[] = { digit };
+    apps::Request request;
+    request.name = "echo";
+    request.args = args;
+    request.arg_count = 1;
+    request.input = r->input;
+    request.input_length = TOGETHER_LINES * TOGETHER_LINE;
+    request.emit = &runner_emit;
+    request.ctx = r;
+    r->report = apps::run(request);
+    __atomic_store_n(&r->finished, 1u, __ATOMIC_RELEASE);
+    orbital::exit_current();
+}
+
+bool run_together() {
+    bool installed = apps::install();
+    Runner* runners = static_cast<Runner*>(kheap::alloc_zeroed(TOGETHER * sizeof(Runner)));
+    bool ok = installed && runners;
+    u32 started = 0;
+    for (u32 i = 0; ok && i < TOGETHER; ++i) {
+        Runner& r = runners[i];
+        r.id = i + 1;
+        r.matches = true;
+        r.input = static_cast<char*>(kheap::alloc(TOGETHER_LINES * TOGETHER_LINE));
+        ok = r.input != nullptr;
+        for (u32 line = 0; ok && line < TOGETHER_LINES; ++line) runner_line(r.id, line, r.input + line * TOGETHER_LINE);
+    }
+    for (u32 i = 0; ok && i < TOGETHER; ++i) {
+        ok = orbital::spawn("together", &runner_task, &runners[i]);
+        started += ok ? 1 : 0;
+    }
+    u32 good = 0, met = 0;
+    for (u32 i = 0; i < started; ++i) {
+        Runner& r = runners[i];
+        while (!__atomic_load_n(&r.finished, __ATOMIC_ACQUIRE)) orbital::sleep_ms(5);
+        met += r.met ? 1 : 0;
+        good += r.report.outcome == apps::Outcome::Finished && r.report.status == 0 && r.matches && r.seen == 2 + TOGETHER_LINES * TOGETHER_LINE ? 1 : 0;
+    }
+    if (runners) {
+        for (u32 i = 0; i < TOGETHER; ++i)
+            if (runners[i].input) kheap::free(runners[i].input);
+        kheap::free(runners);
+    }
+    lens::Table* table = static_cast<lens::Table*>(kheap::alloc_zeroed(sizeof(lens::Table)));
+    bool removed = false;
+    if (table) {
+        lens::Result<lens::Lens> root = lens::delegate(lens::boot_domain(), lens::boot_root("ram"), table->domain, lens::Rights::all());
+        removed = root.ok() && lens::remove_tree(table->domain, root.value(), "apps").ok();
+        lens::close_all(table->domain);
+        kheap::free(table);
+    }
+    ok = ok && good == TOGETHER && met == TOGETHER && removed;
+    serial::printf("[userland] %u programs run at the same time, each with its own input and output through pipes smaller than the text: %u running together, %u with exactly their own output%s\n",
+                    TOGETHER, met, good, ok ? "" : "  <-- wrong");
+    return ok;
+}
+
+volatile u32 g_done = 0;
+
 void orchestrator(void*) {
     if (!supported()) {
         serial::writeln("[selftest] userland: skipped");
+        __atomic_store_n(&g_done, 1u, __ATOMIC_RELEASE);
         return;
     }
     bool ok = entry_paths_fenced();
@@ -1042,23 +1270,35 @@ void orchestrator(void*) {
     ok = run_base_mix() && ok;
     ok = run_vector_state() && ok;
     ok = run_kill() && ok;
+    ok = run_kill_latency() && ok;
     ok = run_handles() && ok;
     ok = run_vm() && ok;
     ok = run_files() && ok;
+    ok = run_together() && ok;
     ok = run_nmi() && ok;
     ok = ok && frames_live() == 0 && live_processes() == 0;
     ok = ok && frames_quarantined() == 0;
-    ok = ok && memobj::live_pages() == 0 && memobj::live_objects() == 0 && memobj::quarantined_pages() == 0;
-    serial::printf("[userland] memory objects still alive: %lu, pages %lu\n", memobj::live_objects(), memobj::live_pages());
+    const u64 sound_rings = (hda::present(hda::Side::Play) ? 1 : 0) + (hda::present(hda::Side::Record) ? 1 : 0);
+    ok = ok && memobj::live_pages() == sound_rings * hda::RING_PAGES && memobj::live_objects() == sound_rings && memobj::quarantined_pages() == 0;
+    ok = ok && lens::channel::live_channels() == 0 && impl::live_listings() == 0;
+    serial::printf("[userland] channels still alive: %u\n", lens::channel::live_channels());
+    serial::printf("[userland] memory objects still alive: %lu, pages %lu (the sound device keeps %lu)\n", memobj::live_objects(), memobj::live_pages(), sound_rings);
     serial::printf("[userland] frames still held: %lu, processes still live: %u\n", frames_live(), live_processes());
+    const u64 open_lock = __atomic_load_n(&cpu::g_open_lock, __ATOMIC_RELAXED);
+    if (open_lock) serial::printf("[selftest] locks: MISMATCH, a spinlock was taken with interrupts on at %p\n", open_lock);
+    else serial::writeln("[selftest] locks: ok");
     serial::printf("[selftest] userland: %s\n", ok ? "ok" : "MISMATCH");
+    __atomic_store_n(&g_done, 1u, __ATOMIC_RELEASE);
 }
 
 }
+
+bool selftest_done() { return __atomic_load_n(&g_done, __ATOMIC_ACQUIRE) != 0; }
 
 void spawn_selftest() {
-    if (!orbital::spawn("userland-selftest", &orchestrator, nullptr))
-        serial::writeln("[userland] could not start the ring-3 self-test");
+    if (orbital::spawn("userland-selftest", &orchestrator, nullptr)) return;
+    serial::writeln("[userland] could not start the ring-3 self-test");
+    __atomic_store_n(&g_done, 1u, __ATOMIC_RELEASE);
 }
 
 }

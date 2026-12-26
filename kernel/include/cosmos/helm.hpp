@@ -1,5 +1,7 @@
 #pragma once
 #include <cosmos/types.hpp>
+
+namespace input { struct Key; }
 #include <cosmos/nebula.hpp>
 #include <cosmos/lens_text.hpp>
 #include <cosmos/helm_parse.hpp>
@@ -8,6 +10,8 @@
 namespace helm {
 
 namespace rows { struct Table; }
+namespace undo { struct Journal; }
+namespace words { struct Book; }
 
 namespace palette {
 constexpr u32 AMBER = 0xFFB347;
@@ -34,6 +38,9 @@ struct Facts {
 void set_facts(const Facts& f);
 const Facts& facts();
 bool spawn();
+struct Shell;
+Shell* open_shell();
+void talk(Shell& sh);
 
 struct Sink {
     void (*fn)(void* ctx, const char* data, u32 n);
@@ -103,19 +110,48 @@ private:
     bool terminal_;
     u32 n_ = 0;
     u64 total_ = 0;
-    char buf_[2048];
+    char buf_[256];
 };
 
 constexpr u32 MAX_VARS = 24;
 constexpr u32 VAR_NAME = 24;
-constexpr u32 VAR_VALUE = 160;
-constexpr u32 MAX_SCRIPT_DEPTH = 4;
+constexpr u32 VAR_VALUE = 288;
+constexpr u32 MAX_NESTING = 6;
 
 struct Var {
     bool used;
     char name[VAR_NAME];
     char value[VAR_VALUE];
 };
+
+struct RowScope {
+    const rows::Table* table;
+    u32 row;
+    const char* text;
+};
+
+struct Frame {
+    const char (*names)[VAR_NAME];
+    char** values;
+    u32 count;
+};
+
+struct Outlet {
+    Sink sink;
+    bool color;
+    bool terminal;
+    rows::Table* rows;
+};
+
+struct Kept {
+    rows::Table* rows;
+    u8* text;
+    u64 size;
+    bool too_long;
+};
+
+void keep_key(const input::Key& k);
+bool take_kept_key(input::Key& k);
 
 struct Shell {
     lens::text::Cursor cursor;
@@ -132,6 +168,15 @@ struct Shell {
     bool aborted;
     u32 depth;
     bool quit;
+    const Outlet* outlet;
+    const RowScope* row;
+    const Frame* frame;
+    Kept kept;
+    bool keep_nothing;
+    bool alone;
+    undo::Journal* journal;
+    words::Book* book;
+    u32 lesson;
 
     bool poll() {
         if (aborted) return true;
@@ -167,6 +212,8 @@ using CommandFn = int (*)(Shell& sh, Io& io, u32 argc, char** argv);
 constexpr u32 CMD_ROWS = 1u << 0;
 constexpr u32 CMD_ANY = 1u << 1;
 constexpr u32 CMD_LITERAL = 1u << 2;
+constexpr u32 CMD_EXACT = 1u << 3;
+constexpr u32 CMD_LITERAL_FIRST = 1u << 4;
 
 struct Command {
     const char* name;
@@ -175,6 +222,8 @@ struct Command {
     CommandFn fn;
     const char* keys = "";
     u32 flags = 0;
+    const char* was = nullptr;
+    const char* example = nullptr;
 };
 
 struct Table {
@@ -183,10 +232,10 @@ struct Table {
     u32 count;
 };
 
-constexpr u32 MAX_TABLES = 8;
+constexpr u32 MAX_TABLES = 16;
 bool register_table(const Table* table);
 const Command* find_command(const char* name);
-using ProgramResolver = const Command* (*)(const char* name);
+using ProgramResolver = const Command* (*)(Shell& sh, const char* name);
 void set_program_resolver(ProgramResolver resolver);
 u32 table_count();
 const Table* table_at(u32 index);
@@ -195,11 +244,56 @@ void register_builtin_commands();
 void register_fs_commands();
 void register_text_commands();
 void register_row_commands();
+void register_word_commands();
+void register_calc_commands();
+void register_undo_commands();
+void register_tour_commands();
 void register_sys_commands();
 void print_splash(Writer& w);
 void print_about(Writer& w);
 
 int run_line(Shell& sh, const char* line);
+
+struct Visit {
+    int status;
+    bool drew;
+    char note[160];
+};
+Visit visit(Shell& sh, const char* folder, const char* program, u32 argc, char** argv, bool alone);
+int run_block(Shell& sh, Io& io, const char* body, bool pass_input, bool pass_rows);
+const Command* resolve(Shell& sh, const char* name);
+bool nearest_command(Shell& sh, const char* typed, char* out, u32 cap);
+
+enum class Style : u8 { Plain, Command, Unknown, Option, Text, Value, Link, Brace, Comment };
+void style_line(Shell& sh, const char* line, u32 length, Style* out);
+
+namespace words {
+const Command* find(Shell& sh, const char* name);
+const char* name_at(Shell& sh, u32 index);
+void load(Shell& sh);
+void release(Shell& sh);
+}
+
+namespace undo {
+constexpr const char* FOLDER = ".undo";
+void next_group(Shell& sh);
+bool take(Shell& sh, const char* path, bool tree, nebula::Status* st);
+bool save_copy(Shell& sh, const char* path);
+void cancel_copy(Shell& sh);
+void created(Shell& sh, const char* path);
+void moved(Shell& sh, const char* from, const char* to);
+void match_times(Shell& sh, const char* from, const char* to);
+void forget(Shell& sh, const char* realm);
+void sweep(Shell& sh);
+void release(Shell& sh);
+}
+
+namespace calc {
+constexpr u32 ANSWER_BYTES = 96;
+bool evaluate(const char* text, u64 now_ms, char* out, u32 cap, const char** why);
+}
+
+void tour_after(Shell& sh, Writer& w, const char* line);
 
 const char* var_get(const Shell& sh, const char* name);
 bool var_set(Shell& sh, const char* name, const char* value);

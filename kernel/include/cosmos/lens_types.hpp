@@ -251,4 +251,12 @@ struct Epoch {
     constexpr bool operator<(const Epoch& o) const { return id < o.id; }
 };
 
+constexpr u32 CORD_TYPE = 0x44524F43;
+constexpr u32 STREAM_ENDED = 4;
+constexpr u32 STREAM_BROKEN = 8;
+constexpr u32 CORD_WHOLE = 1;
+constexpr u32 CORD_POLITE = 2;
+constexpr u32 CORD_OTHER_POLITE = 4;
+constexpr u32 CORD_FLAGS = CORD_WHOLE | CORD_POLITE | CORD_OTHER_POLITE;
+
 }

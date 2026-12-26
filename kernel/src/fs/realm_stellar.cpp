@@ -113,6 +113,16 @@ public:
         return Status::Ok;
     }
 
+    Status link(Node dir, const char* name, Node target) override {
+        stellar::Status why = stellar::Status::Ok;
+        return stellar::link(dir.id, name, target.id, &why) ? Status::Ok : status_from_stellar(why);
+    }
+
+    Status set_time(Node node, u64 mtime_ms) override {
+        stellar::Status why = stellar::Status::Ok;
+        return stellar::set_time(node.id, mtime_ms, &why) ? Status::Ok : status_from_stellar(why);
+    }
+
     u64 space_free() override { return g_mounted ? stellar::free_space_sectors() * 512 : 0; }
     u64 space_total() override { return g_mounted ? stellar::total_sectors() * 512 : 0; }
 };

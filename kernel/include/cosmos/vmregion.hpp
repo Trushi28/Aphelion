@@ -6,9 +6,12 @@ namespace vmregion {
 constexpr u64 PAGE = 0x1000;
 constexpr u64 WINDOW_BASE = 0x0000100000000000ull;
 constexpr u64 WINDOW_END = 0x00007F0000000000ull;
-constexpr u32 MAX_REGIONS = 64;
-constexpr u32 MAX_MAPPED_PAGES = 8192;
+constexpr u64 LOW_BASE = 0x0000000000010000ull;
+constexpr u32 MAX_REGIONS = 512;
+constexpr u32 MAX_MAPPED_PAGES = 32768;
+constexpr u32 MAX_OBJECT_PAGES = 16384;
 
+constexpr u32 PROT_NONE = 0;
 constexpr u32 PROT_READ = 1u << 0;
 constexpr u32 PROT_WRITE = 1u << 1;
 constexpr u32 PROT_EXEC = 1u << 2;
@@ -24,9 +27,11 @@ enum class Status : u8 {
 };
 
 constexpr u64 PTE_WRITABLE = 1ull << 1;
+constexpr u64 PTE_NO_ACCESS = 1ull << 9;
 constexpr u64 PTE_NO_EXECUTE = 1ull << 63;
 
 constexpr u64 pte_flags(u32 prot) {
+    if (prot == PROT_NONE) return PTE_NO_ACCESS | PTE_NO_EXECUTE;
     u64 flags = 0;
     if ((prot & PROT_WRITE) != 0) flags |= PTE_WRITABLE;
     if ((prot & PROT_EXEC) == 0) flags |= PTE_NO_EXECUTE;
@@ -34,15 +39,16 @@ constexpr u64 pte_flags(u32 prot) {
 }
 
 constexpr Status check_prot(u32 prot, u32 max) {
+    if (prot == PROT_NONE) return Status::Ok;
     if ((prot & ~PROT_ALL) != 0 || (prot & PROT_READ) == 0) return Status::Invalid;
     if ((prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0) return Status::Denied;
     if ((prot & ~max) != 0) return Status::Denied;
     return Status::Ok;
 }
 
-constexpr bool range_ok(u64 base, u64 pages) {
+constexpr bool range_ok(u64 base, u64 pages, u64 floor = WINDOW_BASE) {
     if (pages == 0 || pages > MAX_MAPPED_PAGES) return false;
-    if ((base & (PAGE - 1)) != 0 || base < WINDOW_BASE || base >= WINDOW_END) return false;
+    if ((base & (PAGE - 1)) != 0 || base < floor || base >= WINDOW_END) return false;
     return pages * PAGE <= WINDOW_END - base;
 }
 
@@ -66,7 +72,9 @@ class Map {
 public:
     static constexpr u32 SLACK = 2;
 
-    constexpr Map() : n_(0), pages_(0), r_() {}
+    constexpr Map() : n_(0), pages_(0), floor_(WINDOW_BASE), r_() {}
+
+    constexpr void open_low() { floor_ = LOW_BASE; }
 
     constexpr u32 count() const { return n_; }
     constexpr u32 mapped_pages() const { return pages_; }
@@ -99,7 +107,7 @@ public:
     }
 
     constexpr Status check_free(u64 base, u32 pages) const {
-        if (!range_ok(base, pages)) return Status::Invalid;
+        if (!range_ok(base, pages, floor_)) return Status::Invalid;
         u64 end = base + static_cast<u64>(pages) * PAGE;
         for (u32 i = 0; i < n_; ++i) {
             if (r_[i].base >= end) break;
@@ -121,7 +129,7 @@ public:
     }
 
     constexpr bool covered(u64 base, u32 pages) const {
-        if (!range_ok(base, pages)) return false;
+        if (!range_ok(base, pages, floor_)) return false;
         u64 end = base + static_cast<u64>(pages) * PAGE;
         u64 cursor = base;
         for (u32 i = 0; i < n_ && cursor < end; ++i) {
@@ -134,7 +142,7 @@ public:
 
     template <typename Ops>
     constexpr Status unmap(u64 base, u32 pages, Ops& ops) {
-        if (!range_ok(base, pages)) return Status::Invalid;
+        if (!range_ok(base, pages, floor_)) return Status::Invalid;
         if (!covered(base, pages)) return Status::NotMapped;
         u64 end = base + static_cast<u64>(pages) * PAGE;
         const Region* first = find(base);
@@ -153,7 +161,7 @@ public:
 
     template <typename Ops>
     constexpr Status protect(u64 base, u32 pages, u32 prot, Ops& ops) {
-        if (!range_ok(base, pages)) return Status::Invalid;
+        if (!range_ok(base, pages, floor_)) return Status::Invalid;
         Status pv = check_prot(prot, PROT_ALL);
         if (pv != Status::Ok) return pv;
         if (!covered(base, pages)) return Status::NotMapped;
@@ -188,7 +196,7 @@ public:
         u64 total = 0;
         for (u32 i = 0; i < n_; ++i) {
             const Region& g = r_[i];
-            if (g.pages == 0 || !range_ok(g.base, g.pages) || !g.object) return false;
+            if (g.pages == 0 || !range_ok(g.base, g.pages, floor_) || !g.object) return false;
             if (check_prot(g.prot, g.max) != Status::Ok) return false;
             if (i && r_[i - 1].end() > g.base) return false;
             total += g.pages;
@@ -199,6 +207,7 @@ public:
 private:
     u32 n_;
     u32 pages_;
+    u64 floor_;
     Region r_[N + SLACK];
 
     constexpr void put(u32 at, const Region& r) {

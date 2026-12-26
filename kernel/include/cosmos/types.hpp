@@ -19,8 +19,12 @@ static_assert(sizeof(void*) == 8, "kernel must be built 64-bit");
 #define NORETURN __attribute__((noreturn))
 #define UNUSED __attribute__((unused))
 
+#if __STDC_HOSTED__
+#include <new>
+#else
 inline void* operator new(__SIZE_TYPE__, void* p) noexcept { return p; }
 inline void* operator new[](__SIZE_TYPE__, void* p) noexcept { return p; }
+#endif
 
 extern "C" void* memset(void* dst, int v, usize n);
 extern "C" void* memcpy(void* dst, const void* src, usize n);

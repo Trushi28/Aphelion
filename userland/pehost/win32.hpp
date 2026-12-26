@@ -1,12 +1,14 @@
 #pragma once
 #include "cmdline.hpp"
 #include "codec.hpp"
+#include "codepages.hpp"
 #include "heap.hpp"
 #include "host.hpp"
 #include "sync.hpp"
 
 namespace pehost {
 
+constexpr u32 ERROR_BROKEN_PIPE = 109;
 constexpr u32 ERROR_NOT_SUPPORTED = 50;
 constexpr u32 ERROR_INVALID_HANDLE = 6;
 constexpr u32 ERROR_NOT_ENOUGH_MEMORY = 8;
@@ -37,7 +39,7 @@ constexpr u32 MB_PRECOMPOSED = 1;
 constexpr u32 WC_ERR_INVALID_CHARS = 0x80;
 constexpr u32 MAX_IMAGE_PAGES = 4096;
 constexpr u32 MAX_MODULE_PATH = 260;
-constexpr u32 MAX_COMMAND_LINE = 1024;
+constexpr u32 MAX_COMMAND_LINE = 32768;
 
 struct CriticalSection {
     u64 debug_info;
@@ -97,23 +99,31 @@ static_assert(__builtin_offsetof(ProcessParameters, current_directory) == 0x38 &
 static_assert(__builtin_offsetof(ProcessParameters, image_path_name) == 0x60 && __builtin_offsetof(ProcessParameters, command_line) == 0x70);
 static_assert(__builtin_offsetof(ProcessParameters, environment) == 0x80);
 
+namespace io {
+
+inline void reset();
+
+}
+
 struct World {
     Heap heap;
     const ImportTable* imports = nullptr;
     u8* image = nullptr;
     u32 image_pages = 0;
-    u8 page_prot[MAX_IMAGE_PAGES] = {};
     u64 tls_used = 0;
     Prepared* prepared = nullptr;
     void* unhandled_filter = nullptr;
-    char command_line[MAX_COMMAND_LINE] = {};
-    u16 command_line_wide[MAX_COMMAND_LINE] = {};
+    char no_command_line[2] = {};
+    char* command_line = nullptr;
+    u16* command_line_wide = nullptr;
     char module_path[MAX_MODULE_PATH] = {};
     u16 module_path_wide[MAX_MODULE_PATH] = {};
     u16 root_wide[2] = { '\\', 0 };
     char cwd[256] = {};
     u16 empty_environment[2] = {};
     ProcessParameters parameters = {};
+    u64 standard[3] = { HANDLE_STDIN, HANDLE_STDOUT, HANDLE_STDERR };
+    bool standard_inherit[3] = { true, true, true };
 };
 
 inline World g_world;
@@ -140,28 +150,9 @@ inline u32 text_length(const char* s) {
     return n;
 }
 
-inline u8* heap_map(u64 bytes) { return g_runtime->reserve(bytes); }
+inline u8* heap_map(u64 bytes) { return memory::host_map(bytes); }
 
-inline u32 windows_protect(u32 prot) {
-    bool r = prot & pe::PROT_READ, w = prot & pe::PROT_WRITE, x = prot & pe::PROT_EXEC;
-    if (x) return w ? 0x40 : (r ? 0x20 : 0x10);
-    if (w) return 4;
-    return r ? 2 : 1;
-}
-
-inline bool native_protect(u32 windows, u32* prot) {
-    switch (windows) {
-        case 1: *prot = 0; return true;
-        case 2: *prot = pe::PROT_READ; return true;
-        case 4:
-        case 8: *prot = pe::PROT_READ | pe::PROT_WRITE; return true;
-        case 0x10:
-        case 0x20: *prot = pe::PROT_READ | pe::PROT_EXEC; return true;
-        default: return false;
-    }
-}
-
-inline bool code_page_ok(u32 cp) { return cp == CODEPAGE_ACP || cp == CODEPAGE_OEM || cp == CODEPAGE_THREAD || cp == CODEPAGE_UTF8; }
+inline bool code_page_ok(u32 cp) { return cp == CODEPAGE_ACP || cp == CODEPAGE_OEM || cp == CODEPAGE_THREAD || cp == CODEPAGE_UTF8 || codepages::known(cp); }
 
 inline Teb* current_teb() {
     Teb* t;
@@ -171,7 +162,8 @@ inline Teb* current_teb() {
 
 inline u64 current_thread_id() { return current_teb()->client_thread; }
 
-inline const char* const MODULE_NAMES[] = { "kernel32.dll", "msvcrt.dll", "ucrtbase.dll", "vcruntime140.dll" };
+inline const char* const MODULE_NAMES[] = { "kernel32.dll", "msvcrt.dll", "ucrtbase.dll", "vcruntime140.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "shell32.dll",
+                                             "ole32.dll", "bcrypt.dll", "rpcrt4.dll", "userenv.dll", "winmm.dll", "ws2_32.dll", "mswsock.dll" };
 inline u8 MODULE_TOKENS[sizeof(MODULE_NAMES) / sizeof(MODULE_NAMES[0])][16];
 
 inline const char* module_name(u64 token) {
@@ -229,6 +221,23 @@ inline void tls_drop(u32 index);
 
 }
 
+inline void record_host(const u8* at, u64 bytes) {
+    if (at == nullptr) return;
+    memory::forget(reinterpret_cast<u64>(at));
+    memory::note(reinterpret_cast<u64>(at), bytes, memory::Kind::Host, memory::PAGE_READWRITE, memory::NATIVE_READ | memory::NATIVE_WRITE);
+}
+
+inline void record_image(const Prepared& run) {
+    u64 base = reinterpret_cast<u64>(run.base);
+    memory::forget(base);
+    memory::note(base, run.image.size_of_image / PAGE * PAGE, memory::Kind::Image, memory::PAGE_EXECUTE_WRITECOPY, 0);
+    static pe::Run runs[pe::MAX_RUNS];
+    u32 count = pe::plan(run.image, runs, pe::MAX_RUNS);
+    for (u32 i = 0; i < count; ++i) memory::note_part(base + static_cast<u64>(runs[i].first_page) * PAGE, static_cast<u64>(runs[i].pages) * PAGE, runs[i].prot);
+    record_host(run.stack_base, run.stack_bytes);
+    record_host(run.support, SUPPORT_HEAD + detail::up(run.tls.present ? static_cast<u64>(run.tls.template_bytes) + run.tls.zero_fill : 0, PAGE));
+}
+
 inline void attach(Prepared& run, const ImportTable* imports, const Config& config) {
     World& w = g_world;
     w.cwd[0] = 0;
@@ -240,18 +249,11 @@ inline void attach(Prepared& run, const ImportTable* imports, const Config& conf
     w.image = run.base;
     u64 pages = run.image.size_of_image / PAGE;
     w.image_pages = pages > MAX_IMAGE_PAGES ? MAX_IMAGE_PAGES : static_cast<u32>(pages);
-    for (u32 i = 0; i < MAX_IMAGE_PAGES; ++i) w.page_prot[i] = 0;
-    pe::Run runs[pe::MAX_RUNS];
-    u32 count = pe::plan(run.image, runs, pe::MAX_RUNS);
-    for (u32 i = 0; i < count; ++i) {
-        for (u32 k = 0; k < runs[i].pages; ++k) {
-            u32 page = runs[i].first_page + k;
-            if (page < w.image_pages) w.page_prot[page] = static_cast<u8>(runs[i].prot);
-        }
-    }
+    record_image(run);
     w.tls_used = 0;
     w.prepared = &run;
     sync::reset();
+    io::reset();
     if (run.teb) {
         sync::Slot& main_slot = sync::g_sync.slots[0];
         main_slot.teb = run.teb;
@@ -264,10 +266,21 @@ inline void attach(Prepared& run, const ImportTable* imports, const Config& conf
     }
     w.heap.set_lock(&sync::host_lock, &sync::host_unlock);
     w.unhandled_filter = nullptr;
-    detail::copy_text(w.command_line, MAX_COMMAND_LINE, config.command_line);
-    detail::copy_text(w.module_path, MAX_MODULE_PATH, config.module_path);
+    u32 line_bytes = detail::text_length(config.command_line) + 1;
+    if (line_bytes > MAX_COMMAND_LINE) line_bytes = MAX_COMMAND_LINE;
+    u64 room = detail::up(line_bytes, 16);
+    u8* line = memory::host_map(detail::up(room * 3, PAGE));
+    w.command_line = line ? reinterpret_cast<char*>(line) : w.no_command_line;
+    w.command_line_wide = line ? reinterpret_cast<u16*>(line + room) : w.empty_environment;
+    if (!line) line_bytes = 1;
+    detail::copy_text(w.command_line, line_bytes, config.command_line);
+    bool placed = false;
+    for (const char* c = config.module_path; *c; ++c) placed |= *c == ':' || *c == '\\' || *c == '/';
+    const u32 drive = placed ? 0 : 3;
+    if (!placed) detail::copy_text(w.module_path, MAX_MODULE_PATH, "A:\\");
+    detail::copy_text(w.module_path + drive, MAX_MODULE_PATH - drive, config.module_path);
     i64 wide = codec::utf8_to_utf16(reinterpret_cast<const u8*>(w.command_line), detail::text_length(w.command_line), w.command_line_wide,
-                                    MAX_COMMAND_LINE - 1, false);
+                                    line_bytes - 1, false);
     w.command_line_wide[wide > 0 ? wide : 0] = 0;
     i64 module_wide = codec::utf8_to_utf16(reinterpret_cast<const u8*>(w.module_path), detail::text_length(w.module_path), w.module_path_wide,
                                            MAX_MODULE_PATH - 1, false);
@@ -277,19 +290,33 @@ inline void attach(Prepared& run, const ImportTable* imports, const Config& conf
     pp.maximum_length = sizeof(pp);
     pp.length = sizeof(pp);
     pp.flags = 1;
-    pp.standard_input = HANDLE_STDIN;
-    pp.standard_output = HANDLE_STDOUT;
-    pp.standard_error = HANDLE_STDERR;
+    w.standard[0] = pp.standard_input = HANDLE_STDIN;
+    w.standard[1] = pp.standard_output = HANDLE_STDOUT;
+    w.standard[2] = pp.standard_error = HANDLE_STDERR;
+    for (bool& i : w.standard_inherit) i = true;
     pp.current_directory = UnicodeString{ 2, 4, 0, reinterpret_cast<u64>(w.root_wide) };
     pp.dll_path = UnicodeString{ 0, 2, 0, reinterpret_cast<u64>(w.empty_environment) };
     u16 image_units = static_cast<u16>(module_wide > 0 ? module_wide : 0);
     pp.image_path_name = UnicodeString{ static_cast<u16>(image_units * 2), static_cast<u16>(MAX_MODULE_PATH * 2), 0, reinterpret_cast<u64>(w.module_path_wide) };
     u16 command_units = static_cast<u16>(wide > 0 ? wide : 0);
-    pp.command_line = UnicodeString{ static_cast<u16>(command_units * 2), static_cast<u16>(MAX_COMMAND_LINE * 2), 0, reinterpret_cast<u64>(w.command_line_wide) };
+    pp.command_line = UnicodeString{ static_cast<u16>(command_units * 2), static_cast<u16>(command_units * 2 + 2), 0, reinterpret_cast<u64>(w.command_line_wide) };
     pp.environment = reinterpret_cast<u64>(w.empty_environment);
     run.peb->process_parameters = reinterpret_cast<u64>(&pp);
     run.peb->process_heap = reinterpret_cast<u64>(&w.heap);
 }
+
+}
+
+namespace pehost::mapping {
+
+inline void flush_all();
+
+}
+
+namespace pehost::console {
+
+inline i64 write_primary(u32 stream, const void* data, u32 length);
+inline i64 write_bytes(u32 stream, const void* data, u32 length);
 
 }
 
@@ -298,6 +325,7 @@ namespace pehost::win32 {
 inline void end_process(u32 code) {
     modules::DirectCall call;
     modules::process_detach(call);
+    mapping::flush_all();
     g_runtime->exit_process(code);
 }
 
@@ -306,20 +334,11 @@ PEHOST_WINAPI inline void ExitProcess(u32 code) {
     for (;;) asm volatile("ud2");
 }
 
-PEHOST_WINAPI inline i32 TerminateProcess(u64 process, u32 code) {
-    if (process != CURRENT_PROCESS) {
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    g_runtime->exit_process(code);
-    for (;;) asm volatile("ud2");
-}
-
 PEHOST_WINAPI inline u64 GetStdHandle(u32 which) {
     switch (which) {
-        case STD_INPUT: return HANDLE_STDIN;
-        case STD_OUTPUT: return HANDLE_STDOUT;
-        case STD_ERROR: return HANDLE_STDERR;
+        case STD_INPUT: return g_world.standard[0];
+        case STD_OUTPUT: return g_world.standard[1];
+        case STD_ERROR: return g_world.standard[2];
         default:
             set_last_error(ERROR_INVALID_HANDLE);
             return INVALID_HANDLE;
@@ -341,7 +360,10 @@ PEHOST_WINAPI inline i32 WriteFile(u64 handle, const void* data, u32 length, u32
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    g_runtime->write_console(handle == HANDLE_STDERR ? 2 : 1, data, length);
+    if (console::write_bytes(handle == HANDLE_STDERR ? 2 : 1, data, length) < 0) {
+        set_last_error(ERROR_BROKEN_PIPE);
+        return 0;
+    }
     if (written) *written = length;
     return 1;
 }
@@ -545,9 +567,9 @@ PEHOST_WINAPI inline void LeaveCriticalSection(CriticalSection* cs) {
     }
 }
 
-PEHOST_WINAPI inline const char* GetCommandLineA() { return g_world.command_line; }
+PEHOST_WINAPI inline const char* GetCommandLineA() { return g_world.command_line ? g_world.command_line : g_world.no_command_line; }
 
-PEHOST_WINAPI inline const u16* GetCommandLineW() { return g_world.command_line_wide; }
+PEHOST_WINAPI inline const u16* GetCommandLineW() { return g_world.command_line_wide ? g_world.command_line_wide : g_world.empty_environment; }
 
 PEHOST_WINAPI inline u64 GetModuleHandleA(const char* name) {
     sync::Loader guard;
@@ -637,7 +659,8 @@ PEHOST_WINAPI inline void* GetProcAddress(u64 module, const char* name) {
     bool by_ordinal = reinterpret_cast<u64>(name) < 0x10000;
     const char* dll = detail::module_name(module);
     if (dll != nullptr) {
-        if (by_ordinal) {
+        if (by_ordinal) name = pe::modules::numbered(dll, static_cast<u16>(reinterpret_cast<u64>(name)));
+        if (!name) {
             set_last_error(ERROR_PROC_NOT_FOUND);
             return nullptr;
         }
@@ -714,58 +737,27 @@ PEHOST_WINAPI inline void Sleep(u32 milliseconds) {
 }
 
 PEHOST_WINAPI inline u64 VirtualQuery(const void* address, MemoryBasicInformation* info, u64 length) {
-    u64 at = reinterpret_cast<u64>(address);
-    u64 base = reinterpret_cast<u64>(g_world.image);
-    if (length < sizeof(MemoryBasicInformation) || info == nullptr) {
+    memory::Shown shown;
+    if (length < sizeof(MemoryBasicInformation) || info == nullptr || !memory::query(reinterpret_cast<u64>(address), &shown)) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (g_world.image == nullptr || at < base || at - base >= static_cast<u64>(g_world.image_pages) * PAGE) {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    u32 first = static_cast<u32>((at - base) / PAGE);
-    u32 last = first;
-    while (last + 1 < g_world.image_pages && g_world.page_prot[last + 1] == g_world.page_prot[first]) ++last;
-    u32 protect = detail::windows_protect(g_world.page_prot[first]);
-    info->base_address = base + static_cast<u64>(first) * PAGE;
-    info->allocation_base = base;
-    info->allocation_protect = protect;
-    info->partition_id = 0;
-    info->pad = 0;
-    info->region_size = static_cast<u64>(last - first + 1) * PAGE;
-    info->state = 0x1000;
-    info->protect = protect;
-    info->type = 0x1000000;
-    info->pad2 = 0;
+    *info = MemoryBasicInformation{ shown.base, shown.allocation, shown.allocation_protect, 0, 0, shown.bytes, shown.state, shown.protect, shown.type, 0 };
     return sizeof(MemoryBasicInformation);
 }
 
 PEHOST_WINAPI inline i32 VirtualProtect(void* address, u64 size, u32 protect, u32* old) {
     u64 at = reinterpret_cast<u64>(address);
-    u64 base = reinterpret_cast<u64>(g_world.image);
     if (old == nullptr) {
         set_last_error(998);
         return 0;
     }
-    u64 total = static_cast<u64>(g_world.image_pages) * PAGE;
-    if (g_world.image == nullptr || size == 0 || at < base || at - base >= total || size > total - (at - base)) {
-        set_last_error(ERROR_INVALID_PARAMETER);
+    u32 before = 0;
+    u32 error = size == 0 || at + size < at ? ERROR_INVALID_PARAMETER : memory::protect(memory::down(at, PAGE), memory::up(at + size, PAGE), protect, &before);
+    if (error) {
+        set_last_error(error);
         return 0;
     }
-    u32 native;
-    if (!detail::native_protect(protect, &native)) {
-        set_last_error(protect == 0x40 || protect == 0x80 ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    u32 first = static_cast<u32>((at - base) / PAGE);
-    u32 last = static_cast<u32>((at - base + size - 1) / PAGE);
-    u32 before = detail::windows_protect(g_world.page_prot[first]);
-    if (!g_runtime->protect(g_world.image + static_cast<u64>(first) * PAGE, static_cast<u64>(last - first + 1) * PAGE, native)) {
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return 0;
-    }
-    for (u32 i = first; i <= last; ++i) g_world.page_prot[i] = static_cast<u8>(native);
     *old = before;
     return 1;
 }
@@ -784,7 +776,9 @@ PEHOST_WINAPI inline i32 MultiByteToWideChar(u32 cp, u32 flags, const char* src,
         return 0;
     }
     u64 n = length == -1 ? static_cast<u64>(detail::text_length(src)) + 1 : static_cast<u64>(length);
-    i64 r = codec::utf8_to_utf16(reinterpret_cast<const u8*>(src), n, capacity == 0 ? nullptr : dst, static_cast<u64>(capacity), (flags & MB_ERR_INVALID_CHARS) != 0);
+    const u8* bytes = reinterpret_cast<const u8*>(src);
+    u16* out = capacity == 0 ? nullptr : dst;
+    i64 r = codepages::known(cp) ? codepages::to_wide(cp, bytes, n, out, static_cast<u64>(capacity)) : codec::utf8_to_utf16(bytes, n, out, static_cast<u64>(capacity), (flags & MB_ERR_INVALID_CHARS) != 0);
     if (r == codec::INVALID) {
         set_last_error(ERROR_NO_UNICODE_TRANSLATION);
         return 0;
@@ -816,7 +810,19 @@ PEHOST_WINAPI inline i32 WideCharToMultiByte(u32 cp, u32 flags, const u16* src, 
         while (src[n]) ++n;
         ++n;
     }
-    i64 r = codec::utf16_to_utf8(src, n, capacity == 0 ? nullptr : reinterpret_cast<u8*>(dst), static_cast<u64>(capacity), (flags & WC_ERR_INVALID_CHARS) != 0);
+    u8* out = capacity == 0 ? nullptr : reinterpret_cast<u8*>(dst);
+    i64 r = 0;
+    if (codepages::known(cp)) {
+        if (flags & WC_ERR_INVALID_CHARS) {
+            set_last_error(ERROR_INVALID_FLAGS);
+            return 0;
+        }
+        bool strange = false;
+        r = codepages::to_bytes(cp, src, n, out, static_cast<u64>(capacity), default_char ? static_cast<u8>(*default_char) : '?', &strange);
+        if (used_default && r >= 0) *used_default = strange;
+    } else {
+        r = codec::utf16_to_utf8(src, n, out, static_cast<u64>(capacity), (flags & WC_ERR_INVALID_CHARS) != 0);
+    }
     if (r == codec::INVALID) {
         set_last_error(ERROR_NO_UNICODE_TRANSLATION);
         return 0;
@@ -839,7 +845,6 @@ namespace pehost {
 inline const ImportTable* kernel32_table() {
     static const Import items[] = {
         { "kernel32.dll", "ExitProcess", reinterpret_cast<void*>(&win32::ExitProcess) },
-        { "kernel32.dll", "TerminateProcess", reinterpret_cast<void*>(&win32::TerminateProcess) },
         { "kernel32.dll", "GetStdHandle", reinterpret_cast<void*>(&win32::GetStdHandle) },
         { "kernel32.dll", "WriteFile", reinterpret_cast<void*>(&win32::WriteFile) },
         { "kernel32.dll", "GetLastError", reinterpret_cast<void*>(&win32::GetLastError) },

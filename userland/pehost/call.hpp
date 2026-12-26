@@ -4,6 +4,7 @@
 asm(R"(
 .text
 .globl pehost_call3
+.globl pehost_call3_return
 .type pehost_call3,@function
 pehost_call3:
     pushq %rbp
@@ -21,6 +22,7 @@ pehost_call3:
     andq $-16, %rsp
     subq $32, %rsp
     callq *%rax
+pehost_call3_return:
     movq %rbx, %rsp
     popq %rbx
     popq %rbp
@@ -29,3 +31,4 @@ pehost_call3:
 )");
 
 extern "C" u64 pehost_call3(void* function, u64 first, u64 second, u64 third, void* stack_top);
+extern "C" const u8 pehost_call3_return[];

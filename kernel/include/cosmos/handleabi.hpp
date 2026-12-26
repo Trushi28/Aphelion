@@ -21,6 +21,8 @@ constexpr u64 SUBTYPE_NONE = 0;
 constexpr u64 SUBTYPE_CHANNEL = 1;
 constexpr u64 SUBTYPE_MEMOBJ = 2;
 constexpr u64 SUBTYPE_PROCESS = 3;
+constexpr u64 SUBTYPE_LISTING = 4;
+constexpr u64 SUBTYPE_CORD = 5;
 
 constexpr i64 vm_error(vmregion::Status s) {
     switch (s) {
@@ -48,7 +50,14 @@ struct WaitEntry {
     u32 got;
 };
 
-constexpr u32 MAX_WAIT_ENTRIES = 32;
+constexpr u32 MAX_WAIT_ENTRIES = 128;
+
+constexpr u64 CORD_WHOLE = lens::CORD_WHOLE;
+constexpr u64 CORD_POLITE = lens::CORD_POLITE;
+constexpr u64 CORD_OTHER_POLITE = lens::CORD_OTHER_POLITE;
+constexpr u64 CORD_FLAGS = lens::CORD_FLAGS;
+constexpr u64 CORD_OVER = 0;
+constexpr u64 CORD_BROKEN = 1;
 
 constexpr i64 error_of(lens::Status s) {
     using lens::Status;
