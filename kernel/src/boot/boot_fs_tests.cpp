@@ -323,17 +323,23 @@ static void bulk_selftest() {
 
 }
 
+static void remove_leftovers() {
+    const char* const leftovers[] = { "smpstress", "nebula-selftest", "rn-selftest", "ext-selftest" };
+    for (const char* name : leftovers) {
+        const u64 dir = stellar::find(stellar::ROOT_STAR, name);
+        if (dir == stellar::INVALID_STAR) continue;
+        purge_dir(dir, 0);
+        const bool gone = stellar::unlink(stellar::ROOT_STAR, name);
+        serial::printf("[stellar] %s the %s directory left behind by an interrupted boot\n", gone ? "removed" : "FAIL: could not remove", name);
+    }
+}
+
 static void directory_stress_selftest() {
     constexpr u64 STRESS_COUNT = 14;
     static u64 stress_ids[STRESS_COUNT];
     bool stress_create_ok = true;
 
-    u64 stale_stress = stellar::find(stellar::ROOT_STAR, "smpstress");
-    if (stale_stress != stellar::INVALID_STAR) {
-        purge_dir(stale_stress, 0);
-        stellar::unlink(stellar::ROOT_STAR, "smpstress");
-        serial::writeln("[stellar] removed the smpstress directory left behind by an interrupted boot");
-    }
+    remove_leftovers();
     for (u64 i = 0; i < STRESS_COUNT; ++i) {
         char digits[20];
         u32 dlen = itoa_dec(i, digits);
@@ -365,6 +371,7 @@ static void directory_stress_selftest() {
         if (stellar::find(stellar::ROOT_STAR, known) != stellar::INVALID_STAR) ++expected_dir_count;
 
     bool stress_ok = stress_create_ok && (stress_mismatches == 0) && (dir_count == expected_dir_count);
+    bool armed = false;
     if (stress_ok) {
         u64 stress_dir = stellar::find(stellar::ROOT_STAR, "smpstress");
         if (stress_dir == stellar::INVALID_STAR)
@@ -372,7 +379,8 @@ static void directory_stress_selftest() {
         if (stress_dir != stellar::INVALID_STAR) {
             u64 stress_alt = stellar::create_constellation(stress_dir, "alt");
             u64 shared = stellar::create_file(stress_dir, "shared", "shared", 6);
-            if (stress_alt != stellar::INVALID_STAR && shared != stellar::INVALID_STAR) arm_fs_stress(stress_dir, stress_alt);
+            armed = stress_alt != stellar::INVALID_STAR && shared != stellar::INVALID_STAR;
+            if (armed) arm_fs_stress(stress_dir, stress_alt);
         }
     }
     fb::printf(stress_ok ? 0xC0FFC0 : 0xE0D080,
@@ -380,6 +388,7 @@ static void directory_stress_selftest() {
                stress_ok ? "ok" : "--", STRESS_COUNT, stress_mismatches, dir_count);
     serial::printf("[stellar] stress: %lu stars created (create_ok=%d), %lu mismatch(es), root dir enumerates %lu/%lu entries across its B+tree\n",
                     STRESS_COUNT, stress_create_ok ? 1 : 0, stress_mismatches, dir_count, expected_dir_count);
+    if (!armed) serial::writeln("[selftest] smp-fs: MISMATCH (not started, because the directory test before it failed)");
 }
 
 void run_fs_selftests(bool fresh_fs) {

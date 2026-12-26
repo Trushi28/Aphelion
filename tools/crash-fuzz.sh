@@ -118,7 +118,7 @@ for delay in $DELAYS; do
         stop_qemu
         tr -d '\r' < "$FLOG" > "$FLOG.clean"
         for want in 'Aphelion is up' '\[selftest\] hello.txt: ok' '\[selftest\] rename: ok' '\[selftest\] extents: ok' '\[selftest\] clock mtime: ok' '\[selftest\] smp-fs: ok' '\[selftest\] smp-blockdev: ok'; do
-            grep -q "$want" "$FLOG.clean" || { tail -20 "$FLOG.clean"; keep_failure "$round" "the crashed disk did not boot to a passing self-test run: missing '$want'" "$FLOG.clean"; }
+            grep -q "$want" "$FLOG.clean" || { tail -20 "$FLOG.clean"; echo "  lines that report a failure:"; grep -e MISMATCH -e FAIL "$FLOG.clean" || echo "  none"; keep_failure "$round" "the crashed disk did not boot to a passing self-test run: missing '$want'" "$FLOG.clean"; }
         done
         for bad in 'UNHANDLED INTERRUPT' 'FATAL' 'MISMATCH' 'refusing to format' 'failed its checksum' '\[smp-fs\] FAIL' '\[smp-blockdev\] FAIL'; do
             if grep -q "$bad" "$FLOG.clean"; then grep -m3 "$bad" "$FLOG.clean"; keep_failure "$round" "the crashed disk booted with '$bad'" "$FLOG.clean"; fi
