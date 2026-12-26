@@ -111,7 +111,7 @@ jobs:
 
       # An artifact forgets which files can be run. A tar does not.
       - name: Pack the images
-        run: tar -cf images.tar build/aphelion-test.iso build/aphelion-shell.iso build/aphelion-desk.iso build/aphelion-usb.iso build/stellarfs build/userland/machhost.elf build/rust/*.apx
+        run: tar -cf images.tar build/aphelion-test.iso build/aphelion-shell.iso build/aphelion-desk.iso build/aphelion-usb.iso build/stellarfs build/userland/machhost.elf build/userland/bring.apx build/rust/*.apx
 
       - uses: actions/upload-artifact@v4
         with:
