@@ -2,10 +2,12 @@
 #include <cosmos/gdt.hpp>
 #include <cosmos/serial.hpp>
 #include <cosmos/framebuffer.hpp>
+#include <cosmos/glass.hpp>
 #include <cosmos/cpu.hpp>
 #include <cosmos/vmm.hpp>
 
-extern "C" u64 isr_stub_table[44];
+constexpr u32 STUBS = idt::VEC_LAST_DEVICE + 1u;
+extern "C" u64 isr_stub_table[STUBS + 3];
 
 namespace idt {
 
@@ -64,6 +66,7 @@ static void default_panic(Frame* f) {
     if (gdt::in_ist_guard(cr2) || gdt::in_ist_guard(f->rsp))
         serial::writeln("    the faulting address is in an IST stack guard page: fault-handler stack overflow");
     if (fb::ready()) {
+        glass::enter_panic();
         fb::enter_panic();
         fb::printf(0xFF4040, "\n!!! KERNEL PANIC: %s (vec %d)\n",
                     exception_name(f->vector), static_cast<int>(f->vector));
@@ -124,11 +127,11 @@ void init() {
         if (v == 18) ist = gdt::IST_MCE;
         set_gate(static_cast<u8>(v), isr_stub_table[v], gdt::KCODE_SEL, ist, TYPE_INTR64);
     }
-    for (int v = 32; v < 41; ++v)
+    for (int v = 32; v <= VEC_LAST_DEVICE; ++v)
         set_gate(static_cast<u8>(v), isr_stub_table[v], gdt::KCODE_SEL, 0, TYPE_INTR64);
-    set_gate(0xFF, isr_stub_table[41], gdt::KCODE_SEL, 0, TYPE_INTR64);
-    set_gate(VEC_TLB_SHOOTDOWN, isr_stub_table[42], gdt::KCODE_SEL, 0, TYPE_INTR64);
-    set_gate(VEC_RESCHED, isr_stub_table[43], gdt::KCODE_SEL, 0, TYPE_INTR64);
+    set_gate(0xFF, isr_stub_table[STUBS], gdt::KCODE_SEL, 0, TYPE_INTR64);
+    set_gate(VEC_TLB_SHOOTDOWN, isr_stub_table[STUBS + 1], gdt::KCODE_SEL, 0, TYPE_INTR64);
+    set_gate(VEC_RESCHED, isr_stub_table[STUBS + 2], gdt::KCODE_SEL, 0, TYPE_INTR64);
 
     load_idtr();
 }

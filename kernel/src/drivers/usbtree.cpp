@@ -2,6 +2,7 @@
 #include <cosmos/cpu.hpp>
 #include <cosmos/input.hpp>
 #include <cosmos/serial.hpp>
+#include <cosmos/hid.hpp>
 #include <cosmos/usbkeys.hpp>
 
 namespace xhci {
@@ -24,6 +25,7 @@ constexpr u32 REPEAT_EVERY_MS = 33;
 constexpr u32 LEAST_SETTLE_MS = 1000;
 constexpr u32 MOST_SETTLE_MS = 8000;
 constexpr u32 GREET_AFTER_MS = 3000;
+constexpr u32 MOST_FACES = 48;
 constexpr u32 WORDS = 8;
 constexpr u32 HUB_FACT_BYTES = 71;
 constexpr u32 CONFIG_BYTES = 1024;
@@ -33,8 +35,7 @@ constexpr u32 EP_BULK_IN = 6;
 constexpr u32 EP_BULK_OUT = 2;
 
 struct Board {
-    usbkeys::Keys keys;
-    input::Set1Decoder decoder;
+    usbkeys::Board board;
     u64 again_at = 0;
     u8 lights = 0xFF;
 };
@@ -48,7 +49,13 @@ struct Endpoint {
     Ring* ring;
 };
 
+struct Face {
+    bool used = false;
+    hid::Device hid;
+};
+
 Device g_dev[MAX_DEVICES];
+Face g_face[MOST_FACES];
 Board g_board[MAX_DEVICES];
 Device* g_storage[MAX_STORAGE];
 u32 g_storage_count = 0;
@@ -107,6 +114,8 @@ const char* name_of(const Device& d) {
     switch (d.kind) {
         case Kind::Hub: return "A USB hub";
         case Kind::Keyboard: return "A USB keyboard";
+        case Kind::Pointer: return "A USB mouse";
+        case Kind::Remote: return "A USB remote";
         case Kind::Storage: return "A USB disk";
         default: return "A USB device";
     }
@@ -131,9 +140,32 @@ Device* at(u32 controller, i32 parent, u32 port) {
     return nullptr;
 }
 
+void take_change(Device& d, const hid::Change& change) {
+    const u8 source = static_cast<u8>(index_of(d) + 1);
+    if (change.event != hid::Event::Key) {
+        input::feed_change(change, source);
+        return;
+    }
+    Board& b = g_board[index_of(d)];
+    input::press(b.board, static_cast<u8>(change.code), change.a, source);
+    if (b.board.fresh()) b.again_at = now_ms() + REPEAT_AFTER_MS;
+    else if (!b.board.holding()) b.again_at = 0;
+}
+
+void drop_faces(Device& d) {
+    for (Pipe& p : d.pipe) {
+        p.dci = 0;
+        p.broken = false;
+        if (p.face < 0) continue;
+        Face& f = g_face[p.face];
+        f.hid.let_go([&d](const hid::Change& change) { take_change(d, change); });
+        f.used = false;
+        p.face = -1;
+    }
+}
+
 void close_slot(Controller& c, Device& d) {
-    d.pipe_dci = 0;
-    d.pipe_broken = false;
+    drop_faces(d);
     if (d.slot) {
         u32 code = 0;
         const bool gone = command(c, 0, 0, (TRB_DISABLE_SLOT << 10) | (static_cast<u32>(d.slot) << 24), &code, nullptr) || code != 0xFFFF;
@@ -141,13 +173,21 @@ void close_slot(Controller& c, Device& d) {
         d.slot = 0;
         if (!gone) {
             serial::writeln("[usb] the controller did not let go of a device, so its memory stays reserved");
-            d.ep0 = d.bulk_in = d.bulk_out = d.pipe_ring = Ring{};
-            d.out_context = d.in_context = d.small = d.bounce = d.pipe_memory = dma::Buffer{};
+            d.ep0 = d.bulk_in = d.bulk_out = Ring{};
+            d.out_context = d.in_context = d.small = d.bounce = dma::Buffer{};
+            for (Pipe& p : d.pipe) p = Pipe{};
+            d.pipes = 0;
             return;
         }
     }
-    Ring* const rings[] = {&d.ep0, &d.bulk_in, &d.bulk_out, &d.pipe_ring};
-    dma::Buffer* const buffers[] = {&d.out_context, &d.in_context, &d.small, &d.bounce, &d.pipe_memory};
+    for (Pipe& p : d.pipe) {
+        ring_free(p.ring);
+        if (p.memory.ok()) dma::release(p.memory);
+        p = Pipe{};
+    }
+    d.pipes = 0;
+    Ring* const rings[] = {&d.ep0, &d.bulk_in, &d.bulk_out};
+    dma::Buffer* const buffers[] = {&d.out_context, &d.in_context, &d.small, &d.bounce};
     for (Ring* r : rings) ring_free(*r);
     for (dma::Buffer* b : buffers) {
         if (b->ok()) dma::release(*b);
@@ -187,7 +227,9 @@ bool ask(Controller& c, Device& d, u8 type, u8 code, u16 value, u16 index, u16 l
     return request(c, d, type, code, value, index, length, &got) == Result::Ok && got >= least;
 }
 
-bool tell(Controller& c, Device& d, u8 type, u8 code, u16 value, u16 index) { return request(c, d, type, code, value, index, 0) == Result::Ok; }
+bool tell_with(Controller& c, Device& d, u8 type, u8 code, u16 value, u16 index, u16 length) { return request(c, d, type, code, value, index, length) == Result::Ok; }
+
+bool tell(Controller& c, Device& d, u8 type, u8 code, u16 value, u16 index) { return tell_with(c, d, type, code, value, index, 0); }
 
 bool wait_enabled(Controller& c, u32 port, bool* warm) {
     const u32 off = PORT_REGS + (port - 1) * 0x10;
@@ -366,44 +408,114 @@ bool set_configuration(Controller& c, Device& d, u8 value) {
     return false;
 }
 
-void queue_pipe(Controller& c, Device& d, u32 i) {
-    d.pipe_trb[i] = ring_push(d.pipe_ring, d.pipe_memory.phys + i * PIPE_BYTES, d.pipe.max_packet, (TRB_NORMAL << 10) | CTRL_IOC | CTRL_ISP);
+void queue_pipe(Controller& c, Device& d, Pipe& p, u32 i) {
+    p.trb[i] = ring_push(p.ring, p.memory.phys + i * PIPE_BYTES, p.length, (TRB_NORMAL << 10) | CTRL_IOC | CTRL_ISP);
     asm volatile("" ::: "memory");
-    c.doorbells[d.slot] = d.pipe_dci;
+    c.doorbells[d.slot] = p.dci;
 }
 
-void listen(Controller& c, Device& d) {
-    d.pipe_dci = static_cast<u8>(d.pipe.endpoint * 2 + 1);
-    d.pipe_next = 0;
-    d.pipe_broken = false;
-    for (u32 i = 0; i < PIPE_TRANSFERS; ++i) queue_pipe(c, d, i);
+void listen(Controller& c, Device& d, Pipe& p) {
+    p.dci = static_cast<u8>(p.facts.endpoint * 2 + 1);
+    p.next = 0;
+    p.broken = false;
+    for (u32 i = 0; i < PIPE_TRANSFERS; ++i) queue_pipe(c, d, p, i);
 }
 
-bool open_pipe(Controller& c, Device& d) {
-    d.pipe_memory = dma::alloc(PIPE_TRANSFERS * PIPE_BYTES);
-    if (!d.pipe_memory.ok() || !ring_init(d.pipe_ring)) {
-        d.note = "out of memory";
+u16 transfer_bytes(u32 packet, u32 longest) {
+    const u32 whole = ((longest > packet ? longest : packet) + packet - 1) / packet * packet;
+    return static_cast<u16>(whole > PIPE_BYTES ? PIPE_BYTES / packet * packet : whole);
+}
+
+bool open_pipes(Controller& c, Device& d) {
+    Endpoint ends[MOST_PIPES];
+    for (u32 i = 0; i < d.pipes; ++i) {
+        Pipe& p = d.pipe[i];
+        p.memory = dma::alloc(PIPE_TRANSFERS * PIPE_BYTES);
+        if (!p.memory.ok() || !ring_init(p.ring)) {
+            d.note = "out of memory";
+            return false;
+        }
+        p.length = p.facts.max_packet;
+        ends[i] = Endpoint{p.facts.endpoint * 2u + 1, EP_INTERRUPT_IN, p.facts.max_packet, 0,
+                           usbproto::pipe_interval(d.place.speed >= Speed::High, p.facts.interval), &p.ring};
+    }
+    return configure(c, d, ends, d.pipes) && set_configuration(c, d, d.pipe[0].facts.configuration);
+}
+
+Face* new_face(Pipe& p) {
+    for (u32 i = 0; i < MOST_FACES; ++i)
+        if (!g_face[i].used) {
+            g_face[i].used = true;
+            p.face = static_cast<i8>(i);
+            return &g_face[i];
+        }
+    return nullptr;
+}
+
+bool send_report(Controller& c, Device& d, const Pipe& p, u8 kind, u8 id, u32 bytes) {
+    return bytes && tell_with(c, d, 0x21, usbproto::REQ_HID_SET_REPORT, static_cast<u16>(kind << 8 | id), p.facts.interface_number, static_cast<u16>(bytes));
+}
+
+bool learn_face(Controller& c, Device& d, Pipe& p, const usbproto::HidPart& part) {
+    Face* f = new_face(p);
+    if (!f) {
+        d.note = "too many keyboards and mice";
         return false;
     }
-    const Endpoint end{d.pipe.endpoint * 2u + 1, EP_INTERRUPT_IN, d.pipe.max_packet, 0,
-                       usbproto::pipe_interval(d.place.speed >= Speed::High, d.pipe.interval), &d.pipe_ring};
-    return configure(c, d, &end, 1) && set_configuration(c, d, d.pipe.configuration);
-}
-
-bool become_keyboard(Controller& c, Device& d) {
-    d.kind = Kind::Keyboard;
-    if (!open_pipe(c, d)) return false;
-    const u16 number = d.pipe.interface_number;
-    if (!tell(c, d, 0x21, usbproto::REQ_HID_SET_PROTOCOL, 0, number) &&
-        (!ask(c, d, 0xA1, usbproto::REQ_HID_GET_PROTOCOL, 0, number, 1, 1) || small(d)[0] != 0)) {
-        d.note = "it does not speak the simple keyboard protocol";
+    const u16 number = p.facts.interface_number;
+    const bool simple = part.boot_protocol == usbproto::PROTOCOL_KEYBOARD || part.boot_protocol == usbproto::PROTOCOL_MOUSE;
+    u32 got = 0;
+    const u16 length = part.description > SMALL_BYTES ? static_cast<u16>(SMALL_BYTES) : part.description;
+    bool known = length && request(c, d, 0x81, usbproto::REQ_GET_DESCRIPTOR, usbproto::DESC_HID_REPORT << 8, number, length, &got) == Result::Ok &&
+                 got == part.description && f->hid.learn(small(d), got) && f->hid.longest_input() <= PIPE_BYTES;
+    if (known && simple) (void)tell(c, d, 0x21, usbproto::REQ_HID_SET_PROTOCOL, 1, number);
+    if (!known && simple && !d.dead) {
+        known = tell(c, d, 0x21, usbproto::REQ_HID_SET_PROTOCOL, 0, number) ||
+                (ask(c, d, 0xA1, usbproto::REQ_HID_GET_PROTOCOL, 0, number, 1, 1) && small(d)[0] == 0);
+        if (!known) d.note = "it does not describe itself and does not speak the simple protocol";
+        else known = part.boot_protocol == usbproto::PROTOCOL_KEYBOARD ? f->hid.learn(hid::BOOT_KEYBOARD, sizeof(hid::BOOT_KEYBOARD))
+                                                                        : f->hid.learn(hid::BOOT_MOUSE, sizeof(hid::BOOT_MOUSE));
+    }
+    if (!known || d.dead) {
+        f->used = false;
+        p.face = -1;
         return false;
     }
     (void)tell(c, d, 0x21, usbproto::REQ_HID_SET_IDLE, 0, number);
+    u8* room = static_cast<u8*>(d.small.virt);
+    for (u32 i = 0, bytes = 0; i < f->hid.setting_count() && !d.dead; ++i) {
+        u8 id = 0;
+        bytes = f->hid.setting(i, room, SMALL_BYTES, &id);
+        (void)send_report(c, d, p, 3, id, bytes);
+    }
+    p.length = transfer_bytes(p.facts.max_packet, f->hid.longest_input());
+    return !d.dead;
+}
+
+bool become_hid(Controller& c, Device& d, const usbproto::HidPart* parts, u32 count) {
+    d.pipes = count;
+    for (u32 i = 0; i < count; ++i) d.pipe[i].facts = parts[i].pipe;
+    if (!open_pipes(c, d)) return false;
+    d.note = "nothing here can use it yet";
+    bool keys = false, points = false, any = false;
+    const char* name = "";
+    for (u32 i = 0; i < count && !d.dead; ++i) {
+        if (!learn_face(c, d, d.pipe[i], parts[i])) continue;
+        const hid::Device& h = g_face[d.pipe[i].face].hid;
+        if (!any || (h.has(hid::Role::Touchpad) && !keys)) name = h.name();
+        any = true;
+        keys = keys || h.has(hid::Role::Keyboard);
+        points = points || h.has(hid::Role::Mouse) || h.has(hid::Role::Touchpad) || h.has(hid::Role::Touchscreen) || h.has(hid::Role::Pen);
+    }
     if (d.dead) { d.note = "it stopped answering"; return false; }
-    listen(c, d);
-    d.note = "keyboard";
-    say(false, name_of(d), " is plugged in, so type away");
+    if (!any) {
+        say(false, name_of(d), " is plugged in, but nothing here can use it yet");
+        return false;
+    }
+    for (u32 i = 0; i < count; ++i) if (d.pipe[i].face >= 0) listen(c, d, d.pipe[i]);
+    d.kind = keys ? Kind::Keyboard : points ? Kind::Pointer : Kind::Remote;
+    d.note = keys && points ? "keyboard and mouse" : keys ? "keyboard" : name;
+    say(false, name_of(d), keys && points ? " is plugged in, so type and point away" : keys ? " is plugged in, so type away" : points ? " is plugged in, so point away" : " is plugged in");
     return true;
 }
 
@@ -417,7 +529,7 @@ bool become_hub(Controller& c, Device& d) {
         d.note = "too many hubs in a row";
         return false;
     }
-    if (!open_pipe(c, d)) return false;
+    if (!open_pipes(c, d)) return false;
     d.note = "the hub did not describe its sockets";
     u32 got = 0;
     if (request(c, d, 0xA0, usbproto::REQ_GET_DESCRIPTOR, usbproto::DESC_HUB << 8, 0, HUB_FACT_BYTES, &got) != Result::Ok) return false;
@@ -428,7 +540,7 @@ bool become_hub(Controller& c, Device& d) {
         if (!tell(c, d, 0x23, usbproto::REQ_SET_FEATURE, usbproto::HUB_PORT_POWER, static_cast<u16>(port)) && d.dead) return false;
         d.port_due[port] = now_ms() + d.hub.power_ms + 1;
     }
-    listen(c, d);
+    listen(c, d, d.pipe[0]);
     d.note = "hub";
     say(false, name_of(d), " is plugged in");
     return true;
@@ -465,12 +577,13 @@ bool become_useful(Controller& c, Device& d) {
     __builtin_memcpy(parts, small(d), length);
     d.storage = usbproto::find_mass_storage(parts, length);
     if (d.storage.found) return become_storage(c, d);
-    d.pipe = usbproto::find_pipe(parts, length, usbproto::CLASS_HUB, 0, usbproto::ANY);
-    if (d.pipe.found) return become_hub(c, d);
-    d.pipe = usbproto::find_pipe(parts, length, usbproto::CLASS_HID, usbproto::SUBCLASS_BOOT, usbproto::PROTOCOL_KEYBOARD);
-    if (d.pipe.found) return become_keyboard(c, d);
-    const bool mouse = usbproto::find_pipe(parts, length, usbproto::CLASS_HID, usbproto::SUBCLASS_BOOT, usbproto::PROTOCOL_MOUSE).found;
-    d.note = mouse ? "a mouse: nothing here can point yet" : "nothing here can use it yet";
+    d.pipe[0].facts = usbproto::find_pipe(parts, length, usbproto::CLASS_HUB, 0, usbproto::ANY);
+    d.pipes = 1;
+    if (d.pipe[0].facts.found) return become_hub(c, d);
+    usbproto::HidPart hids[MOST_PIPES];
+    const u32 found = usbproto::find_hid_parts(parts, length, hids, MOST_PIPES);
+    if (found) return become_hid(c, d, hids, found);
+    d.note = "nothing here can use it yet";
     say(false, name_of(d), " is plugged in, but nothing here can use it yet");
     return false;
 }
@@ -570,42 +683,36 @@ void tend_hub_port(Controller& c, Device& hub, u32 port) {
     attach(c, p);
 }
 
-void enter(Board& b, const u8* codes, u32 n) {
-    for (u32 i = 0; i < n; ++i) {
-        input::Key key;
-        if (b.decoder.feed(codes[i], &key)) (void)input::push(key);
-    }
-}
-
-u8 lights_of(const Board& b) { return static_cast<u8>((b.decoder.num_on() ? 1 : 0) | (b.decoder.caps_on() ? 2 : 0)); }
-
 void tend_board(Controller& c, Device& d) {
     Board& b = g_board[index_of(d)];
     if (b.again_at && now_ms() >= b.again_at) {
-        u8 codes[usbkeys::MOST_CODES];
-        enter(b, codes, b.keys.again(codes));
+        input::press_again(b.board, static_cast<u8>(index_of(d) + 1));
         b.again_at = now_ms() + REPEAT_EVERY_MS;
     }
-    const u8 lights = lights_of(b);
+    const u8 lights = b.board.lights();
     if (lights == b.lights) return;
     b.lights = lights;
-    static_cast<u8*>(d.small.virt)[0] = lights;
-    (void)request(c, d, 0x21, usbproto::REQ_HID_SET_REPORT, 0x0200, d.pipe.interface_number, 1);
+    for (const Pipe& p : d.pipe) {
+        u8 id = 0;
+        if (p.face < 0 || d.dead) continue;
+        const u32 bytes = g_face[p.face].hid.lights(lights, static_cast<u8*>(d.small.virt), SMALL_BYTES, &id);
+        if (bytes) (void)send_report(c, d, p, 2, id, bytes);
+    }
 }
 
-void repair(Controller& c, Device& d) {
-    d.repair_due = 0;
-    d.pipe_broken = false;
-    if (++d.pipe_errors > MOST_REPAIRS) {
+void repair(Controller& c, Device& d, Pipe& p) {
+    p.repair_due = 0;
+    p.broken = false;
+    if (++p.errors > MOST_REPAIRS) {
         d.dead = true;
         return;
     }
-    if (!reset_endpoint(c, d, d.pipe_ring, d.pipe_dci)) {
+    if (!reset_endpoint(c, d, p.ring, p.dci)) {
         d.dead = true;
         return;
     }
-    (void)tell(c, d, 0x02, usbproto::REQ_CLEAR_FEATURE, 0, static_cast<u16>(0x80 | d.pipe.endpoint));
-    if (!d.dead) listen(c, d);
+    (void)tell(c, d, 0x02, usbproto::REQ_CLEAR_FEATURE, 0, static_cast<u16>(0x80 | p.facts.endpoint));
+    if (!d.dead) listen(c, d, p);
 }
 
 void lose(Controller& c) {
@@ -616,7 +723,7 @@ void lose(Controller& c) {
     for (Device& d : g_dev)
         if (d.in_use && d.place.controller == ci) {
             d.dead = true;
-            d.pipe_dci = 0;
+            drop_faces(d);
             d.note = "its controller stopped working";
         }
 }
@@ -628,7 +735,8 @@ void tend_device(Controller& c, Device& d) {
         return;
     }
     if (!d.slot || d.dead) return;
-    if (d.pipe_broken && now_ms() >= d.repair_due) repair(c, d);
+    for (Pipe& p : d.pipe)
+        if (p.broken && !d.dead && now_ms() >= p.repair_due) repair(c, d, p);
     if (d.kind == Kind::Keyboard && !d.dead) tend_board(c, d);
     if (d.kind != Kind::Hub) return;
     for (u32 port = 0; port <= d.hub.ports && d.slot && !d.dead; ++port) {
@@ -661,10 +769,10 @@ u64 step() {
     for (Device& d : g_dev) {
         if (!d.in_use || !d.slot || !g_ctrl[d.place.controller].used) continue;
         if (d.dead) { if (!d.kept) also(1); continue; }
-        if (d.pipe_broken) also(d.repair_due);
+        for (const Pipe& p : d.pipe) if (p.broken) also(p.repair_due);
         if (d.kind == Kind::Keyboard) {
             const Board& b = g_board[index_of(d)];
-            also(b.lights != lights_of(b) ? 1 : b.again_at);
+            also(b.lights != b.board.lights() ? 1 : b.again_at);
         }
         for (u32 port = 0; d.kind == Kind::Hub && port <= d.hub.ports; ++port) also(d.port_due[port]);
     }
@@ -681,7 +789,7 @@ void tend(void*) {
         for (u64& due : c.port_due) if (due) due = started;
     for (Device& d : g_dev) {
         for (u64& due : d.port_due) if (due) due = started;
-        if (d.repair_due) d.repair_due = started;
+        for (Pipe& p : d.pipe) if (p.repair_due) p.repair_due = started;
         g_board[index_of(d)].again_at = 0;
     }
     g_io.unlock();
@@ -689,7 +797,7 @@ void tend(void*) {
         const u64 next = step();
         if (!g_greet && (next == NEVER || now_ms() - started > GREET_AFTER_MS)) {
             g_settled = g_greet = true;
-            serial::printf("[usb] ready: %u keyboard(s)\n", keyboards());
+            serial::printf("[usb] ready: %u keyboard(s), %u pointer(s)\n", keyboards(), pointers());
         }
         wait_for_signal(next == NEVER ? next : next + 1);
     }
@@ -718,40 +826,41 @@ void tree_reset(bool claim_storage) {
     g_settled = g_greet = false;
     g_storage_count = 0;
     for (Device& d : g_dev) d = Device{};
+    for (Face& f : g_face) f.used = false;
 }
 
 bool pipe_owns(const Controller& c, u32 slot, u32 dci) {
     for (const Device& d : g_dev)
-        if (d.in_use && d.slot == slot && d.pipe_dci == dci && dci && &g_ctrl[d.place.controller] == &c) return true;
+        if (d.in_use && d.slot == slot && &g_ctrl[d.place.controller] == &c)
+            for (const Pipe& p : d.pipe) if (dci && p.dci == dci) return true;
     return false;
 }
 
 void pipe_event(Controller& c, u32 slot, u32 dci, u64 trb, u32 code, u32 residual) {
     for (Device& d : g_dev) {
-        if (!d.in_use || d.slot != slot || d.pipe_dci != dci || &g_ctrl[d.place.controller] != &c) continue;
-        if (was_stopped(code) || d.pipe_broken) return;
-        const u32 i = d.pipe_next;
-        if ((code != CC_SUCCESS && code != CC_SHORT_PACKET) || trb != d.pipe_trb[i]) {
-            d.pipe_broken = true;
-            d.repair_due = now_ms() + REPAIR_MS;
+        if (!d.in_use || d.slot != slot || &g_ctrl[d.place.controller] != &c) continue;
+        for (Pipe& p : d.pipe) {
+            if (!dci || p.dci != dci) continue;
+            if (was_stopped(code) || p.broken) return;
+            const u32 i = p.next;
+            if ((code != CC_SUCCESS && code != CC_SHORT_PACKET) || trb != p.trb[i]) {
+                p.broken = true;
+                p.repair_due = now_ms() + REPAIR_MS;
+                return;
+            }
+            p.errors = 0;
+            p.next = static_cast<u8>((i + 1) % PIPE_TRANSFERS);
+            const u8* report = static_cast<const u8*>(p.memory.virt) + i * PIPE_BYTES;
+            const u32 length = residual < p.length ? p.length - residual : 0;
+            if (d.kind == Kind::Hub) {
+                for (u32 port = 0; port <= d.hub.ports && port / 8 < length; ++port)
+                    if (report[port / 8] >> (port % 8) & 1) d.port_due[port] = now_ms();
+            } else if (p.face >= 0) {
+                g_face[p.face].hid.feed(report, length, [&d](const hid::Change& change) { take_change(d, change); });
+            }
+            queue_pipe(c, d, p, i);
             return;
         }
-        d.pipe_errors = 0;
-        d.pipe_next = static_cast<u8>((i + 1) % PIPE_TRANSFERS);
-        const u8* report = static_cast<const u8*>(d.pipe_memory.virt) + i * PIPE_BYTES;
-        const u32 length = residual < d.pipe.max_packet ? d.pipe.max_packet - residual : 0;
-        if (d.kind == Kind::Hub) {
-            for (u32 port = 0; port <= d.hub.ports && port / 8 < length; ++port)
-                if (report[port / 8] >> (port % 8) & 1) d.port_due[port] = now_ms();
-        } else {
-            Board& b = g_board[index_of(d)];
-            u8 codes[usbkeys::MOST_CODES];
-            enter(b, codes, b.keys.report(report, length, codes));
-            if (b.keys.fresh()) b.again_at = now_ms() + REPEAT_AFTER_MS;
-            else if (!b.keys.holding()) b.again_at = 0;
-        }
-        queue_pipe(c, d, i);
-        return;
     }
 }
 
@@ -780,6 +889,22 @@ u32 keyboards() {
     u32 n = 0;
     g_io.lock();
     for (const Device& d : g_dev) n += d.in_use && d.kind == Kind::Keyboard && d.slot && !d.dead;
+    g_io.unlock();
+    return n;
+}
+
+u32 pointers() {
+    u32 n = 0;
+    g_io.lock();
+    for (const Device& d : g_dev) {
+        bool points = false;
+        for (const Pipe& p : d.pipe) {
+            if (p.face < 0) continue;
+            const hid::Device& h = g_face[p.face].hid;
+            points = points || h.has(hid::Role::Mouse) || h.has(hid::Role::Touchpad) || h.has(hid::Role::Touchscreen) || h.has(hid::Role::Pen);
+        }
+        n += d.in_use && d.slot && !d.dead && points;
+    }
     g_io.unlock();
     return n;
 }

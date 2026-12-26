@@ -1,5 +1,5 @@
 [workspace]
-members = ["aphelion", "chorus", "comet", "moons", "samples", "seal"]
+members = ["aphelion", "canvas", "chorus", "comet", "cornea", "moons", "samples", "seal", "sextant"]
 resolver = "2"
 exclude = ["vendor"]
 
@@ -14,3 +14,15 @@ panic = "abort"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.dev.package.canvas]
+opt-level = 2
+
+[profile.dev.package.cornea]
+opt-level = 2
+
+[profile.dev.package.sextant]
+opt-level = 2
+
+[profile.release.package.canvas]
+opt-level = 3

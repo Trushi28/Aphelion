@@ -4,9 +4,9 @@
 namespace startup {
 
 constexpr u32 MAGIC = 0x54535041u;
-constexpr u16 VERSION = 5;
+constexpr u16 VERSION = 6;
 constexpr u32 MAX_MESSAGE = 256;
-constexpr u32 MAX_HANDLES = 12;
+constexpr u32 MAX_HANDLES = 16;
 constexpr u32 MAX_ARGS = 1024;
 constexpr u32 MAX_ENV = 256;
 constexpr u32 MAX_LONG_TEXT = 128 * 1024;
@@ -23,7 +23,8 @@ constexpr u32 KEYS = 8;
 constexpr u32 SHARED = 9;
 constexpr u32 SOUND = 10;
 constexpr u32 COMET = 11;
-constexpr u32 SLOT_COUNT = 12;
+constexpr u32 PANES = 12;
+constexpr u32 SLOT_COUNT = 13;
 constexpr u32 SLOT_MASK = (1u << SLOT_COUNT) - 1u;
 
 constexpr u16 FLAG_COMMAND_LINE = 1;

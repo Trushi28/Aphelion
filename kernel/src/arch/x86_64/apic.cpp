@@ -118,6 +118,11 @@ void start_timer_periodic(u32 vector, u32 initial_count, u8 divide_pow2) {
     }
 }
 
+void restart_timer(u32 count) {
+    if (g_use_x2apic) cpu::wrmsr(MSR_X2APIC_TIMER_INIT, count);
+    else xapic_write(REG_TIMER_INIT, count);
+}
+
 void send_init_ipi(u32 target_apic_id) {
     if (g_use_x2apic) {
         u64 icr = (static_cast<u64>(target_apic_id) << 32) | (0b101u << 8);

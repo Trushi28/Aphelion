@@ -64,7 +64,7 @@ Number in `rax`, arguments in `rdi, rsi, rdx, r10, r8, r9`, result in `rax`. Eve
 | 12 | handle_info | handle | `(subtype << 24) | (kind << 16) | rights`, kind 3 being a stream, subtype 1 a channel end, 2 a memory object and 5 the end of a cord (0 for files), or -8 |
 | 13 | handle_narrow | handle, rights mask, pointer to a u64 | 0, the new handle is stored through the pointer; its rights are the old ones ANDed with the mask |
 | 14 | channel_create | pointer to two u64 | 0, the two ends are stored through the pointer |
-| 15 | channel_send | channel, bytes, length (at most 256), handles, count (at most 12) | 0, or an error |
+| 15 | channel_send | channel, bytes, length (at most 256), handles, count (at most 16) | 0, or an error |
 | 16 | channel_recv | channel, buffer, capacity, handle array, handle capacity, flags (bit 0 blocks) | `(handles << 32) | bytes`, or an error |
 | 17 | handle_wait | pointer to entries `{handle u64, want u32, got u32}`, count (1 to 128), timeout in ms (all ones waits forever) | how many entries are ready, with `got` filled in, or an error |
 | 18 | vmo_create | pages (1 to 16384), flags (must be 0), pointer to a u64 | 0, the handle is stored through the pointer, with rights read, write, execute and delegate. -3 for zero pages or non-zero flags, -9 above 16384 pages, -4 when the system-wide budget or the handle table is full |
@@ -106,7 +106,7 @@ Errors: -1 no such call, -2 bad pointer, -3 bad argument, -4 limit, -5 would blo
 
 Every process owns a handle table: the Lens `Domain` of 128 slots, protected by a mutex because the threads of a process share it. A handle is a 64-bit value holding a slot index and a generation, so a closed handle never names a later object that reuses its slot. Each handle carries a rights mask, and rights can only shrink (`handle_narrow`, or the rights given when one is moved). The table is closed completely when the last thread of the process leaves, which is what makes a dying process visible to the peers of its channels at once and not when the parent gets around to reaping it.
 
-A channel is a pair of ends. Each end can read, write and be delegated. A message is up to 256 bytes and up to 12 handles, and each end holds up to 16 messages waiting. Sending a handle moves it: it leaves the sender's table when the message is accepted and appears in the receiver's table, with the same rights, when the message is received. Nothing is copied and nothing can be sent twice. A handle can only be sent if it carries the Delegate right. A channel end cannot be sent over its own channel (that would let a queue hold the only reference to itself).
+A channel is a pair of ends. Each end can read, write and be delegated. A message is up to 256 bytes and up to 16 handles, and each end holds up to 16 messages waiting. Sending a handle moves it: it leaves the sender's table when the message is accepted and appears in the receiver's table, with the same rights, when the message is received. Nothing is copied and nothing can be sent twice. A handle can only be sent if it carries the Delegate right. A channel end cannot be sent over its own channel (that would let a queue hold the only reference to itself).
 
 What is guaranteed:
 - A send either moves every handle or none. Bad, stale, repeated or non-delegable handles refuse the whole send and every handle stays where it was with its old value.
@@ -116,7 +116,7 @@ What is guaranteed:
 
 The kernel uses the same objects. `lens::Table` pairs a domain with its lock, `lens::channel::create/send/receive` take a table, and `userland::launch_with(name, image, table, handle)` moves one handle out of a kernel table into the new process and passes its value to the first thread in `rdi`. The handle is consumed even if the launch then fails.
 
-Limits: a message carries 12 handles at most, so a service that has to hand over more must send several messages. There is no flow control beyond the 16-message queue. Cycles longer than one channel (end A of channel 1 queued on channel 2 whose only other end is queued on channel 1) leak, as they do in other capability kernels; the direct case is refused. At most 1024 channels exist in the whole system (`MAX_CHANNELS`) and `channel_create` returns -4 beyond that. The limit is shared, so a program that leaks cycles on purpose can use it up for every other program; there is no per-process quota yet. Memory objects (H2) are the second kind of handle; files, pipes and process handles (H3) are the next.
+Limits: a message carries 16 handles at most, so a service that has to hand over more must send several messages. There is no flow control beyond the 16-message queue. Cycles longer than one channel (end A of channel 1 queued on channel 2 whose only other end is queued on channel 1) leak, as they do in other capability kernels; the direct case is refused. At most 1024 channels exist in the whole system (`MAX_CHANNELS`) and `channel_create` returns -4 beyond that. The limit is shared, so a program that leaks cycles on purpose can use it up for every other program; there is no per-process quota yet. Memory objects (H2) are the second kind of handle; files, pipes and process handles (H3) are the next.
 
 ## Threads, group exit and kill
 
@@ -295,7 +295,7 @@ Limits, on purpose: no libc, no exceptions, no RTTI, and no global constructors 
 
 A program started by the shell receives, in `rdi`, one end of a channel that already holds one message. The message is the same for every kind of program; an executor (the native loader, the PE host, a future ELF loader) reads it and sets up what its programs expect. The shell and the launcher know nothing about executors except which one a file needs, which they decide by looking at the first two bytes.
 
-The message (`kernel/include/cosmos/startup.hpp`, host-tested) is a 28-byte header followed by NUL-terminated strings: magic `APST`, version 5, flags, argument count, environment count, a presence mask for the handles, the length of the text, and the columns and rows of the terminal (0 without one). The strings are the arguments (`argv[0]` is the program name) and then `NAME=value` environment entries. Handles ride in the message in slot order and only for slots that are present: program file (0), directory (1), standard input (2), standard output (3), work directory (4), standard error (5), long text (6), host (7), keys (8), shared page (9), sound (10), network (11). Text that does not fit the message (228 bytes) travels in a read-only memory object in slot 6, up to 128 KiB. A decoder refuses a wrong magic, another version, an unknown flag, a count above 1,024 arguments or 256 variables, a text length that is not exactly the rest of the message, text that is not terminated or whose string count differs from the header, and a handle count that differs from the mask.
+The message (`kernel/include/cosmos/startup.hpp`, host-tested) is a 28-byte header followed by NUL-terminated strings: magic `APST`, version 6, flags, argument count, environment count, a presence mask for the handles, the length of the text, and the columns and rows of the terminal (0 without one). The strings are the arguments (`argv[0]` is the program name) and then `NAME=value` environment entries. Handles ride in the message in slot order and only for slots that are present: program file (0), directory (1), standard input (2), standard output (3), work directory (4), standard error (5), long text (6), host (7), keys (8), shared page (9), sound (10), network (11), windows (12). Text that does not fit the message (228 bytes) travels in a read-only memory object in slot 6, up to 128 KiB. A decoder refuses a wrong magic, another version, an unknown flag, a count above 1,024 arguments or 256 variables, a text length that is not exactly the rest of the message, text that is not terminated or whose string count differs from the header, and a handle count that differs from the mask.
 
 The flags: 1, the arguments are two strings, the program name and one unsplit command line, for systems whose programs split it themselves; 2, a last string names the directory to start in, relative to the work directory; 4, 8 and 16, standard input, output or error is the null device, which is not the same as a slot that was left empty; 32, 64 and 128, standard input, output or error is the terminal; 256, the program starts with Ctrl+C ignored.
 
@@ -353,6 +353,34 @@ A request is `0xC1`, a kind, flags, the length of the program's name (up to 32),
 A hello is 16 bytes: 0 or the reason, three spare bytes, this address (4), this port (2), the other port (2), the other address (4). A letter is its length and port (16 bits each), an address and the data; the length `0xFFFF` means that nobody is at that place and `0xFFFE` that the last letter could not be carried. The reasons: 1 refused, 2 silent, 3 no way, 4 no network, 5 no such name, 6 port taken, 7 too many, 8 the name servers do not answer, 9 broken, 10 nonsense, 12 called back by the user.
 
 A request that makes no sense is dropped or answered with a reason, and its handle is closed. It never disturbs anybody else's conversation.
+
+## Windows
+
+There is no system call for windows. A program with the `panes` slot sends one message on it with one handle, its end of a new channel, and that channel is the window. `rust/canvas/src/talk.rs` holds the numbers; `rust/aphelion/src/pane.rs` does all of this for a Rust program. Numbers are little-endian, sizes 16 bits, and no side is longer than 8,192.
+
+The request is `PANE`, version (1), the length of the name, width, height, a seat of 16 bytes (zeros for a new window), the name of the program (up to 48 bytes) and the title (up to 120). Cornea answers on the channel with `o`: the size it gave the window, the scale in hundredths, a seat and, in a handle, the letters all programs share, readable only.
+
+| the program says | |
+|---|---|
+| `S` width, height | with a handle (Read and Write): the memory object that holds the picture, four bytes a point, one row after the other |
+| `D` turn (32 bits), areas | these areas (at most 30, none means everything) are finished and can be shown |
+| `T` title, `L` least and most size, `P` shape of the pointer | |
+| `W` | tell me when it is time for the next frame |
+
+| Cornea says | |
+|---|---|
+| `s` width, height, scale | the window has another size now; the old picture is shown until a new one comes |
+| `b` turn | the picture of that turn has been read, and the memory may be written again |
+| `t` time (64 bits, ns) | the time for the next frame |
+| `k` key, `m` pointer, `r` scroll, `z` pinch, `f` in front or not | input, only for the window it is meant for; places count from the window's own corner |
+| `p` seat | to be kept, and sent along when the window has to be asked for again |
+| `c` | the user wants the window closed; the program closes the channel when it is ready |
+| `l` | input was left out because the program did not listen |
+| `e` reason | the window is gone |
+
+When the channel closes without `e`, Cornea has fallen. The program asks again with its last seat, for up to 20 seconds, and the user sees the window in its old place.
+
+A message that makes no sense, a memory object that is too small, or a program that lets its messages pile up ends that window and no other. There are at most 48 windows. The name in the request is what the program says of itself; nothing checks it. A seat is a wish as well: a program can put its window anywhere, also in front of others, but it learns nothing about them.
 
 ## Trap host
 

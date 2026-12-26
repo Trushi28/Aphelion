@@ -23,8 +23,20 @@ cpu::Spinlock g_lock;
 orbital::WaitQueue g_wait;
 bool g_ready = false;
 void (*g_hook)() = nullptr;
+bool (*g_rescue)() = nullptr;
+constexpr u8 USAGE_ESCAPE = 0x29;
 
-Set1Decoder g_scan;
+constexpr u32 SENSES = 2048;
+senseabi::Sense g_sense[SENSES];
+u32 g_sense_head = 0;
+u32 g_sense_tail = 0;
+bool g_sense_lost = false;
+bool g_taken = false;
+bool g_line_taken = false;
+
+usbkeys::Board g_ps2_board;
+usbkeys::ScanReader g_scan;
+u32 g_ps2_down[8] = {};
 AnsiDecoder g_ansi;
 cpu::Spinlock g_scan_lock;
 cpu::Spinlock g_ansi_lock;
@@ -32,6 +44,57 @@ u64 g_ansi_last = 0;
 
 bool has_data(void*) {
     return __atomic_load_n(&g_head, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_tail, __ATOMIC_ACQUIRE);
+}
+
+bool has_senses(void*) {
+    return __atomic_load_n(&g_sense_head, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_sense_tail, __ATOMIC_ACQUIRE);
+}
+
+void put_sense(const senseabi::Sense& s) {
+    g_sense[g_sense_head % SENSES] = s;
+    __atomic_store_n(&g_sense_head, g_sense_head + 1, __ATOMIC_RELEASE);
+}
+
+bool joins(const senseabi::Sense& s) {
+    if (s.kind != senseabi::Kind::Move || g_sense_head - g_sense_tail <= SENSES / 2) return false;
+    senseabi::Sense& last = g_sense[(g_sense_head - 1) % SENSES];
+    if (last.kind != s.kind || last.source != s.source) return false;
+    last.a += s.a;
+    last.b += s.b;
+    last.at_ns = s.at_ns;
+    return true;
+}
+
+bool sense(senseabi::Sense s) {
+    u64 flags = cpu::irq_save();
+    g_lock.lock();
+    const bool taken = g_taken && (s.source != senseabi::SERIAL_LINE || g_line_taken);
+    if (taken && !joins(s)) {
+        const u32 room = SENSES - (g_sense_head - g_sense_tail);
+        if (room < (g_sense_lost ? 2u : 1u)) {
+            g_sense_lost = true;
+        } else {
+            if (g_sense_lost) put_sense(senseabi::Sense{s.at_ns, senseabi::Kind::Lost, 0, 0, 0, 0, 0, senseabi::Tool::None, 0});
+            g_sense_lost = false;
+            put_sense(s);
+        }
+    }
+    g_lock.unlock();
+    cpu::irq_restore(flags);
+    if (taken) {
+        g_wait.wake_all();
+        if (g_hook) g_hook();
+    }
+    return taken;
+}
+
+senseabi::Sense key_sense(u16 usage, i32 how, const Key* key, u8 held, u8 source) {
+    return senseabi::Sense{nsclock::now(), senseabi::Kind::Key, source, usage, how, key ? static_cast<i32>(key->cp) : 0,
+                           key ? static_cast<u16>(key->sym) : static_cast<u16>(0), senseabi::Tool::Keyboard, key ? key->mods : held};
+}
+
+void typed(const Key& key, u8 source) {
+    if (!sense(key_sense(0, senseabi::TYPED, &key, 0, source))) (void)push(key);
 }
 
 bool pop(Key& out) {
@@ -58,6 +121,7 @@ void init() {
 bool ready() { return g_ready; }
 
 void set_wake_hook(void (*hook)()) { g_hook = hook; }
+void set_rescue(bool (*hook)()) { g_rescue = hook; }
 
 bool push(const Key& key) {
     if (!g_ready) return false;
@@ -80,14 +144,96 @@ bool push(const Key& key) {
     return ok;
 }
 
+void press(usbkeys::Board& board, u8 usage, bool down, u8 source) {
+    Key key;
+    const bool got = board.change(usage, down, &key);
+    if (down && usage == USAGE_ESCAPE && (board.mods() & MOD_CTRL) && (board.mods() & MOD_ALT) && g_rescue && g_rescue()) return;
+    if (!sense(key_sense(usage, down ? senseabi::DOWN : senseabi::UP, got ? &key : nullptr, board.mods(), source)) && got) (void)push(key);
+}
+
+void press_again(usbkeys::Board& board, u8 source) {
+    Key key;
+    const u8 usage = board.last();
+    const bool got = board.again(&key);
+    if (usage && !sense(key_sense(usage, senseabi::AGAIN, got ? &key : nullptr, board.mods(), source)) && got) (void)push(key);
+}
+
+void feed_change(const hid::Change& c, u8 source) {
+    if (c.event == hid::Event::Key) return;
+    constexpr senseabi::Kind KINDS[] = {senseabi::Kind::Key, senseabi::Kind::Media, senseabi::Kind::Button, senseabi::Kind::Move,
+                                        senseabi::Kind::Place, senseabi::Kind::Wheel, senseabi::Kind::Finger, senseabi::Kind::Fingers};
+    (void)sense(senseabi::Sense{nsclock::now(), KINDS[static_cast<u32>(c.event)], source, c.code, c.a, c.b, 0, static_cast<senseabi::Tool>(c.role), 0});
+}
+
 void feed_scancode(u8 byte) {
-    Key k;
+    u8 usage = 0;
+    bool down = false;
     u64 flags = cpu::irq_save();
     g_scan_lock.lock();
-    bool got = g_scan.feed(byte, &k);
+    if (g_scan.feed(byte, &usage, &down)) {
+        u32& word = g_ps2_down[usage / 32];
+        const u32 bit = 1u << (usage % 32);
+        const bool was = word & bit;
+        word = down ? word | bit : word & ~bit;
+        const bool repeats = down && was;
+        if (repeats && g_ps2_board.last() == usage) press_again(g_ps2_board, senseabi::PS2_KEYBOARD);
+        else if (!repeats || (!usbkeys::is_held(usage) && !usbkeys::is_lock(usage))) press(g_ps2_board, usage, down, senseabi::PS2_KEYBOARD);
+    }
     g_scan_lock.unlock();
     cpu::irq_restore(flags);
-    if (got) push(k);
+}
+
+bool take_senses(bool with_line) {
+    u64 flags = cpu::irq_save();
+    g_lock.lock();
+    const bool mine = !g_taken;
+    if (mine) {
+        g_sense_tail = g_sense_head;
+        g_sense_lost = false;
+        g_taken = true;
+        g_line_taken = with_line;
+    }
+    g_lock.unlock();
+    cpu::irq_restore(flags);
+    return mine;
+}
+
+void leave_senses() {
+    u64 flags = cpu::irq_save();
+    g_lock.lock();
+    g_taken = false;
+    __atomic_store_n(&g_sense_tail, g_sense_head, __ATOMIC_RELEASE);
+    g_lock.unlock();
+    cpu::irq_restore(flags);
+}
+
+bool senses_taken() { return __atomic_load_n(&g_taken, __ATOMIC_ACQUIRE); }
+
+u32 senses_waiting() { return __atomic_load_n(&g_sense_head, __ATOMIC_ACQUIRE) - __atomic_load_n(&g_sense_tail, __ATOMIC_ACQUIRE); }
+
+bool next_sense(senseabi::Sense& out) {
+    u64 flags = cpu::irq_save();
+    g_lock.lock();
+    const bool any = g_sense_head != g_sense_tail;
+    if (any) {
+        out = g_sense[g_sense_tail % SENSES];
+        __atomic_store_n(&g_sense_tail, g_sense_tail + 1, __ATOMIC_RELEASE);
+    }
+    g_lock.unlock();
+    cpu::irq_restore(flags);
+    return any;
+}
+
+bool sense_for(senseabi::Sense& out, u64 timeout_ms) {
+    const u64 start = nsclock::now();
+    for (;;) {
+        pump();
+        if (next_sense(out)) return true;
+        const u64 spent = (nsclock::now() - start) / NS_PER_MS;
+        if (spent >= timeout_ms) return false;
+        const u64 left = timeout_ms - spent;
+        g_wait.wait_until_for(&has_senses, nullptr, left < POLL_SLICE_MS ? left : POLL_SLICE_MS);
+    }
 }
 
 static bool silent_until(u64 ns) { return g_ansi.pending() && ns > g_ansi_last && ns - g_ansi_last >= ESC_GAP_NS; }
@@ -101,7 +247,7 @@ void feed_serial(u8 byte, u64 arrived_ns) {
     g_ansi_last = arrived_ns;
     g_ansi_lock.unlock();
     cpu::irq_restore(flags);
-    for (u32 i = 0; i < n; ++i) push(out[i]);
+    for (u32 i = 0; i < n; ++i) typed(out[i], senseabi::SERIAL_LINE);
 }
 
 bool try_read(Key& out) { return pop(out); }
@@ -116,7 +262,7 @@ void pump() {
     if (silent_until(nsclock::now())) n = g_ansi.idle(out);
     g_ansi_lock.unlock();
     cpu::irq_restore(flags);
-    for (u32 i = 0; i < n; ++i) push(out[i]);
+    for (u32 i = 0; i < n; ++i) typed(out[i], senseabi::SERIAL_LINE);
 }
 
 bool read_for(Key& out, u64 timeout_ms) {

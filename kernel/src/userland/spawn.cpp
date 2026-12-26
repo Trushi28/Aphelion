@@ -162,8 +162,8 @@ Process* launch_started(const char* name, lens::Table& table, lens::Lens file, c
     lens::Lens handles[startup::MAX_HANDLES];
     u32 count = 0;
     u32 present = 0;
-    const lens::Lens* wanted[] = { &startup.program, &startup.directory, &startup.input, &startup.output, &startup.work, &startup.errors, &apart.lens, &startup.host, &startup.keys, nullptr, &startup.sound, &startup.comet };
-    static_assert(sizeof(wanted) / sizeof(wanted[0]) == startup::SLOT_COUNT && startup::SHARED == 9 && startup::SOUND == 10 && startup::COMET == startup::SLOT_COUNT - 1, "every start-up slot is listed; the shared one is only for programs to hand on");
+    const lens::Lens* wanted[] = { &startup.program, &startup.directory, &startup.input, &startup.output, &startup.work, &startup.errors, &apart.lens, &startup.host, &startup.keys, nullptr, &startup.sound, &startup.comet, &startup.panes };
+    static_assert(sizeof(wanted) / sizeof(wanted[0]) == startup::SLOT_COUNT && startup::SHARED == 9 && startup::SOUND == 10 && startup::COMET == 11 && startup::PANES == startup::SLOT_COUNT - 1, "every start-up slot is listed; the shared one is only for programs to hand on");
     for (u32 slot = 0; slot < startup::SLOT_COUNT; ++slot) {
         if (!wanted[slot] || wanted[slot]->is_null()) continue;
         present |= 1u << slot;

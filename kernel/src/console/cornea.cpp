@@ -42,6 +42,7 @@ u32 g_lut_bg = 0;
 u32 g_lut[16];
 
 bool g_panic = false;
+bool g_resting = false;
 bool g_locking = false;
 
 struct Guard {
@@ -147,13 +148,13 @@ u32* fb_row(u64 y) {
 }
 
 void copy_lines_to_fb(u64 y0, u64 lines) {
-    if (!g_back) return;
+    if (!g_back || g_resting) return;
     for (u64 y = y0; y < y0 + lines && y < g_info.height; ++y)
         mem::copy(fb_row(y), g_back + y * g_pitch_px, g_info.width * 4);
 }
 
 void copy_span_to_fb(u64 y0, u64 lines, u64 x0, u64 count) {
-    if (!g_back) return;
+    if (!g_back || g_resting) return;
     for (u64 y = y0; y < y0 + lines && y < g_info.height; ++y)
         mem::copy(fb_row(y) + x0, g_back + y * g_pitch_px + x0, count * 4);
 }
@@ -162,7 +163,7 @@ void fill_surface(u32 rgb) {
     u32 p = pack(rgb);
     for (u64 y = 0; y < g_info.height; ++y) {
         u32* row = fb_row(y);
-        for (u64 x = 0; x < g_info.width; ++x) row[x] = p;
+        for (u64 x = 0; !g_resting && x < g_info.width; ++x) row[x] = p;
         if (g_back) {
             u32* b = g_back + y * g_pitch_px;
             for (u64 x = 0; x < g_info.width; ++x) b[x] = p;
@@ -461,6 +462,16 @@ bool selftest() {
 
 void enable_locking() { __atomic_store_n(&g_locking, true, __ATOMIC_RELEASE); }
 
-void enter_panic() { __atomic_store_n(&g_panic, true, __ATOMIC_RELEASE); }
+void rest(bool on) {
+    Guard g;
+    if (!g_back || g_resting == on) return;
+    g_resting = on;
+    copy_lines_to_fb(0, g_info.height);
+}
+
+void enter_panic() {
+    __atomic_store_n(&g_panic, true, __ATOMIC_RELEASE);
+    if (g_resting) rest(false);
+}
 
 }

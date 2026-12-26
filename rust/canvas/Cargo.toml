@@ -1,0 +1,10 @@
+[package]
+name = "canvas"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "Areas, shapes, letters and the words programs and Cornea say to each other"
+
+[dependencies]

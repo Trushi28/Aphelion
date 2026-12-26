@@ -1,6 +1,8 @@
 #include <cosmos/ttyline.hpp>
 #include <cosmos/keymap.hpp>
 #include <cosmos/klog.hpp>
+#include <cosmos/keysahead.hpp>
+#include <string>
 #include <stdio.h>
 #include <stdlib.h>
 #include <initializer_list>
@@ -172,7 +174,62 @@ static void klog_tests() {
     expect(r.size() == 64, "klog: the ring never holds more than its capacity");
 }
 
+template <u32 ROOM>
+static void type(KeysAhead<ROOM>& a, const std::string& s) {
+    for (char c : s) a.put(c == '\n' ? sym_key(Sym::Enter) : text_key(static_cast<u8>(c)));
+}
+
+template <u32 ROOM>
+static std::string taken(KeysAhead<ROOM>& a, u32 most = 100000) {
+    std::string s;
+    for (Key k; most-- && a.take(k);) s += k.sym == Sym::Enter ? '\n' : static_cast<char>(k.cp);
+    return s;
+}
+
+static void ahead_tests() {
+    static KeysAhead<1024> big;
+    const std::string line = "twin disk:/p/libpython3.14.so.1.0 ram:/apps/libpython3.14.so.1.0\ntwin a b\n";
+    type(big, line);
+    expect(big.any() && taken(big) == line && !big.any(), "ahead: a long line and the one after it stay two lines");
+    static KeysAhead<8> a;
+    type(a, "abc\ndefg");
+    expect(taken(a) == "abc\ndefg", "ahead: it can be filled to the last place");
+    type(a, "abc\ndefghi\nk\n");
+    expect(taken(a) == "abc\nk\n", "ahead: a line that does not fit is dropped whole, the next one is kept");
+    type(a, "abc\ndefg\nk");
+    expect(taken(a) == "abc\nk", "ahead: also when only its Enter does not fit");
+    type(a, "123456789\nk\n");
+    expect(taken(a) == "k\n", "ahead: a line longer than everything leaves nothing behind");
+    type(a, "123456789");
+    a.clear();
+    type(a, "x\n");
+    expect(taken(a) == "x\n", "ahead: after a break it starts anew");
+    bool fine = true;
+    u32 dice = 7;
+    for (u32 round = 0; round < 20000; ++round) {
+        std::string in, out;
+        for (u32 i = 0; i < 12; ++i) {
+            dice = dice * 1664525 + 1013904223;
+            std::string one(dice >> 20 & 7, static_cast<char>('a' + i));
+            type(a, one + "\n");
+            in += one + "\n";
+            if (dice >> 28 & 1) out += taken(a, dice >> 24 & 7);
+        }
+        out += taken(a);
+        usize at = 0;
+        for (usize from = 0; from < out.size();) {
+            const usize end = out.find('\n', from) + 1;
+            const usize here = end ? ("\n" + in).find("\n" + out.substr(from, end - from), at) : std::string::npos;
+            if (here == std::string::npos) { fine = false; break; }
+            at = here + (end - from);
+            from = end;
+        }
+    }
+    expect(fine, "ahead: whatever is dropped, every line that comes out is one that was typed");
+}
+
 int main() {
+    ahead_tests();
     set1_tests();
     ansi_tests();
     klog_tests();

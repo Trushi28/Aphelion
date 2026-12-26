@@ -55,7 +55,13 @@ struct Redirection {
     bool level_triggered;
 };
 
+struct CodeTable {
+    const u8* at;
+    u32 bytes;
+};
+
 void init(u64 rsdp_phys);
+u32 code_tables(CodeTable* out, u32 most);
 const Info& info();
 Redirection resolve_isa_irq(u8 isa_irq);
 

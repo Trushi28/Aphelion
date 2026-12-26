@@ -49,6 +49,9 @@ esac
 NET="-netdev user,id=n0 -device ${NIC:-$CARD},netdev=n0"
 USB="-device qemu-xhci,id=usb -device usb-hub,bus=usb.0,port=1 -device usb-kbd,bus=usb.0,port=1.2"
 if [ "$DISK_KIND" = ahci ]; then SOUND=""; fi
+SCREEN="-vga std"
+if [ "$DISK_KIND" = nvme ]; then SCREEN="-vga none -device VGA,edid=on,xres=1280,yres=800"; fi
+if [ "$DISK_KIND" = virtio ]; then SCREEN="-vga none -device virtio-vga"; fi
 
 fail() {
     echo "FAIL ($DISK_KIND, $CORES core(s), $ACCEL, $PASS boot): $1"
@@ -100,7 +103,7 @@ boot() {
     : > "$LOG"
     started="$(date +%s)"
     qemu-system-x86_64 -M "q35,hpet=$HPET" $CPU -m 256M -smp "$CORES" \
-        -cdrom "$ISO" $DISK $SOUND $USB $NET -serial "file:$LOG" -display none -no-reboot \
+        -cdrom "$ISO" $DISK $SOUND $USB $NET $SCREEN -serial "file:$LOG" -display none -no-reboot \
         -d int,cpu_reset,guest_errors -D "$LOG.qemu" >/dev/null 2>"$LOG.err" &
     qpid=$!
     waited=0
@@ -147,12 +150,15 @@ check_common() {
     grep -q '\[keyboard\] i8042: ready' "$LOG.clean" || fail "the PS/2 controller did not come up"
     grep -q '\[input\] keyboard interrupt-driven, serial interrupt-driven' "$LOG.clean" || fail "keyboard and serial input were not interrupt-driven"
     grep -q '\[selftest\] serial: ok' "$LOG.clean" && grep -q '^\[serial\] this line waited for its turn$' "$LOG.clean" || fail "a kernel line printed while other text went out was lost or cut"
+    grep -q 'this line is only in the log' "$LOG.clean" && fail "a line meant for the log alone was printed"
     if [ -n "$SOUND" ]; then
         grep -q '\[selftest\] sound: ok' "$LOG.clean" || fail "sound self-test (pace, clearing, stopping) did not pass"
     else
         grep -q '\[selftest\] sound: skipped (no sound device found)' "$LOG.clean" || fail "a computer without a sound device was not reported as such"
     fi
     grep -q '\[usb\] ready: 1 keyboard(s)' "$LOG.clean" || fail "the USB keyboard behind a hub was not found"
+    if [ "$DISK_KIND" = virtio ]; then grep -q '\[glass\] virtio graphics card, MSI-X' "$LOG.clean" || fail "the graphics card was not found"; fi
+    grep -q '\[selftest\] glass: ok' "$LOG.clean" || fail "the self-test of the screen handle did not pass"
     grep -Eq '\[selftest\] network card: ok *$' "$LOG.clean" || fail "the network card's self-test did not pass"
     grep -q '\[selftest\] locks: ok' "$LOG.clean" || fail "a spinlock was taken with interrupts on"
     grep -q '\[selftest\] kheap: ok' "$LOG.clean" || fail "kernel heap self-test did not pass"

@@ -103,6 +103,9 @@ constexpr u8 SPACE_SYSTEM_MEMORY = 0;
 constexpr u8 SPACE_SYSTEM_IO = 1;
 
 static Info g_info;
+static SdtHeader* g_dsdt = nullptr;
+static SdtHeader* g_ssdt[63];
+static u32 g_ssdt_count = 0;
 constexpr u32 MAX_TABLE_BYTES = 16u << 20;
 
 template <typename T> static T* map(u64 addr, u64 bytes) {
@@ -221,6 +224,7 @@ static void parse_fadt_power(SdtHeader* t) {
     if (dsdt == 0) return;
     SdtHeader* table = map_sdt(dsdt);
     if (!table || !sig_matches(table->sig, "DSDT", 4)) return;
+    g_dsdt = table;
     scan_s5(table);
 }
 
@@ -302,10 +306,9 @@ void init(u64 rsdp_phys) {
             auto* t = map_sdt(table_phys);
             if (t) parse_fadt(t);
         } else if (sig_matches(hdr->sig, "SSDT", 4)) {
-            if (!g_info.s5_found) {
-                auto* t = map_sdt(table_phys);
-                if (t) scan_s5(t);
-            }
+            auto* t = map_sdt(table_phys);
+            if (t && !g_info.s5_found) scan_s5(t);
+            if (t && g_ssdt_count < sizeof(g_ssdt) / sizeof(g_ssdt[0])) g_ssdt[g_ssdt_count++] = t;
         }
     }
     if (g_info.fadt_found) {
@@ -321,6 +324,19 @@ void init(u64 rsdp_phys) {
 }
 
 const Info& info() { return g_info; }
+
+u32 code_tables(CodeTable* out, u32 most) {
+    u32 n = 0;
+    for (u32 i = 0; i <= g_ssdt_count && n < most; ++i) {
+        const SdtHeader* t = i ? g_ssdt[i - 1] : g_dsdt;
+        if (!t) continue;
+        const u8* b = reinterpret_cast<const u8*>(t);
+        u8 sum = 0;
+        for (u32 k = 0; k < t->length; ++k) sum = static_cast<u8>(sum + b[k]);
+        if (sum == 0) out[n++] = CodeTable{ b, t->length };
+    }
+    return n;
+}
 
 Redirection resolve_isa_irq(u8 isa_irq) {
     for (u32 i = 0; i < g_info.iso_count; ++i) {

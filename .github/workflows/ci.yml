@@ -302,6 +302,39 @@ jobs:
           path: build/ci-logs
           if-no-files-found: ignore
 
+  windows:
+    needs: iso
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+      - name: Unpack the images
+        run: tar -xf images.tar
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils
+      - name: Allow KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # Not the speed sessions: how fast a shared machine draws says nothing about Cornea.
+      - name: Open, move and lose windows, and compare the pixels
+        env:
+          ACCEL: kvm
+          JOBS: 2
+          SESSIONS: windows fall panic windows-card fall-card panic-card touch moth moth-card
+        run: tools/ci-panes.sh 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: boot-logs-windows
+          path: build/ci-logs
+          if-no-files-found: ignore
+
   linux:
     needs: iso
     runs-on: ubuntu-26.04
@@ -438,7 +471,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [plan, host-tests, iso, boot, shell, desk, rust, linux, macos, usb, sound, network, crash-fuzz, seeds]
+    needs: [plan, host-tests, iso, boot, shell, desk, rust, linux, macos, usb, sound, network, windows, crash-fuzz, seeds]
     runs-on: ubuntu-26.04
     steps:
       - name: Everything that ran passed

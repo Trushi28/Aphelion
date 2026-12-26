@@ -46,6 +46,10 @@ built in, described under [Goals](#goals).
 - Cornea, a Unicode terminal console on the framebuffer: JetBrains Mono at three sizes, 24-bit colour, box drawing and
   braille, a RAM backbuffer with pixel scrolling
 - PS/2 keyboard and serial input through one key-event queue, a kernel log ring and ACPI/keyboard-controller reboot
+- Mice, tablets, touch screens and touchpads that are read by the description they give of themselves, over USB and I2C, with gestures (never tried
+  on a real touchpad)
+- Windows: a second Cornea in ring 3 puts them together, shows only finished frames, and comes back with every window in its place when it falls. So far
+  only sample programs open any; a shell to use them with comes next
 - Nebula, a non-POSIX namespace: `realm:/path` names over RAM, the Stellar disk, read-only snapshots and live kernel
   state, with Unicode names, partial I/O over whole-file Stellar handles and cross-realm copy
 - The Desk, where Aphelion starts: name what you want and it appears, point at it with numbers, and a line says in plain
@@ -117,6 +121,8 @@ make test-stellar   # run the filesystem tests on the host, without QEMU
 make test-sched     # boot words, timer maths, run queues and the MLFQ policy on the host
 make test-console   # UTF-8, terminal emulator, font blob and incremental rendering on the host
 make test-input     # scancode and ANSI key decoders and the kernel log ring on the host
+make test-hid       # descriptions of mice, tablets, touchpads and keyboards, real, made up and broken
+make test-touch     # the touchpad drivers against a made-up I2C chip that jams, lies and pauses
 make test-usb       # USB descriptor walker, BOT and SCSI builders, boot-stick identification and free-space rules
 make test-usbtree   # the real hub and keyboard code on a fake bus where devices are pulled out, fail and lie
 make test-usbstor   # the real USB storage layer against a fake stick: only the boot stick is ever written
@@ -314,6 +320,9 @@ and writes correctly to a file or the serial line.
 - The USB stack is covered by host tests, by `tools/ci-usb.sh` (QEMU xHCI with a decoy stick) and by `tools/ci-usbkeys.sh` (keyboards and hubs on two
   emulated controllers, on machines without a PS/2 keyboard). It has not been run
   on a physical xHCI controller yet.
+- Windows are covered by `tools/ci-panes.sh`, which compares the pixels, lets Cornea and the kernel fall, and measures 60 frames a second at
+  1920x1080 under KVM. Nothing of this has been seen on a real screen.
+- The touchpad drivers have only met a made-up chip. In QEMU there is no such controller, so there the tests end at finding the touchpad in the ACPI tables.
 - Sound is covered by `tools/ci-sound.sh` on the HD Audio chip that QEMU emulates. It has not been run on a real one.
 - The network is covered by `tools/ci-net.sh` on the cards that QEMU emulates. It has not been run on a real one.
 - x2APIC mode checked on a physical machine. Under QEMU without KVM the kernel falls back to xAPIC.
@@ -328,14 +337,14 @@ kernel/
     mm/         physical and virtual memory
     sched/      scheduler and context switching
     console/    Cornea terminal, font and UTF-8
-    drivers/    framebuffer, serial, keyboard, input queue, klog, virtio-blk, AHCI, NVMe, xHCI, USB hubs, keyboards and storage, HD Audio, virtio-net, Intel e1000
+    drivers/    framebuffer, serial, keyboard, input queue, klog, virtio-blk, AHCI, NVMe, xHCI, USB hubs, keyboards, mice and storage, HID, I2C touchpads, HD Audio, virtio-net, virtio-gpu, Intel e1000
     fs/         Stellar FS, the Nebula namespace and its realms
     shell/      the Desk, and Helm: parser, line editor, commands
     userland/   ring 3: processes, threads, syscalls, fault policy, bundled programs
   include/cosmos/
 userland/       programs that run in ring 3: C runtime, hello, echo, the PE host, the syscall fuzzer
-rust/           the crate for native programs, the keeper of the moons, Chorus the mixer, Comet the network, seal for https, samples, and copies of crates from others (vendor)
-tools/          host-side tests, the font baker, the CI boot and shell checks
+rust/           the crate for native programs, the keeper of the moons, Chorus the mixer, Comet the network, Cornea the windows, canvas to draw with, Sextant for the firmware's code, seal for https, samples, and copies of crates from others (vendor)
+tools/          host-side tests, the font bakers, the CI boot and shell checks
 docs/
 ```
 

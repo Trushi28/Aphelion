@@ -101,11 +101,11 @@ void refine() {
     u64 before = timesrc::tsc_khz();
     u64 khz = timesrc::refine();
     if (khz == 0) {
-        serial::writeln("[clock] the TSC frequency was not refined");
+        serial::note("[clock] the TSC frequency was not refined\n");
         return;
     }
     if (g_tsc) change_rate([khz](const Rate& old, u64 tsc) { return retune(old, tsc, khz); });
-    serial::printf("[clock] TSC frequency refined from %lu to %lu kHz\n", before, khz);
+    serial::note("[clock] TSC frequency refined from %lu to %lu kHz\n", before, khz);
 }
 
 bool uses_tsc() { return __atomic_load_n(&g_tsc, __ATOMIC_ACQUIRE); }

@@ -115,7 +115,7 @@ struct Child {
 namespace tty {
 inline u64 watched(handleabi::WaitEntry* wanted, u32 count, u64* look_at);
 inline void look(Thread& t);
-inline void settled(u32 pid);
+inline bool settled(u32 pid);
 inline bool present();
 }
 
@@ -315,16 +315,27 @@ inline void family(Thread& t) {
     answer_calls(t, heard);
 }
 
+inline constinit volatile bool g_key_is_near = false;
+
 inline void attend(Thread& t) {
     static volatile u64 looked = 0;
     const bool keys = tty::present();
     timers::fire(t);
     if (!keys && !has_family()) return;
     const u64 now = os::clock_ns();
-    if (now - __atomic_load_n(&looked, __ATOMIC_RELAXED) < PATIENCE_NS) return;
+    const bool open = keys && !(t.mask & KEY_SIGNALS);
+    const bool near = open && __atomic_exchange_n(&g_key_is_near, false, __ATOMIC_RELAXED);
+    if (!near && now - __atomic_load_n(&looked, __ATOMIC_RELAXED) < PATIENCE_NS) return;
     __atomic_store_n(&looked, now, __ATOMIC_RELAXED);
-    if (keys && !(t.mask & KEY_SIGNALS)) tty::look(t);
+    if (open) tty::look(t);
     family(t);
+}
+
+inline bool struck_at_the_end(Thread& t) {
+    if (!tty::present() || (t.mask & KEY_SIGNALS)) return false;
+    (void)tty::settled(t.process->pid);
+    tty::look(t);
+    return (deliverable(t) & KEY_SIGNALS) != 0;
 }
 
 inline bool replaced() { return __atomic_load_n(&g_replaced, __ATOMIC_ACQUIRE) == REPLACED; }
@@ -537,7 +548,7 @@ inline Spent spent_waited() {
 }
 
 [[noreturn]] inline void leave_process(i64 status) {
-    tty::settled(g_process.pid);
+    (void)tty::settled(g_process.pid);
     snd::finish(status >= SIGNAL_STATUS);
     fs::bury_all();
     const Word w{ Say::Spent, 0, 0, spent_waited() };

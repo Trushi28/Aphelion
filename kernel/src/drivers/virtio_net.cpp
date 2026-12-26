@@ -3,43 +3,20 @@
 #include <cosmos/idt.hpp>
 #include <cosmos/netcard.hpp>
 #include <cosmos/serial.hpp>
-#include <cosmos/vmm.hpp>
+#include <cosmos/virtio.hpp>
 
 namespace netcard {
 
 namespace {
 
-constexpr u16 VENDOR = 0x1AF4;
+using namespace virtio;
+
 constexpr u16 TRANSITIONAL = 0x1000;
 constexpr u16 MODERN = 0x1041;
-constexpr u8 CAP_VENDOR = 0x09;
-constexpr u32 MOST_CAPABILITIES = 48;
-constexpr u8 ACKNOWLEDGE = 1;
-constexpr u8 DRIVER = 2;
-constexpr u8 DRIVER_OK = 4;
-constexpr u8 FEATURES_OK = 8;
 constexpr u32 HAS_MAC = 1u << 5;
 constexpr u32 HAS_STATUS = 1u << 16;
-constexpr u32 VERSION_1 = 1u << 0;
-constexpr u16 WRITE = 2;
-constexpr u16 NO_INTERRUPT = 1;
-constexpr u16 NO_VECTOR = 0xFFFF;
 constexpr u32 HEADER_BYTES = 12;
 constexpr u32 BUFFER_BYTES = 2048;
-constexpr u32 ENTRIES = 256;
-constexpr u32 RESET_SPINS = 1000000;
-
-struct PACKED Common {
-    u32 device_feature_select, device_feature, driver_feature_select, driver_feature;
-    u16 msix_config, num_queues;
-    u8 device_status, config_generation;
-    u16 queue_select, queue_size, queue_msix_vector, queue_enable, queue_notify_off;
-    u64 queue_desc, queue_driver, queue_device;
-};
-struct PACKED Descriptor { u64 address; u32 length; u16 flags, next; };
-struct PACKED Available { u16 flags, index; u16 ring[ENTRIES]; };
-struct PACKED UsedOne { u32 id, length; };
-struct PACKED Used { u16 flags, index; UsedOne ring[ENTRIES]; };
 
 void fence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
@@ -102,7 +79,6 @@ struct Queue {
         if (!(used->flags & 1)) *bell = number;
     }
 };
-static_assert(sizeof(Descriptor) * ENTRIES <= 4096 && sizeof(Available) <= 4096 && sizeof(Used) <= 4096);
 
 class VirtioCard final : public Card {
 public:
@@ -185,61 +161,25 @@ void isr(idt::Frame*) {
 }
 
 bool refuse(volatile Common* c, const char* why) {
-    if (c) c->device_status = 128;
+    if (c) c->device_status = FAILED;
     serial::printf("[net] virtio: %s\n", why);
     return false;
 }
 
 bool VirtioCard::start(pci::Address a, u64 hhdm) {
-    pci::write16(a, 0x04, static_cast<u16>(pci::read16(a, 0x04) | 0x0406));
-    volatile Common* common = nullptr;
-    volatile u8* notify = nullptr;
-    volatile u8* facts = nullptr;
-    u32 multiplier = 0;
-    u8 at = pci::read16(a, 0x06) & 0x10 ? pci::read8(a, 0x34) & 0xFC : 0;
-    for (u32 hops = 0; at && hops < MOST_CAPABILITIES; ++hops, at = pci::read8(a, static_cast<u8>(at + 1)) & 0xFC) {
-        if (pci::read8(a, at) != CAP_VENDOR) continue;
-        const u8 kind = pci::read8(a, static_cast<u8>(at + 3)), bar = pci::read8(a, static_cast<u8>(at + 4));
-        if (bar > 5 || (kind != 1 && kind != 2 && kind != 4)) continue;
-        const u64 base = pci::bar_address(a, bar);
-        const u64 from = base + pci::read32(a, static_cast<u8>(at + 8));
-        const u32 bytes = pci::read32(a, static_cast<u8>(at + 12));
-        if (!base || !bytes || bytes > 0x100000) continue;
-        const u64 first = from & ~0xFFFull, end = (from + bytes + 0xFFF) & ~0xFFFull;
-        if (!constellation::map_range(hhdm + first, first, end - first, constellation::WRITABLE | constellation::NO_CACHE | constellation::NO_EXECUTE)) return refuse(nullptr, "its registers could not be mapped");
-        if (kind == 1 && !common) common = reinterpret_cast<volatile Common*>(hhdm + from);
-        if (kind == 2 && !notify) {
-            notify = reinterpret_cast<volatile u8*>(hhdm + from);
-            multiplier = pci::read32(a, static_cast<u8>(at + 16));
-        }
-        if (kind == 4 && !facts) facts = reinterpret_cast<volatile u8*>(hhdm + from);
-    }
-    if (!common || !notify || !facts) return refuse(nullptr, "it is too old for this driver");
-    common->device_status = 0;
-    for (u32 i = 0; common->device_status != 0; ++i) {
-        if (i == RESET_SPINS) return refuse(common, "it did not reset");
-        asm volatile("pause");
-    }
-    common->device_status = ACKNOWLEDGE;
-    common->device_status = ACKNOWLEDGE | DRIVER;
-    common->device_feature_select = 0;
-    const u32 offered = common->device_feature & (HAS_MAC | HAS_STATUS);
-    common->device_feature_select = 1;
-    if (!(common->device_feature & VERSION_1)) return refuse(common, "it is too old for this driver");
+    Parts p;
+    if (const char* why = find(a, hhdm, &p)) return refuse(nullptr, why);
+    volatile Common* common = p.common;
+    u32 offered = 0;
+    if (const char* why = agree(common, HAS_MAC | HAS_STATUS, &offered)) return refuse(common, why);
     if (!(offered & HAS_MAC)) return refuse(common, "it has no address of its own");
-    common->driver_feature_select = 0;
-    common->driver_feature = offered;
-    common->driver_feature_select = 1;
-    common->driver_feature = VERSION_1;
-    common->device_status = ACKNOWLEDGE | DRIVER | FEATURES_OK;
-    if (!(common->device_status & FEATURES_OK)) return refuse(common, "it did not accept the driver's terms");
     if (common->num_queues < 2) return refuse(common, "it has too few queues");
     idt::set_handler(idt::VEC_NET, &isr);
     messages_ = pci::send_messages(a, hhdm, idt::VEC_NET) == pci::Message::MsiX;
     if (messages_) common->msix_config = 0;
-    if (!in_.set_up(common, notify, multiplier, 0, true, messages_) || !out_.set_up(common, notify, multiplier, 1, false, messages_)) return refuse(common, "its queues could not be set up");
-    for (u32 i = 0; i < MAC_BYTES; ++i) mac[i] = facts[i];
-    if (offered & HAS_STATUS) status_ = reinterpret_cast<volatile u16*>(facts + MAC_BYTES);
+    if (!in_.set_up(common, p.notify, p.multiplier, 0, true, messages_) || !out_.set_up(common, p.notify, p.multiplier, 1, false, messages_)) return refuse(common, "its queues could not be set up");
+    for (u32 i = 0; i < MAC_BYTES; ++i) mac[i] = p.facts[i];
+    if (offered & HAS_STATUS) status_ = reinterpret_cast<volatile u16*>(p.facts + MAC_BYTES);
     for (u32 i = 0; i < out_.size; ++i) free_[free_count_++] = static_cast<u16>(i);
     if (!messages_) in_.available->flags = NO_INTERRUPT;
     out_.available->flags = NO_INTERRUPT;

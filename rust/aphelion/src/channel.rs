@@ -4,7 +4,7 @@ use crate::raw::sys;
 use alloc::vec::Vec;
 
 pub const MAX_BYTES: usize = 256;
-pub const MAX_HANDLES: usize = 12;
+pub const MAX_HANDLES: usize = 16;
 const SUBTYPE: u8 = 1;
 
 #[derive(Debug)]

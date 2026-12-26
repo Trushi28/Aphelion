@@ -4,6 +4,8 @@
 #include <cosmos/apic.hpp>
 #include <cosmos/cpu.hpp>
 #include <cosmos/serial.hpp>
+#include <cosmos/nsclock.hpp>
+#include <cosmos/ps2mouse.hpp>
 
 namespace keyboard {
 
@@ -20,6 +22,12 @@ constexpr u8 ST_ERRORS = 0xC0;
 constexpr u32 SPINS = 200000;
 constexpr u32 FLUSH_LIMIT = 256;
 constexpr u32 DRAIN_LIMIT = 32;
+constexpr u32 MOUSE_ANSWERS = 8;
+constexpr u8 MOUSE_OK = 0xFA;
+constexpr u8 MOUSE_ID = 0xF2;
+constexpr u8 MOUSE_RATE = 0xF3;
+constexpr u8 MOUSE_ON = 0xF4;
+constexpr u8 MOUSE_PLAIN = 0xF6;
 
 Status g_status = Status::NotStarted;
 bool g_irq_routed = false;
@@ -27,6 +35,8 @@ u64 g_irq_count = 0;
 u64 g_polled = 0;
 u8 g_config = 0;
 cpu::Spinlock g_lock;
+ps2mouse::Decoder g_mouse;
+bool g_mouse_here = false;
 
 bool wait_input_clear() {
     for (u32 i = 0; i < SPINS; ++i) {
@@ -71,7 +81,11 @@ u32 drain_locked(bool from_poll) {
         if (st == 0xFF || !(st & ST_OUTPUT_FULL)) break;
         u8 b = cpu::in8(PORT_DATA);
         ++n;
-        if (st & (ST_AUX | ST_ERRORS)) continue;
+        if (st & ST_ERRORS) continue;
+        if (st & ST_AUX) {
+            if (g_mouse_here) g_mouse.feed(b, nsclock::now(), [](const hid::Change& c) { input::feed_change(c, senseabi::PS2_MOUSE); });
+            continue;
+        }
         if (from_poll) ++g_polled;
         input::feed_scancode(b);
     }
@@ -84,6 +98,45 @@ void keyboard_isr(idt::Frame*) {
     drain_locked(false);
     g_lock.unlock();
     apic::eoi();
+}
+
+bool mouse_byte(u8* out) {
+    for (u32 i = 0; i < MOUSE_ANSWERS && wait_output_full(); ++i) {
+        const bool from_mouse = cpu::in8(PORT_STATUS_CMD) & ST_AUX;
+        const u8 b = cpu::in8(PORT_DATA);
+        if (!from_mouse) continue;
+        *out = b;
+        return true;
+    }
+    return false;
+}
+
+bool tell_mouse(u8 b) {
+    u8 answer = 0;
+    return controller_cmd(0xD4) && controller_data(b) && mouse_byte(&answer) && answer == MOUSE_OK;
+}
+
+u8 ask_mouse_id() {
+    u8 id = ps2mouse::PLAIN;
+    return tell_mouse(MOUSE_ID) && mouse_byte(&id) ? id : ps2mouse::PLAIN;
+}
+
+bool set_rates(u8 a, u8 b, u8 c) {
+    const u8 rates[] = {a, b, c};
+    for (u8 rate : rates) if (!tell_mouse(MOUSE_RATE) || !tell_mouse(rate)) return false;
+    return true;
+}
+
+bool start_mouse() {
+    if (!controller_cmd(0xA8) || !tell_mouse(MOUSE_PLAIN)) return false;
+    u8 id = ps2mouse::PLAIN;
+    if (set_rates(200, 100, 80) && ask_mouse_id() == ps2mouse::WHEEL) {
+        id = ps2mouse::WHEEL;
+        if (set_rates(200, 200, 80) && ask_mouse_id() == ps2mouse::FIVE_BUTTONS) id = ps2mouse::FIVE_BUTTONS;
+    }
+    if (!set_rates(100, 100, 100) || !tell_mouse(MOUSE_ON)) return false;
+    g_mouse.become(id);
+    return true;
 }
 
 }
@@ -117,6 +170,13 @@ Status init(u8 vector) {
     if (controller_cmd(0x20) && wait_output_full()) g_config = cpu::in8(PORT_DATA);
     else g_config = config;
 
+    g_mouse_here = start_mouse();
+    if (!g_mouse_here) (void)controller_cmd(0xA7);
+    flush_output();
+    config = static_cast<u8>(g_config | (g_mouse_here ? 0x02 : 0));
+    if (g_mouse_here) config = static_cast<u8>(config & ~0x20);
+    if (config != g_config && controller_cmd(0x60) && controller_data(config)) g_config = config;
+
     idt::set_handler(vector, &keyboard_isr);
 
     if (!controller_cmd(0xAE)) {
@@ -134,6 +194,8 @@ Status init(u8 vector) {
 }
 
 Status status() { return g_status; }
+bool has_mouse() { return g_mouse_here; }
+const char* mouse_name() { return !g_mouse_here ? "none" : g_mouse.id() == ps2mouse::PLAIN ? "plain" : g_mouse.id() == ps2mouse::WHEEL ? "with a wheel" : "with a wheel and five buttons"; }
 
 const char* status_name(Status s) {
     switch (s) {

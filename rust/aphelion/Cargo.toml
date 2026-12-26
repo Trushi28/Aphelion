@@ -5,3 +5,6 @@ edition = "2024"
 rust-version = "1.87"
 license = "MIT"
 description = "Native programs for the Aphelion operating system"
+
+[dependencies]
+canvas = { path = "../canvas" }

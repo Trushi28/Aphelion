@@ -2,6 +2,7 @@
 #include <cosmos/chorus.hpp>
 #include <cosmos/comet.hpp>
 #include <cosmos/moons.hpp>
+#include <cosmos/panes.hpp>
 #include <cosmos/nebula_realms.hpp>
 #include <cosmos/serial.hpp>
 
@@ -22,6 +23,7 @@ userland::Keeper g_keeper{
         userland::Hold table(k.handles->lock);
         s->sound = chorus::give(*k.handles);
         s->comet = comet::give(*k.handles);
+        s->panes = panes::give(*k.handles);
         return disk.ok();
     },
     nullptr,

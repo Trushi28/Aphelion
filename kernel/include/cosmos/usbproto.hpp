@@ -20,6 +20,8 @@ constexpr u8 DESC_CONFIG = 2;
 constexpr u8 DESC_STRING = 3;
 constexpr u8 DESC_INTERFACE = 4;
 constexpr u8 DESC_ENDPOINT = 5;
+constexpr u8 DESC_HID = 0x21;
+constexpr u8 DESC_HID_REPORT = 0x22;
 constexpr u8 DESC_HUB = 0x29;
 constexpr u8 DESC_SS_COMPANION = 0x30;
 
@@ -136,6 +138,48 @@ inline Pipe find_pipe(const u8* cfg, u32 length, u16 cls, u16 subclass, u16 prot
         off += d[0];
     }
     return Pipe{};
+}
+
+struct HidPart {
+    Pipe pipe;
+    u8 boot_protocol;
+    u16 description;
+};
+
+inline u32 find_hid_parts(const u8* cfg, u32 length, HidPart* out, u32 room) {
+    if (length < 9 || cfg[1] != DESC_CONFIG) return 0;
+    u32 total = static_cast<u32>(cfg[2] | (cfg[3] << 8));
+    if (total > length) total = length;
+    u32 n = 0;
+    HidPart part{};
+    bool inside = false;
+    for (u32 off = cfg[0]; off + 2 <= total && n < room;) {
+        const u8* d = cfg + off;
+        if (d[0] < 2 || off + d[0] > total) break;
+        if (d[1] == DESC_INTERFACE && d[0] >= 9) {
+            inside = d[3] == 0 && d[5] == CLASS_HID;
+            part = HidPart{};
+            part.pipe.configuration = cfg[5];
+            part.pipe.interface_number = d[2];
+            if (d[6] == SUBCLASS_BOOT) part.boot_protocol = d[7];
+        } else if (inside && d[1] == DESC_HID && d[0] >= 9 && d[6] == DESC_HID_REPORT) {
+            part.description = static_cast<u16>(d[7] | (d[8] << 8));
+        } else if (inside && d[1] == DESC_ENDPOINT && d[0] >= 7 && (d[3] & 3) == 3 && (d[2] & 0x80) && (d[2] & 0x0F)) {
+            const u16 packet = static_cast<u16>((d[4] | (d[5] << 8)) & 0x7FF);
+            if (packet && packet <= 1024) {
+                part.pipe.found = true;
+                part.pipe.endpoint = d[2] & 0x0F;
+                part.pipe.interval = d[6];
+                part.pipe.max_packet = packet;
+                bool taken = false;
+                for (u32 i = 0; i < n; ++i) taken = taken || out[i].pipe.endpoint == part.pipe.endpoint || out[i].pipe.interface_number == part.pipe.interface_number;
+                if (!taken) out[n++] = part;
+                inside = false;
+            }
+        }
+        off += d[0];
+    }
+    return n;
 }
 
 constexpr u8 pipe_interval(bool counts_in_powers, u8 asked) {

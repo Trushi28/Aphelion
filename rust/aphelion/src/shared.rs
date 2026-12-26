@@ -55,6 +55,20 @@ impl Shared {
         unsafe { carry(to, from.as_ptr(), from.len()) };
     }
 
+    /// All of the memory as pixels. Whoever else has the memory must leave it alone meanwhile, as the words said over a pane make sure of.
+    pub fn pixels(&mut self) -> &mut [u32] {
+        unsafe { core::slice::from_raw_parts_mut(self.at as *mut u32, self.bytes / 4) }
+    }
+
+    pub fn read_pixels(&self, first: usize, to: &mut [u32]) {
+        let from = self.place(first * 4, to.len() * 4) as *const u8;
+        unsafe { carry(to.as_mut_ptr().cast(), from, to.len() * 4) };
+    }
+
+    pub fn share_to_read(&self) -> Result<Handle> {
+        self.object.narrow(Rights::READ | Rights::DELEGATE)
+    }
+
     pub fn count(&self, at: usize) -> &AtomicU64 {
         assert!(at.is_multiple_of(8));
         unsafe { AtomicU64::from_ptr(self.place(at, 8) as *mut u64) }
@@ -70,4 +84,11 @@ impl Drop for Shared {
     fn drop(&mut self) {
         let _ = sys!(VM_UNMAP, self.at, self.bytes / PAGE);
     }
+}
+
+/// Memory another program filled, mapped so that it can only be read. It stays mapped until the program ends.
+pub fn seen(object: &Handle) -> Result<&'static [u8]> {
+    let pages = check(sys!(VMO_SIZE, object.raw()))? as usize;
+    let at = check(sys!(VM_MAP, object.raw(), 0, 0, pages, 1))? as usize;
+    Ok(unsafe { core::slice::from_raw_parts(at as *const u8, pages * PAGE) })
 }

@@ -1,0 +1,11 @@
+[package]
+name = "sextant"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "Reads the firmware's own map of the machine and says where its touchpads are"
+
+[dependencies]
+aphelion = { path = "../aphelion" }

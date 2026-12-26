@@ -191,8 +191,9 @@ repeat keys on their own; the driver does, after 400 ms and then every 33 ms. Ea
 
 With `storage=usb` the boot waits until the tree has been quiet for a second, at most eight, before it looks for the stick, which may sit behind a hub.
 
-What is missing: the USB 3 half of a hub is named but not driven (keyboards use the other half); mice are named but have no use before the
-window system; keyboards without the boot protocol; UAS; isochronous transfers; and any controller other than xHCI. The words `usb` in Helm
+Mice, tablets, touch screens and keyboards that send something else than the boot report are read by their own description, see Input below.
+
+What is missing: the USB 3 half of a hub is named but not driven (keyboards and mice use the other half); UAS; isochronous transfers; and any controller other than xHCI. The words `usb` in Helm
 and `devices` on the Desk show the tree with the reason beside everything that is not used.
 
 ### USB storage
@@ -270,7 +271,8 @@ in 2000 to 2099. Date math lives in `civil.hpp` so the host suite tests it.
 `uptime_ms()` is the nanosecond clock in milliseconds when the TSC is invariant, was measured, and agreed on every core
 at start-up. Otherwise it is a tick counter that the boot core's APIC timer advances every 10 ms, and each tick puts
 it right from the HPET or the ACPI timer. Only a machine that has none of these loses time while interrupts
-are masked. Threads still wake on the 10 ms tick, whichever clock tells the time.
+are masked. A thread that sleeps for less than a tick wakes on time where the TSC is invariant: its core shortens the timer once, for the
+deadline that comes before the next tick. Everywhere else it wakes on the 10 ms tick.
 
 ### Console (Cornea)
 
@@ -323,9 +325,55 @@ released by a 40 ms idle timeout. The layout is US only.
 Interrupt handlers do nothing but decode and push into a 256-entry queue; they never print. `input::read` blocks
 on a `WaitQueue` with a lock-free predicate and wakes every 25 ms to poll both devices, so a keyboard whose
 interrupt never arrives still works. The i8042 driver bounds every wait, treats a status of 0xFF as "no
-controller", ignores auxiliary-port bytes and leaves the mouse port disabled. The 16550 driver probes the scratch
+controller". Its mouse port is used only when there is a mouse behind it; `ps2mouse.hpp` reads plain mice, mice with a wheel and mice with five buttons. The 16550 driver probes the scratch
 register and treats a UART that does not answer as absent (output is then dropped rather than spun on) and bounds
 every transmit wait. USB keyboards push into the same queue (see USB above).
+
+**Everything that points.** `hid.hpp` (pure, host-tested) reads the description that a HID device gives of itself and turns it into a list of controls:
+keys, buttons, wheels, places, fingers. The same code serves USB and I2C. A device may describe up to 112 controls in 32 reports; what goes beyond that is left
+out, never written past the end. Touchpads are switched to the mode in which they report every finger, and fingers are passed on in hundredths of a
+millimetre. What they mean (a tap, a scroll, a pinch, a swipe) is decided in ring 3, in Cornea. Every key, button, movement and finger is a record of 24
+bytes (`senseabi.hpp`) in a ring; whoever holds the stream of senses reads them, and gets a "missed" record if it was too slow. While
+nobody holds it, keys go to the text screen as before. The word `feel` in Helm shows the records as they come.
+
+**Touchpads in laptops** hang on an I2C bus, and only the firmware knows where: in code for a small machine (AML) inside the ACPI tables. Sextant
+(`rust/sextant`) runs that code in ring 3. It can read memory through a stream that refuses ordinary RAM, and whatever the code writes stays in a copy that
+is thrown away, so the firmware's code changes nothing on this machine. It answers with one line for each device: which controller, which address, which pin. `touch.cpp`
+checks that line and drives the device with `dwi2c.hpp` (DesignWare controllers, as AMD and Intel build them in) and `i2chid.hpp` (HID over I2C), both
+tested against a made-up chip. The pin that says "there is something to read" is known for AMD processors and looked at every 4 to 10 ms;
+elsewhere the device itself is asked every 16 ms. **This has never been tried on a real touchpad.** A controller that the firmware left without power is not switched on; the
+kernel then says that it does not answer, and gives up after four attempts.
+
+### The screen and windows
+
+Two things carry the name Cornea. The one above is the text screen in the kernel. The other one (`rust/cornea`) is a program in ring 3 that puts
+windows together. It starts with the first window, and ends 200 ms after the last one is closed; then the text screen is back as it was.
+
+`glass.cpp` gives that program the screen: a memory object with the pixels, and a stream into which it writes the areas that changed. The kernel copies
+those areas to the framebuffer, or hands them to a virtio graphics card (`screencard.cpp`) if there is one. The card is reset when Cornea ends, which makes it
+an ordinary framebuffer again. After a panic nothing of this is used: drawing is refused, the card is reset, and the kernel's own small screen writes to the framebuffer.
+
+A program asks for a window on the line in its `panes` slot (see [RING3.md](RING3.md#windows)). Its picture is a memory object of its own, and it
+gets one channel for that window, so it cannot name, see or reach anybody else's. Cornea copies what has changed when the program says that a frame is done;
+a half-drawn frame is never shown. `rust/canvas` holds what both sides draw with: areas, paths with smooth edges, letters (Inter and JetBrains Mono, as outlines), shadows and
+rounded corners. All drawing is done by the processor.
+
+The keeper of the moons also looks after Cornea. When it falls, it is started again, and the programs ask for their windows again with their "seat", a
+note with place, size and order that Cornea gave them earlier. The pointer returns to its place, too. Ctrl+Alt+Escape sends Cornea away and brings it back,
+whatever it is doing, because the kernel looks for these keys itself.
+
+| keys | what happens |
+|---|---|
+| Alt+Tab | choose a window from the list, with Shift backwards |
+| Alt+F4, or Star+W | close the window; asked a second time after a second, it is taken from the program |
+| Star+left, right | half of the screen |
+| Star+up, down | the whole screen, and back |
+| Star+plus, minus, 0 | everything larger, smaller, as at first |
+
+Star is the key with the logo; Ctrl+Alt does the same. On a touchpad three fingers left or right change the window, up fills the screen and down undoes that.
+
+A window moves at 60 frames a second on 1920x1080 under KVM (`tools/ci-panes.sh` measures it; drawing one frame took about 3.5 ms on a Ryzen 5 7530U). It has only been
+seen in QEMU.
 
 ### Kernel log and power
 
@@ -535,7 +583,7 @@ x2APIC with xAPIC fallback. ACPI/MADT parsing for CPUs, IOAPIC and Interrupt Sou
 Overrides. The PS/2 keyboard on IRQ1 is resolved to its real GSI and polarity/trigger flags;
 the decoder in the Input section turns scancodes into key events. The FADT's IAPC boot flags and reset register
 are logged at boot (`[acpi] FADT ...`), including whether the firmware declares an 8042 present. Vectors:
-0x20 APIC timer, 0x21 keyboard, 0x22 virtio-blk, 0x23 AHCI, 0x24 NVMe, 0x25 serial, 0x30 TLB shootdown,
+0x20 APIC timer, 0x21 keyboard, 0x22 virtio-blk, 0x23 AHCI, 0x24 NVMe, 0x25 serial, 0x26 sound, 0x27 USB, 0x28 network, 0x29 screen, 0x30 TLB shootdown,
 0x31 reschedule.
 
 ---

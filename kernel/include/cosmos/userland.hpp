@@ -39,6 +39,7 @@ struct Startup {
     lens::Lens keys;
     lens::Lens sound;
     lens::Lens comet;
+    lens::Lens panes;
     u16 terminals = 0;
     u16 columns = 0;
     u16 rows = 0;

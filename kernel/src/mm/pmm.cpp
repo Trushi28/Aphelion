@@ -7,6 +7,9 @@ namespace universe {
 struct FreeNode { FreeNode* next; FreeNode* prev; };
 
 constexpr u64 MEM_USABLE = 0;
+constexpr u64 MEM_RESERVED = 1;
+constexpr u64 MEM_ACPI_RECLAIMABLE = 2;
+constexpr u64 MEM_ACPI_NVS = 3;
 constexpr u64 MEM_BOOTLOADER_RECLAIMABLE = 5;
 constexpr u64 LOW_RESERVE = 0x100000;
 
@@ -122,7 +125,22 @@ static void seed_region(u64 base, u64 length) {
     }
 }
 
+static const MemmapEntry* g_map = nullptr;
+static u64 g_map_count = 0;
+
+bool is_ram(u64 phys, u64 bytes) {
+    if (phys + bytes < phys) return true;
+    for (u64 i = 0; i < g_map_count; ++i) {
+        const MemmapEntry& e = g_map[i];
+        const bool firmware = e.type == MEM_RESERVED || e.type == MEM_ACPI_RECLAIMABLE || e.type == MEM_ACPI_NVS;
+        if (!firmware && phys < e.base + e.length && e.base < phys + bytes) return true;
+    }
+    return false;
+}
+
 void init(const MemmapEntry* entries, u64 count, u64 hhdm_offset) {
+    g_map = entries;
+    g_map_count = count;
     g_hhdm = hhdm_offset;
     for (auto& z : g_orbits) for (auto& o : z) o = nullptr;
 

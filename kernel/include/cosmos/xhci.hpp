@@ -12,12 +12,13 @@ constexpr u32 NAME_BYTES = 40;
 constexpr u32 PATH_BYTES = 24;
 constexpr u32 PIPE_TRANSFERS = 4;
 constexpr u32 PIPE_BYTES = 1024;
+constexpr u32 MOST_PIPES = 4;
 
 enum class Speed : u8 { Unknown = 0, Full = 1, Low = 2, High = 3, Super = 4, SuperPlus = 5 };
 
 enum class Result : u8 { Ok, Stall, Timeout, Error, Disconnected };
 
-enum class Kind : u8 { Other, Hub, Keyboard, Storage };
+enum class Kind : u8 { Other, Hub, Keyboard, Pointer, Remote, Storage };
 
 struct Ring {
     dma::Buffer mem;
@@ -35,6 +36,20 @@ struct Place {
     u8 tt_port = 0;
     u32 route = 0;
     Speed speed = Speed::Unknown;
+};
+
+struct Pipe {
+    usbproto::Pipe facts{};
+    u8 dci = 0;
+    u8 next = 0;
+    u8 errors = 0;
+    bool broken = false;
+    i8 face = -1;
+    u16 length = 0;
+    Ring ring;
+    dma::Buffer memory;
+    u64 trb[PIPE_TRANSFERS] = {};
+    u64 repair_due = 0;
 };
 
 struct Device {
@@ -60,15 +75,8 @@ struct Device {
     Ring bulk_in;
     Ring bulk_out;
 
-    usbproto::Pipe pipe{};
-    u8 pipe_dci = 0;
-    u8 pipe_next = 0;
-    u8 pipe_errors = 0;
-    bool pipe_broken = false;
-    Ring pipe_ring;
-    dma::Buffer pipe_memory;
-    u64 pipe_trb[PIPE_TRANSFERS] = {};
-    u64 repair_due = 0;
+    Pipe pipe[MOST_PIPES];
+    u32 pipes = 0;
 
     usbproto::HubFacts hub{};
     u64 port_due[usbproto::MOST_HUB_PORTS + 1] = {};
@@ -115,6 +123,7 @@ u32 controller_count();
 const ControllerInfo& controller(u32 index);
 u32 list(Listed* out, u32 room);
 u32 keyboards();
+u32 pointers();
 bool take_word(Word* out);
 u32 storage_count();
 Device* storage_device(u32 index);

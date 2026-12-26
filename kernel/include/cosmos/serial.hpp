@@ -19,5 +19,6 @@ void write(const char* s);
 void writeln(const char* s);
 
 void printf(const char* fmt, ...);
+void note(const char* fmt, ...);
 
 }

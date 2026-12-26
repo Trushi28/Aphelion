@@ -726,6 +726,10 @@ int main() {
         { 0x100000000ull, 0x100000, 1 },
     };
     universe::init(vmap, 10, hhdm);
+    const auto ram = [](u64 at, u64 bytes) { return universe::is_ram(at, bytes); };
+    expect(ram(0, 1) && ram(0x9EFFF, 1) && ram(0x9EFF8, 16) && ram(0x100000, 1) && ram(0x207FFF, 1) && ram(0x1FFFFFF, 1) && ram(0x2200000, 8), "pmm: ordinary memory, the kernel and what the loader left are RAM");
+    expect(!ram(0x9F000, 8) && !ram(0xFFFF8, 8) && !ram(0x400000, 0x300000) && !ram(0x800000, 0x200000) && !ram(0x100000000ull, 8) && !ram(0xFEDC2000, 0x1000), "pmm: what belongs to the firmware and to devices is not");
+    expect(ram(0xFFFF8, 16) && ram(0x3FFFF8, 16) && !ram(0x9FFFFF, 1) && ram(~0ull - 7, 8) && ram(~0ull, 8), "pmm: a piece that touches RAM or wraps around counts as RAM");
     constellation::init(hhdm, vmap, 10, image);
     expect(constellation::selftest(), "vmm: layout, W^X sections, PAT-preserving split");
     expect(constellation::map_range(hhdm + 0x2200000, 0x2200000, 0x400000, constellation::WRITABLE | constellation::NO_EXECUTE),

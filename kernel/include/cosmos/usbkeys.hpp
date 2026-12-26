@@ -1,12 +1,11 @@
 #pragma once
+#include <cosmos/keymap.hpp>
 #include <cosmos/types.hpp>
 
 namespace usbkeys {
 
-constexpr u32 REPORT_BYTES = 8;
-constexpr u32 KEYS_AT_ONCE = 6;
-constexpr u32 MOST_CODES = 48;
 constexpr u16 E0 = 0xE000;
+constexpr u8 FIRST_HELD = 0xE0;
 
 constexpr u16 CODES[] = {
     0, 0, 0, 0, 0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26,
@@ -20,69 +19,67 @@ constexpr u16 CODES[] = {
 constexpr u32 CODE_COUNT = sizeof(CODES) / sizeof(CODES[0]);
 constexpr u16 HELD_CODES[8] = {0x1D, 0x2A, 0x38, E0 | 0x5B, E0 | 0x1D, 0x36, E0 | 0x38, E0 | 0x5C};
 
-constexpr u16 code_of(u8 usage) { return usage < CODE_COUNT ? CODES[usage] : 0; }
+constexpr bool is_held(u8 usage) { return usage >= FIRST_HELD && usage < FIRST_HELD + 8; }
+constexpr u16 code_of(u8 usage) { return is_held(usage) ? HELD_CODES[usage - FIRST_HELD] : usage < CODE_COUNT ? CODES[usage] : 0; }
 constexpr bool is_lock(u8 usage) { return usage == 0x39 || usage == 0x47 || usage == 0x53; }
 
-class Keys {
+constexpr u8 usage_of(u16 code) {
+    for (u32 i = 0; i < 8; ++i) if (HELD_CODES[i] == code) return static_cast<u8>(FIRST_HELD + i);
+    for (u32 i = 4; code && i < CODE_COUNT; ++i) if (CODES[i] == code) return static_cast<u8>(i);
+    return 0;
+}
+
+class Board {
 public:
-    u32 report(const u8* r, u32 length, u8 (&out)[MOST_CODES]) {
+    bool change(u8 usage, bool down, input::Key* out) {
         fresh_ = false;
-        if (length < 3) return 0;
-        u32 n = 0;
-        for (u32 bit = 0; bit < 8; ++bit)
-            if ((held_ ^ r[0]) >> bit & 1) put(out, n, HELD_CODES[bit], !(r[0] >> bit & 1));
-        held_ = r[0];
-
-        u8 now[KEYS_AT_ONCE] = {};
-        for (u32 i = 0; i < KEYS_AT_ONCE && i + 2 < length; ++i) {
-            if (r[i + 2] >= 1 && r[i + 2] <= 3) return n;
-            if (!in(now, r[i + 2])) now[i] = r[i + 2];
+        const u16 code = code_of(usage);
+        if (!is_held(usage)) {
+            if (down) { last_ = code && !is_lock(usage) ? usage : 0; fresh_ = last_ != 0; }
+            else if (usage == last_) last_ = 0;
         }
-        for (u8 was : down_) {
-            if (!was || in(now, was)) continue;
-            put(out, n, code_of(was), true);
-            if (was == last_) last_ = 0;
-        }
-        for (u8 key : now) {
-            if (!key || in(down_, key)) continue;
-            put(out, n, code_of(key), false);
-            last_ = code_of(key) && !is_lock(key) ? key : 0;
-            fresh_ = last_ != 0;
-        }
-        for (u32 i = 0; i < KEYS_AT_ONCE; ++i) down_[i] = now[i];
-        return n;
+        return send(code, !down, out);
     }
 
-    u32 again(u8 (&out)[MOST_CODES]) const {
-        u32 n = 0;
-        if (last_) put(out, n, code_of(last_), false);
-        return n;
-    }
+    bool again(input::Key* out) { return last_ && send(code_of(last_), false, out); }
 
-    u32 let_go(u8 (&out)[MOST_CODES]) {
-        constexpr u8 nothing[REPORT_BYTES] = {};
-        return report(nothing, REPORT_BYTES, out);
-    }
-
+    u8 last() const { return last_; }
     bool holding() const { return last_ != 0; }
     bool fresh() const { return fresh_; }
+    u8 lights() const { return static_cast<u8>((decoder_.num_on() ? 1 : 0) | (decoder_.caps_on() ? 2 : 0)); }
+    u8 mods() const { return decoder_.mods(); }
 
 private:
-    static bool in(const u8 (&keys)[KEYS_AT_ONCE], u8 key) {
-        for (u8 k : keys) if (k == key) return true;
-        return false;
+    bool send(u16 code, bool up, input::Key* out) {
+        if (!code) return false;
+        if (code & E0) (void)decoder_.feed(0xE0, out);
+        return decoder_.feed(static_cast<u8>((code & 0x7F) | (up ? 0x80 : 0)), out);
     }
 
-    static void put(u8 (&out)[MOST_CODES], u32& n, u16 code, bool up) {
-        if (!code) return;
-        if (code & E0) out[n++] = 0xE0;
-        out[n++] = static_cast<u8>((code & 0x7F) | (up ? 0x80 : 0));
-    }
-
-    u8 held_ = 0;
-    u8 down_[KEYS_AT_ONCE] = {};
+    input::Set1Decoder decoder_;
     u8 last_ = 0;
     bool fresh_ = false;
+};
+
+class ScanReader {
+public:
+    bool feed(u8 byte, u8* usage, bool* down) {
+        if (skip_) { --skip_; return false; }
+        if (byte == 0xE0) { far_ = true; return false; }
+        const bool far = far_;
+        far_ = false;
+        if (byte == 0xE1) { skip_ = 5; return false; }
+        if (byte == 0x00 || byte == 0xFF || byte == 0xFA || byte == 0xFE) return false;
+        const u8 code = byte & 0x7F;
+        if (far && (code == 0x2A || code == 0x36)) return false;
+        *usage = usage_of(static_cast<u16>(code | (far ? E0 : 0)));
+        *down = !(byte & 0x80);
+        return *usage != 0;
+    }
+
+private:
+    bool far_ = false;
+    u8 skip_ = 0;
 };
 
 }

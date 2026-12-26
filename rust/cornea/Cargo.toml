@@ -1,0 +1,12 @@
+[package]
+name = "cornea"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "Puts the windows of many programs on one screen"
+
+[dependencies]
+aphelion = { path = "../aphelion" }
+canvas = { path = "../canvas" }

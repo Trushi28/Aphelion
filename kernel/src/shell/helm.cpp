@@ -1,4 +1,5 @@
 #include <cosmos/helm_view.hpp>
+#include <cosmos/keysahead.hpp>
 #include <cosmos/helm_rows.hpp>
 #include <cosmos/desk.hpp>
 #include <cosmos/nebula_realms.hpp>
@@ -17,7 +18,7 @@ constexpr u32 MAX_LINE = 256;
 constexpr u32 LINE_BYTES = MAX_LINE * 4 + 1;
 constexpr u32 HISTORY = 64;
 constexpr u32 PROMPT_PATH_CELLS = 28;
-constexpr u32 AHEAD = 64;
+constexpr u32 AHEAD = 1024;
 constexpr u64 LONG_MS = 2000;
 
 void terminal_write(void*, const char* data, u32 n) {
@@ -104,9 +105,7 @@ struct Editor {
     const char* ghost;
     char took[16];
     bool failed;
-    input::Key ahead[AHEAD];
-    u32 ahead_from;
-    u32 ahead_count;
+    input::KeysAhead<AHEAD> ahead;
     char prompt_path[nebula::path::TEXT_MAX];
     u32 prompt_cells;
     view::Line shown;
@@ -117,17 +116,11 @@ Editor* g_editor;
 }
 
 void keep_key(const input::Key& k) {
-    Editor* e = g_editor;
-    if (e && e->ahead_count < AHEAD) e->ahead[(e->ahead_from + e->ahead_count++) % AHEAD] = k;
+    if (g_editor) g_editor->ahead.put(k);
 }
 
 bool take_kept_key(input::Key& k) {
-    Editor* e = g_editor;
-    if (!e || !e->ahead_count) return false;
-    k = e->ahead[e->ahead_from];
-    e->ahead_from = (e->ahead_from + 1) % AHEAD;
-    --e->ahead_count;
-    return true;
+    return g_editor && g_editor->ahead.take(k);
 }
 
 namespace {
@@ -139,9 +132,9 @@ bool poll_interrupt(void*) {
     while (input::try_read(k)) {
         if (k.sym == input::Sym::None && k.ctrl() && k.cp == 'c') {
             hit = true;
-            if (e) e->ahead_count = 0;
-        } else if (e && !hit && e->ahead_count < AHEAD) {
-            e->ahead[(e->ahead_from + e->ahead_count++) % AHEAD] = k;
+            if (e) e->ahead.clear();
+        } else if (e && !hit) {
+            e->ahead.put(k);
         }
     }
     return hit;
@@ -576,7 +569,7 @@ void talk(Shell& shell) {
         if (!tab) e->want_list = false;
         if (edited) {
             if (k.sym != input::Sym::Up && k.sym != input::Sym::Down && l.encode(e->text, sizeof(e->text)) && e->history_back && !same_text(e->text, recall(*e, e->history_back))) e->history_back = 0;
-            if (!e->ahead_count && !input::pending()) redraw(*sh, w, *e, m.cols);
+            if (!e->ahead.any() && !input::pending()) redraw(*sh, w, *e, m.cols);
         }
     }
 }

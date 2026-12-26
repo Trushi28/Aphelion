@@ -10,6 +10,7 @@ pub mod file;
 pub mod handle;
 mod heap;
 pub mod io;
+pub mod pane;
 #[cfg(not(test))]
 mod memory;
 pub mod process;

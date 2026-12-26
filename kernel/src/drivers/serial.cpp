@@ -25,6 +25,7 @@ static bool g_rx_irq = false;
 static u64 g_rx_bytes = 0;
 static u64 g_tx_drops = 0;
 static u64 g_between = 0;
+static bool g_only_noted = false;
 static volatile bool g_tx_stuck = false;
 static u8 g_tx_status = 0;
 static u32 g_tx_burst = 1;
@@ -128,8 +129,9 @@ struct TxGuard {
 };
 
 static void putc_raw(char c) {
-    if (c == '\n') __atomic_add_fetch(&g_between, 1ull, __ATOMIC_RELAXED);
     klog::put(c);
+    if (g_only_noted) return;
+    if (c == '\n') __atomic_add_fetch(&g_between, 1ull, __ATOMIC_RELAXED);
     if (g_writing && g_late_head - g_late_tail < LATE) g_late[g_late_head++ % LATE] = c;
     else emit(c);
 }
@@ -234,6 +236,7 @@ void console_write(const char* s, u32 n) {
 }
 
 bool selftest() {
+    constexpr u32 LOOK_BACK = 512;
     constexpr char LINE[] = "[serial] this line waited for its turn\n";
     if (!g_present) return true;
     enter_writing();
@@ -248,13 +251,21 @@ bool selftest() {
         held = g_late_head - from;
     }
     while (!leave_writing()) {}
-    return held >= sizeof(LINE) - 1;
+    constexpr char NOTE[] = "[serial] this line is only in the log";
+    note("%s\n", NOTE);
+    u64 at = klog::tail();
+    at = at > LOOK_BACK ? at - LOOK_BACK : 0;
+    char log[LOOK_BACK];
+    const u32 kept = klog::read(at, log, LOOK_BACK);
+    bool noted = false;
+    for (u32 i = 0; i + sizeof(NOTE) - 1 <= kept && !noted; ++i) noted = __builtin_memcmp(log + i, NOTE, sizeof(NOTE) - 1) == 0;
+    return held >= sizeof(LINE) - 1 && noted;
 }
 
 void enter_panic() {
     TxGuard guard;
     while (g_late_tail != g_late_head) emit(g_late[g_late_tail++ % LATE]);
-    g_writing = false;
+    g_writing = g_only_noted = false;
 }
 
 void write(const char* s) {
@@ -318,10 +329,7 @@ static void put_int(i64 v, u32 width = 0, bool zero = false) {
     else put_uint(static_cast<u64>(v), 10, false, width, zero);
 }
 
-void printf(const char* fmt, ...) {
-    TxGuard guard;
-    __builtin_va_list ap;
-    __builtin_va_start(ap, fmt);
+static void print_list(const char* fmt, __builtin_va_list ap) {
     for (const char* p = fmt; *p; ++p) {
         if (*p != '%') { putc_raw(*p); continue; }
         bool zero = false;
@@ -344,6 +352,23 @@ void printf(const char* fmt, ...) {
             default: putc_raw('%'); putc_raw(*p); break;
         }
     }
+}
+
+void printf(const char* fmt, ...) {
+    TxGuard guard;
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    print_list(fmt, ap);
+    __builtin_va_end(ap);
+}
+
+void note(const char* fmt, ...) {
+    TxGuard guard;
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    g_only_noted = true;
+    print_list(fmt, ap);
+    g_only_noted = false;
     __builtin_va_end(ap);
 }
 

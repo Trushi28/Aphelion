@@ -49,6 +49,7 @@ void flush();
 void set_cursor_color(u32 rgb);
 
 void enable_locking();
+void rest(bool on);
 void enter_panic();
 u32 pixel_at(u64 x, u64 y);
 bool selftest();

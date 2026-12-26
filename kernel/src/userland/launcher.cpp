@@ -1,5 +1,6 @@
 #include <cosmos/chorus.hpp>
 #include <cosmos/comet.hpp>
+#include <cosmos/panes.hpp>
 #include <cosmos/userland_apps.hpp>
 #include <cosmos/userland.hpp>
 #include <cosmos/lens_channel.hpp>
@@ -34,6 +35,10 @@ extern "C" const u8 apx_record_start[];
 extern "C" const u8 apx_record_end[];
 extern "C" const u8 apx_comet_start[];
 extern "C" const u8 apx_comet_end[];
+extern "C" const u8 apx_cornea_start[];
+extern "C" const u8 apx_cornea_end[];
+extern "C" const u8 apx_sextant_start[];
+extern "C" const u8 apx_sextant_end[];
 extern "C" const u8 apx_bring_start[];
 extern "C" const u8 apx_bring_end[];
 extern "C" const u8 apx_knock_start[];
@@ -122,6 +127,8 @@ const Entry ENTRIES[] = {
     { "hear", apx_hear_start, apx_hear_end },
     { "record", apx_record_start, apx_record_end },
     { "comet", apx_comet_start, apx_comet_end },
+    { "cornea", apx_cornea_start, apx_cornea_end },
+    { "sextant", apx_sextant_start, apx_sextant_end },
     { "bring", apx_bring_start, apx_bring_end },
     { "knock", apx_knock_start, apx_knock_end },
     { "offer", apx_offer_start, apx_offer_end },
@@ -386,9 +393,14 @@ bool install() {
         if (ok) {
             lens::Result<lens::Lens> dir = lens::open_at(session.domain(), root, DIRECTORY, lens::Rights::all());
             ok = dir.ok();
+            const u64 now = clock::now_ms();
             for (const Entry& e : ENTRIES) {
                 if (!ok) break;
                 ok = lens::put(session.domain(), dir.value(), e.name, lens::ConstBytes(e.begin, static_cast<usize>(e.end - e.begin))).ok();
+                lens::Result<lens::Lens> file = ok ? lens::open_at(session.domain(), dir.value(), e.name, lens::Right::Write) : lens::Result<lens::Lens>::fail(lens::Status::NotFound);
+                if (!file.ok()) continue;
+                (void)lens::set_time(session.domain(), file.value(), now);
+                (void)lens::close(session.domain(), file.value());
             }
         }
     }
@@ -527,6 +539,7 @@ Report run(const Request& request) {
 
     if (prepared) begin.sound = chorus::give(session.table());
     if (prepared && !request.alone) begin.comet = comet::give(session.table());
+    if (prepared && !request.alone) begin.panes = panes::give(session.table());
 
     Keys keys(session.domain(), request.terminal, ctx);
     if (prepared && keys.wanted()) {

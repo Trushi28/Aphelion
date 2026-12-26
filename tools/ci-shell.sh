@@ -294,6 +294,13 @@ if scenario == "nodisk":
     send(serial, "\x03")
     got = expect(serial, "\\^C|interrupt", "control-C interrupting a running command", wait=10, after=mark)
     expect(serial, PROMPT, "the prompt after an interrupted command", wait=10, after=got)
+    mark = len(transcript)
+    send(serial, "wait 1500\r")
+    time.sleep(0.5)
+    long = "say " + "0123456789" * 9
+    send(serial, long + "\rsay and the next\r")
+    got = expect(serial, "\r\n" + long[4:] + "\r\n.*\r\nand the next\r\n", "two lines typed ahead, one of them long, staying two lines", wait=20, after=mark)
+    expect(serial, PROMPT, "the prompt after typing two lines ahead", wait=10, after=got)
 
     for key in "age":
         send(monitor, "sendkey %s\n" % key)

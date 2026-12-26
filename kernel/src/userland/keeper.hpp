@@ -21,6 +21,8 @@ struct Keeper {
     bool (*greet)(Keeper& k);
     bool (*hear)(const char* text, u32 bytes);
     void (*forget)();
+    void (*turn)(Keeper& k) = nullptr;
+    u32 first_rest_ms = 1000;
 
     orbital::Mutex lock{};
     lens::Table* handles = nullptr;

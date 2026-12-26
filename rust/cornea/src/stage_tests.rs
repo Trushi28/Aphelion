@@ -1,0 +1,584 @@
+use super::*;
+use canvas::{LETTERS, Letters};
+use std::collections::BTreeMap;
+
+const W: i32 = 960;
+const H: i32 = 600;
+
+fn colour(id: Id, at: usize) -> u32 {
+    solid((id.wrapping_mul(0x2F6B1D) & 0x7F7F7F) ^ (at as u32 / 7 % 32))
+}
+
+#[derive(Default)]
+struct Program {
+    size: (i32, i32),
+    seat: Seat,
+    asked: Option<(i32, i32)>,
+    lazy: bool,
+    told: Vec<Tell>,
+    turn: u32,
+}
+
+struct Room {
+    stage: Stage<'static>,
+    pixels: Vec<u32>,
+    programs: BTreeMap<Id, Program>,
+    at: u64,
+    drawn: i64,
+}
+
+impl Room {
+    fn new() -> Room {
+        let writer = Writer::new(Letters::open(LETTERS).unwrap());
+        Room { stage: Stage::new(W, H, 100, writer), pixels: vec![0; (W * H) as usize], programs: BTreeMap::new(), at: 1_000 * MS, drawn: 0 }
+    }
+
+    fn answer(&mut self, id: Id) {
+        let Some(p) = self.programs.get_mut(&id) else { return };
+        let Some((w, h)) = p.asked.take() else { return };
+        p.size = (w, h);
+        p.turn += 1;
+        let turn = p.turn;
+        self.stage.say(id, Say::Sheet { w: w as u16, h: h as u16 }, &mut |_, _| unreachable!());
+        self.stage.say(id, Say::Done { turn, areas: vec![] }, &mut |at, row| row.iter_mut().enumerate().for_each(|(i, p)| *p = colour(id, at + i)));
+    }
+
+    fn hear(&mut self) {
+        while !self.stage.out.is_empty() {
+            for o in core::mem::take(&mut self.stage.out) {
+                match o {
+                    Out::Drop(id) => drop(self.programs.remove(&id)),
+                    Out::Tell(id, t) => {
+                        let p = self.programs.get_mut(&id).expect("a closed program was told something");
+                        match &t {
+                            Tell::Open { w, h, seat, .. } => (p.asked, p.seat) = (Some((*w as i32, *h as i32)), *seat),
+                            Tell::Size { w, h, .. } => p.asked = Some((*w as i32, *h as i32)),
+                            Tell::Seat(seat) => p.seat = *seat,
+                            _ => {}
+                        }
+                        p.told.push(t);
+                        if !p.lazy {
+                            self.answer(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn open(&mut self, w: u16, h: u16, title: &str) -> Id {
+        self.open_at(w, h, title, [0; 16], false)
+    }
+
+    fn open_at(&mut self, w: u16, h: u16, title: &str, seat: Seat, lazy: bool) -> Id {
+        let id = self.stage.open(&Ask { w, h, title: title.into(), name: "test".into(), seat }).unwrap();
+        self.programs.insert(id, Program { lazy, ..Program::default() });
+        self.hear();
+        id
+    }
+
+    fn quit(&mut self, id: Id) {
+        self.programs.remove(&id);
+        self.stage.gone(id);
+        self.hear();
+    }
+
+    fn wait(&mut self, ms: u64) {
+        let end = self.at + ms * MS;
+        while self.at < end {
+            self.at = (self.at + 16 * MS).min(end);
+            self.stage.step(self.at);
+            self.stage.beat();
+            self.hear();
+            self.draw();
+        }
+    }
+
+    fn draw(&mut self) {
+        self.drawn += self.stage.draw(&mut self.pixels).iter().map(|a| a.pixels()).sum::<i64>();
+    }
+
+    fn sense(&mut self, kind: Kind, code: u16, a: i32, b: i32) {
+        self.at += 2 * MS;
+        self.stage.step(self.at);
+        self.stage.feel(&Sense { at_ns: self.at, kind, source: 1, code, a, b, extra: 0, tool: 2, held: self.stage.held });
+        self.hear();
+    }
+
+    fn to(&mut self, x: i32, y: i32) {
+        let part = |v: i32, most: i32| (v * 65536 + 32768) / most;
+        self.sense(Kind::Place, 0, part(x, W), part(y, H));
+        assert_eq!(self.stage.spot(), (x, y));
+    }
+
+    fn click(&mut self) {
+        self.sense(Kind::Button, 1, 1, 0);
+        self.sense(Kind::Button, 1, 0, 0);
+    }
+
+    fn drag(&mut self, from: (i32, i32), to: (i32, i32)) {
+        self.to(from.0, from.1);
+        self.sense(Kind::Button, 1, 1, 0);
+        for i in 1..=8 {
+            self.to(from.0 + (to.0 - from.0) * i / 8, from.1 + (to.1 - from.1) * i / 8);
+            self.draw();
+        }
+        self.sense(Kind::Button, 1, 0, 0);
+    }
+
+    fn key(&mut self, code: u16, down: bool, held: u8) {
+        self.stage.held = held;
+        self.sense(Kind::Key, code, down as i32, 0);
+    }
+
+    fn body(&self, id: Id) -> Area {
+        self.stage.windows[self.stage.find(id).unwrap()].body
+    }
+
+    fn at(&self, x: i32, y: i32) -> u32 {
+        self.pixels[(y * W + x) as usize]
+    }
+
+    fn told(&mut self, id: Id) -> Vec<Tell> {
+        core::mem::take(&mut self.programs.get_mut(&id).unwrap().told)
+    }
+
+    fn check_whole(&mut self, what: &str) {
+        self.draw();
+        let was = self.pixels.clone();
+        self.stage.damage.add(self.stage.screen);
+        self.draw();
+        if let Some(i) = (0..was.len()).find(|&i| was[i] != self.pixels[i]) {
+            self.save("wrong-now");
+            self.pixels = was;
+            self.save("wrong-was");
+            panic!("{what}: a pixel at {},{} was left behind", i as i32 % W, i as i32 / W);
+        }
+    }
+
+    fn save(&self, name: &str) {
+        let Ok(folder) = std::env::var("CORNEA_PICTURES") else { return };
+        let mut b = format!("P6\n{W} {H}\n255\n").into_bytes();
+        self.pixels.iter().for_each(|c| b.extend_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
+        std::fs::write(format!("{folder}/{name}.ppm"), b).unwrap();
+    }
+}
+
+#[test]
+fn a_window_shows_exactly_the_pixels_of_its_program() {
+    let mut r = Room::new();
+    let id = r.open(300, 200, "Colours");
+    r.wait(300);
+    let (b, r_) = (r.body(id), 13);
+    assert_eq!((b.w, b.h), (300, 200));
+    for y in 0..b.h {
+        for x in 0..b.w {
+            let near = (x < r_ || x >= b.w - r_) && y >= b.h - r_;
+            let edge = x == 0 || x == b.w - 1 || y == b.h - 1;
+            if !near && !edge && !r.stage.pointed.holds(b.x + x, b.y + y) {
+                assert_eq!(r.at(b.x + x, b.y + y), colour(id, (y * 300 + x) as usize), "{x},{y}");
+            }
+        }
+    }
+    let sky = look::sky(W, H);
+    let outer = r.stage.outer(r.stage.frame(0));
+    for (i, (&now, &sky)) in r.pixels.iter().zip(&sky.pixels).enumerate() {
+        let (x, y) = (i as i32 % W, i as i32 / W);
+        assert!(outer.holds(x, y) || now == sky, "{x},{y} is not the sky");
+    }
+    r.save("one");
+}
+
+#[test]
+fn a_dragged_window_follows_the_pointer_and_leaves_nothing_behind() {
+    let mut r = Room::new();
+    let (a, b) = (r.open(300, 200, "Below"), r.open(260, 160, "Above"));
+    r.wait(300);
+    let was = r.body(b);
+    r.drag((was.x + 60, was.y - 20), (was.x + 160, was.y + 60));
+    r.wait(50);
+    assert_eq!(r.body(b), was.moved(100, 80));
+    r.check_whole("after a drag");
+    let below = r.body(a);
+    r.to(below.x + 5, below.y + 5);
+    r.click();
+    assert_eq!(r.stage.front, Some(a));
+    let told = r.told(a);
+    assert!(told.contains(&Tell::Point { how: Point::Down, button: 1, held: 0, clicks: 1, x: 5, y: 5 }) && told.contains(&Tell::Front(true)));
+    assert!(r.told(b).contains(&Tell::Front(false)));
+    r.check_whole("after a click");
+    r.save("two");
+}
+
+#[test]
+fn dragging_to_the_edges_fills_the_screen_or_half_of_it() {
+    let mut r = Room::new();
+    let id = r.open(300, 200, "Snap");
+    r.wait(300);
+    let free = r.body(id);
+    let hold = (free.x + 60, free.y - 20);
+    for (to, want) in [((480, 0), Area::new(0, 38, W, H - 38)), ((0, 300), Area::new(8, 46, 468, 546)), ((W - 1, 300), Area::new(484, 46, 468, 546))] {
+        let b = r.body(id);
+        let from = if b == free { hold } else { (b.x + 60, b.y - 20) };
+        r.drag(from, to);
+        r.wait(100);
+        r.check_whole("while filling");
+        r.wait(300);
+        assert_eq!(r.body(id), want);
+        assert_eq!(r.programs[&id].size, (want.w, want.h));
+        r.check_whole("after filling");
+    }
+    r.key(code::LEFT_STAR, true, 0);
+    r.key(code::DOWN, true, 0);
+    r.key(code::DOWN, false, 0);
+    r.key(code::LEFT_STAR, false, 0);
+    r.wait(300);
+    assert_eq!((r.body(id).w, r.body(id).h), (300, 200));
+    let b = r.body(id);
+    r.to(b.x + 40, b.y - 20);
+    r.click();
+    r.click();
+    r.wait(300);
+    assert_eq!(r.body(id), Area::new(0, 38, W, H - 38));
+}
+
+#[test]
+fn edges_and_corners_size_a_window_within_its_limits() {
+    let mut r = Room::new();
+    let id = r.open(300, 200, "Sizes");
+    r.wait(300);
+    let b = r.body(id);
+    r.drag((b.right() + 2, b.bottom() + 2), (b.right() + 52, b.bottom() + 32));
+    r.wait(50);
+    assert_eq!(r.body(id), Area::new(b.x, b.y, 350, 230));
+    r.drag((b.x - 3, b.y + 100), (b.x + 600, b.y + 100));
+    r.wait(50);
+    assert_eq!(r.body(id), Area::new(b.x + 350 - 140, b.y, 140, 230));
+    assert_eq!(r.programs[&id].size, (140, 230));
+    r.stage.say(id, Say::Limits { least: (200, 100), most: (200, 100) }, &mut |_, _| {});
+    assert!(!matches!(r.stage.hit(b.x + 210 - 3, b.y + 100), Some((_, Part::Edge(_)))));
+    r.check_whole("after sizing");
+}
+
+#[test]
+fn a_slow_program_is_told_one_size_at_a_time_and_the_last_one_at_the_end() {
+    let mut r = Room::new();
+    let id = r.open(300, 200, "Slow");
+    r.wait(300);
+    r.programs.get_mut(&id).unwrap().lazy = true;
+    r.told(id);
+    let b = r.body(id);
+    r.drag((b.right() + 2, b.y + 50), (b.right() + 90, b.y + 50));
+    let sizes = |t: &[Tell]| t.iter().filter(|t| matches!(t, Tell::Size { .. })).count();
+    assert_eq!(sizes(&r.told(id)), 1);
+    r.check_whole("while the program is behind");
+    r.answer(id);
+    r.hear();
+    assert_eq!(sizes(&r.told(id)), 1);
+    r.answer(id);
+    r.hear();
+    assert_eq!(r.programs[&id].size.0, 388);
+    assert_eq!(sizes(&r.told(id)), 0);
+}
+
+#[test]
+fn keys_go_to_the_front_window_and_always_come_up_again() {
+    let mut r = Room::new();
+    let (a, b) = (r.open(200, 100, "A"), r.open(200, 100, "B"));
+    r.wait(300);
+    r.key(0x04, true, 0);
+    r.key(code::LEFT_ALT, true, HELD_ALT);
+    r.key(code::TAB, true, HELD_ALT);
+    r.wait(40);
+    r.check_whole("with the list of windows");
+    r.save("switch");
+    assert_eq!(r.stage.front, Some(b));
+    r.key(code::LEFT_ALT, false, 0);
+    assert_eq!(r.stage.front, Some(a));
+    r.key(0x04, false, 0);
+    r.key(0x05, true, 0);
+    r.key(0x05, false, 0);
+    let keys = |t: Vec<Tell>| -> Vec<(u16, How)> { t.into_iter().filter_map(|t| if let Tell::Key(k) = t { Some((k.code, k.how)) } else { None }).collect() };
+    let first = keys(r.told(b));
+    assert_eq!(first.iter().filter(|k| k.0 == 0x04).copied().collect::<Vec<_>>(), [(0x04, How::Down), (0x04, How::Up)]);
+    assert!(first.iter().all(|k| k.0 != code::TAB));
+    assert_eq!(keys(r.told(a)), [(0x05, How::Down), (0x05, How::Up)]);
+    r.wait(100);
+    r.check_whole("after the list of windows");
+}
+
+#[test]
+fn closing_asks_first_and_insists_later() {
+    let mut r = Room::new();
+    let id = r.open(300, 200, "Stubborn");
+    r.wait(300);
+    let k = r.stage.knob_area(r.stage.frame(0), Knob::Close);
+    r.to(k.x + 5, k.y + 5);
+    r.wait(20);
+    r.save("knob");
+    r.click();
+    assert!(r.told(id).contains(&Tell::Close));
+    r.click();
+    assert!(!r.told(id).contains(&Tell::Close) && r.programs.contains_key(&id));
+    r.wait(1200);
+    r.click();
+    assert!(!r.programs.contains_key(&id));
+    r.wait(300);
+    assert!(r.stage.is_empty());
+    r.check_whole("after closing");
+}
+
+#[test]
+fn windows_come_back_to_their_places_after_cornea_starts_again() {
+    let mut r = Room::new();
+    let ids: Vec<Id> = (0..4).map(|i| r.open(200 + 20 * i, 150, "Back")).collect();
+    r.wait(300);
+    let b = r.body(ids[1]);
+    r.drag((b.x + 40, b.y - 20), (b.x - 100, b.y + 60));
+    let b = r.body(ids[2]);
+    r.drag((b.x + 40, b.y - 20), (0, 200));
+    r.wait(400);
+    let order: Vec<Id> = r.stage.windows.iter().map(|w| w.id).collect();
+    let before: Vec<Area> = order.iter().map(|&id| r.body(id)).collect();
+    let front = r.stage.front.unwrap();
+    for turned in 0..ids.len() {
+        let mut again = Room::new();
+        let mut map = BTreeMap::new();
+        for id in ids.iter().cycle().skip(turned).take(ids.len()) {
+            map.insert(*id, again.open_at(9, 9, "Back", r.programs[id].seat, false));
+            again.wait(20);
+        }
+        again.wait(400);
+        assert_eq!(again.stage.windows.iter().map(|w| w.id).collect::<Vec<_>>(), order.iter().map(|id| map[id]).collect::<Vec<_>>());
+        assert_eq!(order.iter().map(|id| again.body(map[id])).collect::<Vec<_>>(), before);
+        assert_eq!(again.stage.front, Some(map[&front]));
+        let new = again.open(200, 100, "New");
+        again.wait(400);
+        assert_eq!(again.stage.windows.last().map(|w| w.id), Some(new));
+        assert!(again.stage.windows.iter().rev().skip(1).all(|w| w.turn < again.stage.windows.last().unwrap().turn));
+    }
+}
+
+#[test]
+fn made_up_seats_do_not_upset_the_order() {
+    let mut r = Room::new();
+    let first = r.open(200, 100, "First");
+    r.wait(50);
+    let own = r.programs[&first].seat;
+    for _ in 0..3000 {
+        let mut seat = own;
+        seat[12..16].copy_from_slice(&(r.stage.turn + (1 << 20)).to_le_bytes());
+        let id = r.open_at(200, 100, "Forged", seat, true);
+        r.quit(id);
+    }
+    assert!(r.stage.turn > 1 << 31);
+    let (a, b) = (r.open(200, 100, "A"), r.open(200, 100, "B"));
+    r.wait(400);
+    assert_eq!(r.stage.windows.iter().map(|w| w.id).collect::<Vec<_>>(), [first, a, b]);
+    assert!(r.stage.windows.is_sorted_by_key(|w| w.turn) && r.stage.turn < 1 << 31);
+}
+
+#[test]
+fn a_window_that_leaves_the_list_of_windows_makes_room_for_the_next() {
+    let mut r = Room::new();
+    let ids: Vec<Id> = (0..3).map(|_| r.open(200, 100, "Listed")).collect();
+    r.wait(300);
+    r.stage.turn_to(-1);
+    assert_eq!(r.stage.switch.as_ref().map(|s| s.list[s.at]), Some(ids[0]));
+    r.quit(ids[0]);
+    r.stage.end_switch(true);
+    r.wait(300);
+    assert_eq!(r.stage.front, Some(ids[1]));
+}
+
+#[test]
+fn a_window_that_is_leaving_says_nothing_more() {
+    let mut r = Room::new();
+    let id = r.open(300, 200, "Leaving");
+    r.wait(300);
+    r.quit(id);
+    r.wait(30);
+    assert!(r.stage.windows[0].leaving);
+    let mut asked = 0;
+    r.stage.say(id, Say::Title("Back".into()), &mut |_, _| ());
+    r.stage.say(id, Say::Done { turn: 9, areas: vec![] }, &mut |_, _| asked += 1);
+    assert_eq!((asked, r.stage.windows[0].title.as_str()), (0, "Leaving"));
+    assert!(r.stage.out.is_empty());
+}
+
+#[test]
+fn limits_that_contradict_each_other_leave_a_window_that_can_be_used() {
+    let mut r = Room::new();
+    let id = r.open(400, 300, "Odd");
+    r.wait(300);
+    let f = r.stage.frame(0);
+    assert!(r.stage.part(0, f.right() + 2, f.y + 150).is_some());
+    r.stage.say(id, Say::Limits { least: (500, 350), most: (200, 100) }, &mut |_, _| ());
+    assert!(r.stage.part(0, f.right() + 2, f.y + 150).is_none(), "a window that can have only one size has no edge to pull");
+    r.wait(400);
+    r.check_whole("after contradicting limits");
+}
+
+#[test]
+fn a_new_window_comes_to_the_front_although_others_were_used_meanwhile() {
+    let mut r = Room::new();
+    let (a, b) = (r.open(300, 200, "A"), r.open(300, 200, "B"));
+    r.wait(300);
+    let slow = r.open_at(300, 200, "Slow", [0; 16], true);
+    r.wait(100);
+    r.stage.bring(a);
+    r.stage.bring(b);
+    assert_eq!(r.stage.front, Some(b));
+    r.answer(slow);
+    r.wait(400);
+    assert_eq!(r.stage.front, Some(slow));
+    assert_eq!(r.stage.windows.last().map(|w| w.id), Some(slow));
+    r.check_whole("after a slow program");
+}
+
+#[test]
+fn there_is_an_end_to_windows() {
+    let mut r = Room::new();
+    let ids: Vec<Id> = (0..MOST_WINDOWS).map(|_| r.open_at(100, 100, "Many", [0; 16], true)).collect();
+    let ask = Ask { w: 9, h: 9, title: "One more".into(), name: "test".into(), seat: [0; 16] };
+    assert_eq!(r.stage.open(&ask), None);
+    r.quit(ids[0]);
+    assert!(r.stage.open(&ask).is_some());
+}
+
+#[test]
+fn time_does_not_go_back() {
+    let mut r = Room::new();
+    r.open(400, 300, "Timely");
+    r.wait(100);
+    r.stage.step(r.at - 90 * MS);
+    assert_eq!(r.stage.now, r.at);
+    r.wait(300);
+    r.check_whole("after a step back");
+}
+
+#[test]
+fn a_wheel_turn_arrives_whole_and_smoothly() {
+    let mut r = Room::new();
+    let id = r.open(300, 200, "Roll");
+    r.wait(300);
+    let b = r.body(id);
+    r.to(b.x + 50, b.y + 50);
+    r.told(id);
+    r.sense(Kind::Wheel, 0, -240, 0);
+    r.wait(400);
+    let rolls: Vec<i16> = r.told(id).iter().filter_map(|t| if let Tell::Roll { y, .. } = t { Some(*y) } else { None }).collect();
+    assert_eq!(rolls.iter().map(|&y| y as i32).sum::<i32>(), 120);
+    assert!(rolls.len() >= 4 && !r.stage.moving());
+}
+
+#[test]
+fn another_scale_keeps_every_window_reachable() {
+    let mut r = Room::new();
+    let id = r.open(300, 200, "Scale");
+    r.wait(300);
+    r.key(code::LEFT_STAR, true, 0);
+    for _ in 0..8 {
+        r.key(code::PLUS, true, 0);
+        r.key(code::PLUS, false, 0);
+        r.wait(20);
+        r.check_whole("at another scale");
+    }
+    assert_eq!(r.stage.look.scale, 250);
+    r.save("large");
+    assert!(r.stage.frame(0).meets(r.stage.screen) && r.programs[&id].size.0 >= 700);
+    r.key(code::ZERO, true, 0);
+    assert_eq!(r.stage.look.scale, 100);
+    r.wait(50);
+    r.check_whole("back at the first scale");
+}
+
+#[test]
+fn whatever_happens_the_screen_equals_one_drawn_afresh() {
+    let hands: Vec<_> = (1..=6).map(|seed| std::thread::spawn(move || random_use(0x5EED_1234_5678_9ABDu64.wrapping_mul(seed)))).collect();
+    hands.into_iter().for_each(|h| h.join().unwrap());
+}
+
+fn random_use(seed: u64) {
+    let mut s = seed;
+    let mut roll = |below: i32| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        ((s >> 8) % below as u64) as i32
+    };
+    for round in 0..4 {
+        let mut r = Room::new();
+        for step in 0..200 {
+            let ids: Vec<Id> = r.programs.keys().copied().collect();
+            let some = ids.get(roll(ids.len().max(1) as i32) as usize).copied();
+            match roll(26) {
+                0..=1 if ids.len() < 7 => drop(r.open_at(roll(700) as u16 + 1, roll(500) as u16 + 1, "Any window", [roll(3) as u8; 16], roll(4) == 0)),
+                2 if roll(3) == 0 => some.into_iter().for_each(|id| r.quit(id)),
+                3..=9 => r.to(roll(W), roll(H)),
+                10..=12 => r.sense(Kind::Button, 1 + roll(3) as u16, 1, 0),
+                13..=15 => r.sense(Kind::Button, 1 + roll(3) as u16, 0, 0),
+                16 => {
+                    if let Some(id) = some {
+                        let b = r.body(id);
+                        if b.x > 0 && b.y > 30 && b.x + 50 < W && b.y < H {
+                            r.drag((b.x + 40, b.y - 15), (roll(W), roll(H)));
+                        }
+                    }
+                }
+                17 => r.sense(Kind::Wheel, 0, (roll(5) - 2) * 120, (roll(3) - 1) * 120),
+                18..=20 => {
+                    let codes = [code::TAB, code::LEFT, code::RIGHT, code::UP, code::DOWN, code::F4, code::W, code::PLUS, code::MINUS, code::ZERO, code::ESCAPE, 0x04, code::LEFT_ALT, code::LEFT_STAR];
+                    let c = codes[roll(codes.len() as i32) as usize];
+                    r.key(c, roll(2) == 0, roll(8) as u8);
+                }
+                21 => some.into_iter().for_each(|id| r.answer(id)),
+                22 => {
+                    if let Some(id) = some {
+                        let (w, h) = r.programs[&id].size;
+                        let a = Area::new(roll(w.max(1)), roll(h.max(1)), roll(200), roll(100));
+                        r.stage.say(id, Say::Done { turn: 1, areas: vec![a] }, &mut |_, row| row.fill(solid(step * 77)));
+                        r.stage.say(id, Say::Title(format!("Title {step}")), &mut |_, _| {});
+                        r.stage.say(id, Say::Shape([Shape::Hand, Shape::Text, Shape::None][roll(3) as usize]), &mut |_, _| {});
+                    }
+                }
+                23 => r.sense(Kind::Lost, 0, 0, 0),
+                _ => r.wait(roll(120) as u64),
+            }
+            r.hear();
+            r.draw();
+            if step % 8 == 0 {
+                r.check_whole(&format!("seed {seed:x} round {round} step {step}"));
+            }
+        }
+        let mut down = BTreeMap::new();
+        r.sense(Kind::Lost, 0, 0, 0);
+        for (id, p) in &r.programs {
+            let mut inside = false;
+            for t in &p.told {
+                match t {
+                    Tell::Key(k) if k.how == How::Down => assert!(down.insert((*id, k.code), ()).is_none() || k.code == 0, "a key went down twice"),
+                    Tell::Key(k) if k.how == How::Up => assert!(down.remove(&(*id, k.code)).is_some(), "a key came up that was not down"),
+                    Tell::Point { how: Point::In, .. } => assert!(!core::mem::replace(&mut inside, true)),
+                    Tell::Point { how: Point::Out, .. } => assert!(core::mem::replace(&mut inside, false)),
+                    Tell::Point { .. } => assert!(inside, "the pointer moved in a window it never entered"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(down.is_empty(), "{down:?}");
+    }
+}
+
+#[test]
+fn a_new_window_comes_to_the_front_even_when_its_program_is_slow() {
+    let mut r = Room::new();
+    let (a, b) = (r.open_at(200, 100, "A", [0; 16], true), r.open_at(200, 100, "B", [0; 16], true));
+    r.answer(a);
+    r.wait(50);
+    assert_eq!(r.stage.front, Some(a));
+    r.answer(b);
+    r.wait(50);
+    assert_eq!(r.stage.front, Some(b));
+    assert_eq!(r.stage.windows.last().map(|w| w.id), Some(b));
+}

@@ -121,6 +121,7 @@ public:
     bool alt_down() const { return lalt_ || ralt_; }
     bool caps_on() const { return caps_; }
     bool num_on() const { return num_; }
+    u8 mods() const { return current_mods(); }
 
 private:
     u8 current_mods() const {

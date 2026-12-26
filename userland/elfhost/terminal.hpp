@@ -113,8 +113,8 @@ inline void hold_on(u32 pid, u64 most) {
     if (until) (void)__atomic_compare_exchange_n(&g_shared->held_until, &until, os::clock_ns() + most, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 
-inline void settled(u32 pid) {
-    if (present() && __atomic_load_n(&g_shared->held_for, __ATOMIC_RELAXED) == pid) __atomic_store_n(&g_shared->held_until, u64{ 0 }, __ATOMIC_RELEASE);
+inline bool settled(u32 pid) {
+    return present() && __atomic_load_n(&g_shared->held_for, __ATOMIC_RELAXED) == pid && __atomic_exchange_n(&g_shared->held_until, u64{ 0 }, __ATOMIC_ACQ_REL) != 0;
 }
 
 inline void let_settle(u32 pid) {
@@ -340,7 +340,7 @@ inline bool ready(Thread& t) {
 }
 
 inline i64 read(Thread& t, File& f, u64 to, u64 bytes) {
-    settled(t.process->pid);
+    (void)settled(t.process->pid);
     if (bytes == 0) return 0;
     if (!present()) return EIO;
     const u32 room = static_cast<u32>(mem::reach(to, least(bytes, static_cast<u64>(ttyline::Line::ROOM)), PROT_WRITE));

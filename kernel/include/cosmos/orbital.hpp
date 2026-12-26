@@ -89,6 +89,7 @@ struct Stats {
     u64 boosts;
     u64 preemptions;
     u64 idle_wakeups;
+    u64 early_beats;
     u64 steals;
     u64 ipis_sent;
     u64 spawned;

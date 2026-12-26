@@ -493,6 +493,42 @@ int cmd_keys(Shell&, Io& io, u32, char**) {
     }
 }
 
+int cmd_feel(Shell&, Io& io, u32, char**) {
+    using senseabi::Kind;
+    if (!input::take_senses()) { print_error(io, "somebody else is feeling already"); return 1; }
+    Writer& w = io.out;
+    w.rgb(palette::MIST);
+    w.str("  move, click, scroll and press keys; Escape leaves\n");
+    w.reset();
+    w.flush();
+    static constexpr const char* NAMES[] = {"", "key", "media", "button", "move", "place", "wheel", "finger", "fingers", "lost"};
+    const auto number = [&w](i32 v) {
+        w.put(' ');
+        if (v < 0) w.put('-');
+        w.num(v < 0 ? static_cast<u64>(-static_cast<i64>(v)) : static_cast<u64>(v));
+    };
+    for (bool over = false; !over;) {
+        senseabi::Sense s;
+        if (!input::sense_for(s, 1000)) continue;
+        w.str("  ");
+        w.rgb(palette::ICE);
+        w.str(NAMES[static_cast<u32>(s.kind)]);
+        w.reset();
+        w.str(" from ");
+        w.num(s.source);
+        w.str(":");
+        number(s.code);
+        number(s.a);
+        number(s.b);
+        w.put('\n');
+        if (!input::senses_waiting()) w.flush();
+        over = s.kind == Kind::Key && s.a != senseabi::UP && s.extra == static_cast<u16>(input::Sym::Escape);
+    }
+    input::leave_senses();
+    w.flush();
+    return 0;
+}
+
 int cmd_wait(Shell& sh, Io& io, u32 argc, char** argv) {
     if (argc != 2) { print_error(io, "usage: wait milliseconds"); return 2; }
     u64 ms;
@@ -1140,6 +1176,7 @@ constexpr Command COMMANDS[] = {
     {"log", "log [bytes]", "tail of the kernel log", &cmd_log},
     {"console", "console", "the console lens this shell holds: rights and readiness", &cmd_console},
     {"keys", "keys", "show decoded key events, Esc leaves", &cmd_keys},
+    {"feel", "feel", "show what keyboards, mice and touchpads report, Esc leaves", &cmd_feel},
     {"wait", "wait milliseconds", "pause", &cmd_wait},
     {"watch", "watch { commands }  every: SECONDS", "run a block again and again on a screen of its own, until a key is pressed", &cmd_watch, "every", 0, nullptr, "watch { orbit | order switches down: yes | first 10 } every: 1"},
     {"sky", "sky", "fly through the stars, until a key is pressed", &cmd_sky},

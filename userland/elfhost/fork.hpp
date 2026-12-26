@@ -366,7 +366,6 @@ inline i64 start(const Thread& t, Process& p, Job job, u32 pid, u32 parent, u64*
 inline i64 split(Thread& t, const CloneArgs& c) {
     if ((c.flags & ~FLAGS_KNOWN) || c.exit_signal > SIGNALS) return EINVAL;
     if (task::is_child(t)) return EAGAIN;
-    if (!(t.mask & task::KEY_SIGNALS)) tty::look(t);
     if (task::deliverable(t)) return RESTART_ALWAYS;
     Guard one(g_lock);
     u32 pid = 0;
@@ -387,7 +386,7 @@ inline i64 split(Thread& t, const CloneArgs& c) {
     t.record = before;
     t.fs = fs_before;
     if (e) {
-        tty::settled(pid);
+        (void)tty::settled(pid);
         return e;
     }
     tty::hold_on(pid, tty::SETTLE_NS);
@@ -421,7 +420,7 @@ inline i64 execute(Thread& t, i64 dirfd, u64 path_at, u64 argv, u64 env) {
     i64 e = fs::resolve_guest(*t.process, dirfd, path_at, &path);
     if (e) return e;
     fs::follow(&path);
-    tty::settled(t.process->pid);
+    (void)tty::settled(t.process->pid);
     const char* called = reinterpret_cast<const char*>(path_at);
     if (dirfd != AT_FDCWD && called[0] != '/') called = nullptr;
     if (task::is_child(t)) {

@@ -1,3 +1,4 @@
+#include <cosmos/glass.hpp>
 #include <cosmos/hda.hpp>
 #include <cosmos/netcard.hpp>
 #include <cosmos/types.hpp>
@@ -37,6 +38,7 @@
 #include <cosmos/clock.hpp>
 #include <cosmos/civil.hpp>
 #include <cosmos/boot_tests.hpp>
+#include <cosmos/sextant.hpp>
 
 extern volatile u64 g_cpus_online;
 
@@ -447,6 +449,18 @@ static void demo_sound(void*) {
     else serial::printf("[selftest] sound: %s\n", hda::selftest() ? "ok" : "MISMATCH");
 }
 
+static void demo_glass(void*) {
+    serial::printf("[selftest] firmware window: %s\n", sextant::selftest() ? "ok" : "MISMATCH");
+    if (!glass::present() || !cornea::metrics().backbuffer) {
+        serial::writeln("[selftest] glass: skipped (there is no screen Cornea can draw on)");
+        return;
+    }
+    cornea::rest(true);
+    const bool ok = glass::selftest();
+    cornea::rest(false);
+    serial::printf("[selftest] glass: %s\n", ok ? "ok" : "MISMATCH");
+}
+
 static void demo_net(void*) {
     if (!netcard::card()) {
         serial::printf("[selftest] network card: skipped (%s)\n", netcard::status());
@@ -459,6 +473,7 @@ static void demo_net(void*) {
 
 void spawn_test_tasks() {
     orbital::spawn("net-test", &demo_net, nullptr);
+    orbital::spawn("glass-test", &demo_glass, nullptr);
     orbital::spawn("sound-test", &demo_sound, nullptr);
     orbital::spawn("alpha", &demo_cooperative, const_cast<char*>("alpha"));
     orbital::spawn("beta", &demo_cooperative_explicit_exit, const_cast<char*>("beta"));

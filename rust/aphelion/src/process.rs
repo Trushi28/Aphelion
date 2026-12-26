@@ -1,5 +1,6 @@
 use crate::channel::Channel;
 use crate::comet::Comet;
+use crate::pane::Panes;
 use crate::error::{Error, Result, check};
 use crate::file::{File, Folder};
 use crate::handle::{Handle, Ready, Rights};
@@ -32,6 +33,7 @@ pub struct Launch<'a> {
     errors: Option<Out>,
     sound: Option<&'a Speaker>,
     comet: Option<&'a Comet>,
+    panes: Option<&'a Panes>,
 }
 
 #[derive(Debug)]
@@ -73,7 +75,7 @@ fn text_object(text: &[u8]) -> Result<Handle> {
 
 impl<'a> Launch<'a> {
     pub fn new(program: &'a File, name: &'a str) -> Launch<'a> {
-        Launch { program, host: None, args: Vec::from([name]), environment: Vec::new(), work: None, home: None, input: None, out: Out::Log, errors: None, sound: None, comet: None }
+        Launch { program, host: None, args: Vec::from([name]), environment: Vec::new(), work: None, home: None, input: None, out: Out::Log, errors: None, sound: None, comet: None, panes: None }
     }
 
     pub fn arg(mut self, text: &'a str) -> Self {
@@ -111,6 +113,11 @@ impl<'a> Launch<'a> {
         self
     }
 
+    pub fn panes(mut self, panes: &'a Panes) -> Self {
+        self.panes = Some(panes);
+        self
+    }
+
     pub fn comet(mut self, comet: &'a Comet) -> Self {
         self.comet = Some(comet);
         self
@@ -138,6 +145,7 @@ impl<'a> Launch<'a> {
         slot[start::INPUT] = self.input.map(|s| s.0);
         slot[start::SOUND] = self.sound.map(Speaker::share).transpose()?;
         slot[start::COMET] = self.comet.map(Comet::share).transpose()?;
+        slot[start::PANES] = self.panes.map(Panes::share).transpose()?;
         slot[start::OUTPUT] = place(self.out, FLAG_NULL_OUTPUT, &mut flags);
         slot[start::ERRORS_SLOT] = self.errors.and_then(|e| place(e, FLAG_NULL_ERRORS, &mut flags));
         let present = slot.iter().enumerate().fold(0, |mask, (i, h)| mask | (h.is_some() as u32) << i);

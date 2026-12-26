@@ -39,6 +39,11 @@
 #include <cosmos/netcard.hpp>
 #include <cosmos/chorus.hpp>
 #include <cosmos/comet.hpp>
+#include <cosmos/glass.hpp>
+#include <cosmos/screencard.hpp>
+#include <cosmos/sextant.hpp>
+#include <cosmos/touch.hpp>
+#include <cosmos/panes.hpp>
 #include <cosmos/clock.hpp>
 #include <cosmos/nsclock.hpp>
 #include <cosmos/civil.hpp>
@@ -240,6 +245,8 @@ struct BootState {
     bool usb_mode;
 };
 
+static fb::Info g_screen{};
+
 static void boot_framebuffer(BootState& s) {
     if (!fb_request.response || fb_request.response->framebuffer_count < 1)
         panic_no_framebuffer();
@@ -254,6 +261,7 @@ static void boot_framebuffer(BootState& s) {
     info.green_shift = lfb->green_mask_shift;
     info.blue_shift = lfb->blue_mask_shift;
     s.console_started = fb::init(info);
+    g_screen = info;
     if (!s.console_started)
         serial::writeln("[boot] the Cornea console could not start (the framebuffer is not 32 bits per pixel with an aligned pitch); continuing on serial only");
     fb::clear(0x0A0A14);
@@ -352,6 +360,7 @@ static void boot_heap() {
 
 static void boot_console_buffer(const BootState& s) {
     if (s.console_started) {
+        glass::init(g_screen, g_hhdm_offset);
         bool buffered = fb::enable_backbuffer();
         cornea::Metrics cm = cornea::metrics();
         serial::printf("[console] Cornea %lux%lu cells of %lux%lu px on a %lux%lu framebuffer, %s\n",
@@ -417,8 +426,8 @@ static void boot_input(BootState& s) {
     serial::printf("[selftest] input: %s\n", input_ok ? "ok" : "MISMATCH");
 
     s.kb_status = keyboard::init(idt::VEC_KEYBOARD);
-    serial::printf("[keyboard] i8042: %s, controller config %x\n", keyboard::status_name(s.kb_status),
-                    static_cast<unsigned>(keyboard::config_byte()));
+    serial::printf("[keyboard] i8042: %s, controller config %x, mouse: %s\n", keyboard::status_name(s.kb_status),
+                    static_cast<unsigned>(keyboard::config_byte()), keyboard::mouse_name());
     s.kb_irq = false;
     s.serial_irq = false;
     if (acpi::info().ioapic_found) {
@@ -428,6 +437,10 @@ static void boot_input(BootState& s) {
             acpi::Redirection kbd_irq = acpi::resolve_isa_irq(1);
             ioapic::set_redirection(kbd_irq.gsi, idt::VEC_KEYBOARD, apic::id(), false,
                                      kbd_irq.active_low, kbd_irq.level_triggered);
+            if (keyboard::has_mouse()) {
+                const acpi::Redirection mouse_irq = acpi::resolve_isa_irq(12);
+                ioapic::set_redirection(mouse_irq.gsi, idt::VEC_KEYBOARD, apic::id(), false, mouse_irq.active_low, mouse_irq.level_triggered);
+            }
             keyboard::set_irq_routed(true);
             s.kb_irq = true;
         }
@@ -463,6 +476,7 @@ static void boot_storage_drivers(const BootState& s) {
     if (!s.usb_mode) (void)start_usb(false);
     (void)hda::init(g_hhdm_offset);
     (void)netcard::init(g_hhdm_offset);
+    if (glass::present()) (void)screencard::find(g_hhdm_offset);
     nebula::register_builtin_realms();
     if (!lens::mint_boot_roots().ok()) serial::writeln("[lens] FATAL: could not mint the boot root lenses");
     if (!lens::mint_boot_console(lens::console_stream()).ok()) serial::writeln("[lens] FATAL: could not mint the console lens");
@@ -656,6 +670,9 @@ static void boot_start_shell(const BootState& s) {
     nebula::sys_set_facts(facts.storage, facts.suns);
     (void)userland::apps::install();
     if (!comet::spawn()) serial::writeln("[comet] out of memory");
+    if (!panes::spawn()) serial::writeln("[cornea] out of memory");
+    touch::init(g_hhdm_offset);
+    if (!sextant::spawn()) serial::writeln("[sextant] out of memory");
     if (!chorus::spawn()) serial::writeln("[chorus] out of memory");
     if (!moons::spawn()) serial::writeln("[moons] out of memory");
     const bool line = bootcfg::get().face == bootcfg::Face::Line;

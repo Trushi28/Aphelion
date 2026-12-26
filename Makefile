@@ -144,12 +144,12 @@ $(USER_DIR)/linuxpie.elf: tools/elf-samples/linux.cpp
 
 CARGO ?= cargo
 RUST_TARGET := x86_64-unknown-linux-gnu
-RUST_SOURCES := $(wildcard rust/Cargo.* rust/.cargo/config.toml rust/*/Cargo.toml rust/*/build.rs rust/aphelion/program.ld rust/*/src/*.rs rust/*/src/bin/*.rs)
+RUST_SOURCES := $(wildcard rust/Cargo.* rust/.cargo/config.toml rust/*/Cargo.toml rust/*/build.rs rust/aphelion/program.ld rust/*/src/*.rs rust/*/src/bin/*.rs rust/canvas/data/letters.bin)
 RUST_OUT := $(BUILD)/rust/$(RUST_TARGET)/release
 $(RUST_OUT)/moons: $(RUST_SOURCES)
 	cd rust && RUSTFLAGS="-C relocation-model=static" CARGO_TARGET_DIR=$(abspath $(BUILD)/rust) $(CARGO) build --offline --locked --release --target $(RUST_TARGET)
 	@touch $@
-RUST_APX := $(addprefix $(USER_DIR)/,moons.apx chorus.apx hear.apx record.apx comet.apx bring.apx knock.apx offer.apx)
+RUST_APX := $(addprefix $(USER_DIR)/,moons.apx chorus.apx cornea.apx sextant.apx hear.apx record.apx comet.apx bring.apx knock.apx offer.apx)
 $(RUST_APX): $(USER_DIR)/%.apx: $(RUST_OUT)/moons $(APXPACK)
 	@mkdir -p $(dir $@)
 	$(APXPACK) $(RUST_OUT)/$* $@
@@ -157,7 +157,7 @@ $(BUILD)/rust/%.apx: $(RUST_OUT)/moons $(APXPACK)
 	$(APXPACK) $(RUST_OUT)/$* $@
 
 .PHONY: rust test-rust
-rust: $(RUST_APX) $(BUILD)/rust/tour.apx $(BUILD)/rust/helper.apx $(BUILD)/rust/heckler.apx $(BUILD)/rust/pest.apx
+rust: $(RUST_APX) $(BUILD)/rust/tour.apx $(BUILD)/rust/helper.apx $(BUILD)/rust/heckler.apx $(BUILD)/rust/pest.apx $(BUILD)/rust/swatch.apx $(BUILD)/rust/moth.apx
 test-rust:
 	cd rust && CARGO_TARGET_DIR=$(abspath $(BUILD)/rust-test) $(CARGO) test --offline --locked --lib
 
@@ -167,7 +167,7 @@ $(BUILD)/$(KDIR)/src/userland/apps.o: $(USER_APX) $(ELF_SAMPLES) $(wildcard tool
 .PHONY: run-pehost-host run-pehost-lib build-peinfo userland
 userland: $(USER_APX)
 
-.PHONY: test-iso run-test usb-image run-usb run-uefi-usb test-acpi test-mm test-sched test-hda test-console test-ttyline test-input test-lens-types test-userland test-pe test-pehost test-apxpack test-elf test-elfhost test-macho test-machhost test-names test-lens test-nebula test-helm test-desk test-usb test-usbstor test-usbtree all iso run run-smp run-headless run-uefi run-uefi-smp run-uefi-headless run-ahci run-uefi-ahci run-nvme run-uefi-nvme run-nodisk test-stellar bench-stellar crash-fuzz stellarfs peinfo clean distclean
+.PHONY: test-iso run-test usb-image run-usb run-uefi-usb test-acpi test-mm test-sched test-hda test-hid test-touch test-console test-ttyline test-input test-lens-types test-userland test-pe test-pehost test-apxpack test-elf test-elfhost test-macho test-machhost test-names test-lens test-nebula test-helm test-desk test-usb test-usbstor test-usbtree all iso run run-smp run-headless run-uefi run-uefi-smp run-uefi-headless run-ahci run-uefi-ahci run-nvme run-uefi-nvme run-nodisk test-stellar bench-stellar crash-fuzz stellarfs peinfo clean distclean
 
 all: $(KERNEL_ELF)
 
@@ -318,7 +318,7 @@ run-uefi-usb:
 run-nodisk: iso
 	qemu-system-x86_64 -M q35 -cpu max -m 256M -cdrom $(ISO) -serial stdio $(QEMU_EXIT)
 
-TEST_UNITS := stellar mm sched console input hda usb usbstor usbtree ttyline lens-types lens nebula helm desk acpi userland pe pehost apxpack elf elfhost macho machhost names
+TEST_UNITS := stellar mm sched console input hda hid touch usb usbstor usbtree ttyline lens-types lens nebula helm desk acpi userland pe pehost apxpack elf elfhost macho machhost names
 
 unit_inc_stellar  := -I$(KDIR)/include
 unit_src_stellar  := $(KDIR)/src/fs/stellar.cpp tools/stellar_host_test.cpp
@@ -330,6 +330,10 @@ unit_inc_input    := -Itools/hostshim -I$(KDIR)/include
 unit_src_input    := tools/input_host_test.cpp
 unit_inc_hda      := -Itools/hostshim-std -I$(KDIR)/include
 unit_src_hda      := tools/hda_host_test.cpp
+unit_inc_hid      := -Itools/hostshim -I$(KDIR)/include
+unit_src_hid      := tools/hid_host_test.cpp
+unit_inc_touch    := -Itools/hostshim -I$(KDIR)/include
+unit_src_touch    := tools/touch_host_test.cpp
 unit_inc_usb      := -Itools/hostshim -I$(KDIR)/include
 unit_src_usb      := tools/usb_host_test.cpp
 unit_inc_usbstor  := -Itools/hostshim-usb -Itools/hostshim -I$(KDIR)/include
@@ -408,6 +412,16 @@ test-hda:
 	@mkdir -p $(BUILD)
 	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined $(unit_inc_hda) $(unit_src_hda) -o $(BUILD)/hda_host_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/hda_host_test
+
+test-hid:
+	@mkdir -p $(BUILD)
+	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined $(unit_inc_hid) $(unit_src_hid) -o $(BUILD)/hid_host_test
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/hid_host_test $(wildcard /sys/bus/hid/devices/*/report_descriptor)
+
+test-touch:
+	@mkdir -p $(BUILD)
+	g++ -std=c++20 -O1 -g -Wall -Wextra -Wno-builtin-declaration-mismatch -fsanitize=address,undefined $(unit_inc_touch) $(unit_src_touch) -o $(BUILD)/touch_host_test
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/touch_host_test $(wildcard /sys/bus/hid/devices/*/report_descriptor)
 
 test-usb:
 	@mkdir -p $(BUILD)

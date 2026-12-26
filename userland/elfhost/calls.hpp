@@ -438,11 +438,16 @@ inline i64 clone3(Thread& t, u64 at, u64 bytes) {
     return fork::clone(t, c);
 }
 
+inline void notice_strike(const task::Ended& ended) {
+    if (ended.signal && (task::bit(ended.signal) & task::KEY_SIGNALS)) __atomic_store_n(&task::g_key_is_near, true, __ATOMIC_RELAXED);
+}
+
 inline i64 wait4(Thread& t, i64 pid, u64 status_at, u64 options, u64 usage_at) {
     if (options & ~static_cast<u64>(WAIT4_KNOWN)) return EINVAL;
     task::Ended ended{};
     i64 r = task::wait_child(t, static_cast<i32>(pid), (options & WNOHANG) != 0, false, &ended);
     if (r <= 0) return r;
+    notice_strike(ended);
     i32 status = ended.signal ? static_cast<i32>(ended.signal) : (ended.code & 0xFF) << 8;
     if (status_at && !mem::put(status_at, status)) return EFAULT;
     if (usage_at && !mem::put(usage_at, sysinfo::usage_of(ended.spent))) return EFAULT;
@@ -457,6 +462,7 @@ inline i64 waitid(Thread& t, u64 kind, u64 id, u64 info_at, u64 options) {
     if (r < 0) return r;
     SigInfo info{};
     if (r > 0) {
+        notice_strike(ended);
         info.signal = SIGCHLD;
         info.code = ended.signal ? CLD_KILLED : CLD_EXITED;
         info.sender.pid = static_cast<i32>(ended.pid);
@@ -920,12 +926,14 @@ inline i64 answer(Thread& t, u64 number, const Args& x) {
                 t.parent_side = true;
                 return 0;
             }
+            if (__atomic_load_n(&task::g_live, __ATOMIC_ACQUIRE) == 1 && task::struck_at_the_end(t)) return RESTART_ALWAYS;
             task::leave_thread(t, static_cast<i32>(x.a));
         case SYS_exit_group:
             if (task::leave_borrowed(t, static_cast<i64>(x.a & 0xFF))) {
                 t.parent_side = true;
                 return 0;
             }
+            if (task::struck_at_the_end(t)) return RESTART_ALWAYS;
             task::leave_process(static_cast<i64>(x.a & 0xFF));
         case SYS_wait4: return wait4(t, static_cast<i64>(x.a), x.b, static_cast<u32>(x.c), x.d);
         case SYS_waitid: return waitid(t, x.a, x.b, x.c, static_cast<u32>(x.d));

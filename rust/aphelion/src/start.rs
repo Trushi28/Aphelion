@@ -5,18 +5,19 @@ use crate::file::{self, File, Folder, Kind};
 use crate::handle::Handle;
 use crate::heap::unmap;
 use crate::io::{ERRORS, OUT, Sink, Stream};
+use crate::pane::Panes;
 use crate::raw::{PAGE, sys};
 use crate::sound::Speaker;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub(crate) const MAGIC: u32 = 0x5453_5041;
-pub(crate) const VERSION: u16 = 5;
+pub(crate) const VERSION: u16 = 6;
 pub(crate) const HEADER: usize = 28;
 pub(crate) const MAX_ARGS: usize = 1024;
 pub(crate) const MAX_ENV: usize = 256;
 pub(crate) const MAX_LONG_TEXT: usize = 128 * 1024;
-pub(crate) const SLOTS: usize = 12;
+pub(crate) const SLOTS: usize = 13;
 pub(crate) const PROGRAM: usize = 0;
 pub(crate) const DIRECTORY: usize = 1;
 pub(crate) const INPUT: usize = 2;
@@ -28,6 +29,7 @@ pub(crate) const HOST: usize = 7;
 pub(crate) const KEYS: usize = 8;
 pub(crate) const SOUND: usize = 10;
 pub(crate) const COMET: usize = 11;
+pub(crate) const PANES: usize = 12;
 pub(crate) const FLAG_NULL_OUTPUT: u16 = 8;
 pub(crate) const FLAG_NULL_ERRORS: u16 = 16;
 const FLAG_COMMAND_LINE: u16 = 1;
@@ -49,6 +51,7 @@ pub struct Start {
     pub screen: Option<(u16, u16)>,
     pub sound: Option<Speaker>,
     pub comet: Option<Comet>,
+    pub panes: Option<Panes>,
     pub parent: Option<Channel>,
 }
 
@@ -146,6 +149,7 @@ fn accept(message: Message) -> Result<Start> {
         screen: (h.columns != 0).then_some((h.columns, h.rows)),
         sound: slot[SOUND].take().map(Speaker::new),
         comet: slot[COMET].take().map(|line| Comet::new(line, &name)),
+        panes: slot[PANES].take().map(|line| Panes::new(line, &name)),
         parent: None,
     })
 }

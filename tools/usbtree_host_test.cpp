@@ -7,6 +7,7 @@
 
 #include "../kernel/src/drivers/xhci_internal.hpp"
 #include <cosmos/input.hpp>
+#include <cosmos/hid.hpp>
 #include <cosmos/serial.hpp>
 
 static int g_failures = 0;
@@ -14,6 +15,8 @@ static bool g_loud = false;
 static u64 g_now = 1;
 static long g_buffers = 0;
 static std::string g_typed;
+static std::string g_pointed;
+static std::map<u32, u32> g_pressed;
 static u32 g_dice = 1;
 
 static void expect(bool cond, const char* what) {
@@ -25,7 +28,9 @@ static void check(bool cond, const char* what) { g_loud = true; expect(cond, wha
 static u32 roll(u32 n) { g_dice = g_dice * 1664525u + 1013904223u; return (g_dice >> 8) % n; }
 
 struct Fake {
-    enum Kind { Hub, Board, Mouse, Stick, Odd } kind = Board;
+    enum Kind { Hub, Board, Mouse, Receiver, Pad, Stick, Odd } kind = Board;
+    bool told = false;
+    std::map<u32, std::string> wishes;
     xhci::Speed speed = xhci::Speed::Full;
     Fake* up = nullptr;
     u32 port = 0;
@@ -42,6 +47,7 @@ struct Fake {
     bool boot = false;
     u8 lights = 0xFF;
     std::deque<std::vector<u8>> reports;
+    std::deque<std::vector<u8>> second;
     bool halted = false;
     u32 refuse_address = 0;
     u32 first_packet = 0;
@@ -60,6 +66,7 @@ struct Slot {
     Fake* device = nullptr;
     bool configured = false;
     u32 pipe_dci = 0;
+    std::vector<u32> pipes;
     u32 first_packet = 0;
     std::set<u32> dcis;
     bool hub = false;
@@ -140,6 +147,27 @@ namespace input {
 bool push(const Key& k) {
     g_typed += k.sym == Sym::None ? static_cast<char>(k.cp) : '#';
     return true;
+}
+void press(usbkeys::Board& board, u8 usage, bool down, u8 source) {
+    Key k;
+    u32& pressed = g_pressed[source << 8 | usage];
+    expect(source >= 1 && source <= 32 && pressed != down, "tree: a key goes down and up in turn");
+    pressed = down;
+    if (board.change(usage, down, &k)) (void)push(k);
+}
+void press_again(usbkeys::Board& board, u8) {
+    Key k;
+    if (board.again(&k)) (void)push(k);
+}
+void feed_change(const hid::Change& c, u8 source) {
+    const char* names[] = {"key", "media", "button", "move", "place", "wheel", "finger", "fingers"};
+    expect(source >= 1 && source <= 32 && c.event != hid::Event::Key, "tree: a change names the device it came from");
+    if (c.event == hid::Event::Button) {
+        u32& pressed = g_pressed[1u << 16 | static_cast<u32>(c.role) << 24 | source << 8 | c.code];
+        expect(pressed != static_cast<u32>(c.a), "tree: a button goes down and up in turn");
+        pressed = static_cast<u32>(c.a);
+    }
+    if (g_pointed.size() < 4096) g_pointed += std::string(names[static_cast<int>(c.event)]) + " " + std::to_string(c.code) + " " + std::to_string(c.a) + " " + std::to_string(c.b) + ";";
 }
 }
 
@@ -266,7 +294,7 @@ bool command(Controller& c, u64 param, u32, u32 control, u32* code, u32* slot_ou
                 const u32* ep = ctx_dword(c, reinterpret_cast<void*>(param), dci + 1);
                 expect((about[0] >> 27) >= dci && (ep[1] >> 16) != 0 && ep[2] & 1, "tree: a new endpoint is inside the context and has a packet size and a ring");
                 expect(s.dcis.insert(dci).second, "tree: an endpoint is added once");
-                if (((ep[1] >> 3) & 7) == 7) s.pipe_dci = dci;
+                if (((ep[1] >> 3) & 7) == 7) { if (!s.pipe_dci) s.pipe_dci = dci; s.pipes.push_back(dci); }
             }
         s.hub = about[0] >> 26 & 1;
         s.hub_ports = about[1] >> 24;
@@ -282,6 +310,13 @@ bool reset_endpoint(Controller&, Device& d, Ring& ring, u32) {
     return d.slot != 0;
 }
 
+static const u8 FINE_MOUSE[] = {0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00, 0x25, 0x01, 0x95, 0x08, 0x75, 0x01, 0x81, 0x02,
+                                0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0};
+static const u8 SECRET[] = {0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x1F, 0x09, 0x01, 0x81, 0x02, 0xC0};
+static const u8 PAD[] = {0x05, 0x0D, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01, 0x09, 0x22, 0xA1, 0x02, 0x09, 0x42, 0x09, 0x47, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x09, 0x51, 0x25, 0x0F, 0x75, 0x06, 0x95, 0x01, 0x81, 0x02,
+                         0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x26, 0xFF, 0x0F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0xC0, 0x05, 0x0D, 0x09, 0x54, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0xC0,
+                         0x05, 0x0D, 0x09, 0x0E, 0xA1, 0x01, 0x85, 0x04, 0x09, 0x52, 0x25, 0x0A, 0x75, 0x08, 0x95, 0x01, 0xB1, 0x02, 0xC0};
+
 static std::vector<u8> configuration_of(const Fake& f) {
     std::vector<u8> v = {9, 2, 0, 0, 1, 5, 0, 0xA0, 50};
     const auto part = [&](u8 cls, u8 sub, u8 proto, std::vector<std::vector<u8>> ends) {
@@ -291,7 +326,14 @@ static std::vector<u8> configuration_of(const Fake& f) {
     switch (f.kind) {
         case Fake::Hub: part(9, 0, 0, {{7, 5, 0x81, 3, 2, 0, 12}}); break;
         case Fake::Board: part(3, 1, 1, {{7, 5, 0x82, 3, 8, 0, 10}}); break;
-        case Fake::Mouse: part(3, 1, 2, {{7, 5, 0x81, 3, 4, 0, 10}}); break;
+        case Fake::Mouse: part(3, f.told ? 0 : 1, f.told ? 0 : 2, {{9, 0x21, 0x11, 1, 0, 1, 0x22, static_cast<u8>(f.told ? sizeof(FINE_MOUSE) : 0), 0}, {7, 5, 0x81, 3, 4, 0, 10}}); break;
+        case Fake::Receiver:
+            part(3, 1, 1, {{9, 0x21, 0x11, 1, 0, 1, 0x22, sizeof(hid::BOOT_KEYBOARD), 0}, {7, 5, 0x81, 3, 8, 0, 10}});
+            part(3, 1, 2, {{9, 0x21, 0x11, 1, 0, 1, 0x22, sizeof(FINE_MOUSE), 0}, {7, 5, 0x82, 3, 8, 0, 10}});
+            part(3, 0, 0, {{9, 0x21, 0x11, 1, 0, 1, 0x22, sizeof(SECRET), 0}, {7, 5, 0x83, 3, 32, 0, 10}});
+            v[9 + 2] = 0; v[9 + 25 + 2] = 1; v[9 + 50 + 2] = 2;
+            break;
+        case Fake::Pad: part(3, 0, 0, {{9, 0x21, 0x11, 1, 0, 1, 0x22, sizeof(PAD), 0}, {7, 5, 0x81, 3, 64, 0, 10}}); break;
         case Fake::Stick: part(8, 6, 0x50, {{7, 5, 0x81, 2, 0, 2, 0}, {7, 5, 0x02, 2, 0, 2, 0}}); break;
         case Fake::Odd: part(0xFF, 0, 0, {}); break;
     }
@@ -332,6 +374,22 @@ Result request(Controller&, Device& d, u8 type, u8 code, u16 value, u16 index, u
         if (what == 0x0201) { f->halted = false; return Result::Ok; }
         return Result::Stall;
     }
+    if (f->kind == Fake::Mouse || f->kind == Fake::Receiver || f->kind == Fake::Pad) {
+        const auto text = [&](const u8* d, usize n) { return give(std::vector<u8>(d, d + n)); };
+        if (what == 0x8106 && value == 0x2200 && f->kind == Fake::Mouse) return f->told ? text(FINE_MOUSE, sizeof(FINE_MOUSE)) : Result::Stall;
+        if (what == 0x8106 && value == 0x2200 && f->kind == Fake::Pad) return text(PAD, sizeof(PAD));
+        if (what == 0x8106 && value == 0x2200) return index == 0 ? text(hid::BOOT_KEYBOARD, sizeof(hid::BOOT_KEYBOARD)) : index == 1 ? text(FINE_MOUSE, sizeof(FINE_MOUSE)) : text(SECRET, sizeof(SECRET));
+        if (what == 0x210B) { f->boot = value == 0; return Result::Ok; }
+        if (what == 0x210A) { f->idle = true; return Result::Ok; }
+        if (what == 0x2109) {
+            std::string s;
+            for (u32 i = 0; i < length; ++i) s += std::to_string(out[i]) + " ";
+            f->wishes[value | static_cast<u32>(index) << 16] = s;
+            return Result::Ok;
+        }
+        if (what == 0x0201) { f->halted = false; return Result::Ok; }
+        return Result::Stall;
+    }
     if (f->kind != Fake::Hub) return Result::Stall;
     if (what == 0x0201) { f->halted = false; return Result::Ok; }
     if (what == 0xA006) return give({9, 0x29, static_cast<u8>(f->ports), 0x20, 0, 10, 50, 0, 0xFF});
@@ -357,40 +415,44 @@ Result request(Controller&, Device& d, u8 type, u8 code, u16 value, u16 index, u
     return Result::Stall;
 }
 
+extern std::deque<Queued>* queue_of(u32 slot, u32 dci);
+
 static void deliver(Controller& c) {
     for (u32 i = 1; i <= 64; ++i) {
         Slot& s = g_slots[i];
         Fake* f = s.device;
         if (!s.used || !f || !s.pipe_dci || !f->configuration || f->halted || f->slot != i) continue;
-        Device* owner = nullptr;
-        for (u32 guard = 0; guard < 40; ++guard) {
-            std::vector<u8> report;
-            if (f->here() && f->kind == Fake::Hub) {
-                u32 bits = 0;
-                for (u32 port = 1; port <= f->ports; ++port) if (f->powered[port] && f->change[port]) bits |= 1u << port;
-                if (!bits || guard) break;
-                report = {static_cast<u8>(bits), static_cast<u8>(bits >> 8)};
-            } else if (f->here()) {
-                if (f->reports.empty()) break;
-                report = f->reports.front();
+        for (u32 which = 0; which < 2 && which < s.pipes.size(); ++which) {
+            const u32 dci = s.pipes[which];
+            std::deque<std::vector<u8>>& from = which ? f->second : f->reports;
+            for (u32 guard = 0; guard < 40; ++guard) {
+                std::vector<u8> report;
+                if (f->here() && f->kind == Fake::Hub) {
+                    u32 bits = 0;
+                    for (u32 port = 1; port <= f->ports; ++port) if (f->powered[port] && f->change[port]) bits |= 1u << port;
+                    if (!bits || guard) break;
+                    report = {static_cast<u8>(bits), static_cast<u8>(bits >> 8)};
+                } else if (f->here()) {
+                    if (from.empty()) break;
+                    report = from.front();
+                }
+                std::deque<Queued>* q = queue_of(i, dci);
+                if (!q || q->empty()) break;
+                const Queued t = q->front();
+                q->pop_front();
+                if (!f->here() || f->fail_reports) {
+                    if (f->fail_reports) --f->fail_reports;
+                    f->halted = true;
+                    pipe_event(c, i, dci, t.trb, 4, t.length);
+                    break;
+                }
+                if (f->kind != Fake::Hub) from.pop_front();
+                const u32 n = report.size() < t.length ? static_cast<u32>(report.size()) : t.length;
+                __builtin_memcpy(reinterpret_cast<void*>(t.data), report.data(), n);
+                pipe_event(c, i, dci, t.trb, n < t.length ? CC_SHORT_PACKET : CC_SUCCESS, t.length - n);
             }
-            extern std::deque<Queued>* queue_of(u32 slot);
-            std::deque<Queued>* q = queue_of(i);
-            if (!q || q->empty()) break;
-            const Queued t = q->front();
-            q->pop_front();
-            if (!f->here() || f->fail_reports) {
-                if (f->fail_reports) --f->fail_reports;
-                f->halted = true;
-                pipe_event(c, i, s.pipe_dci, t.trb, 4, t.length);
-                break;
-            }
-            if (f->kind != Fake::Hub) f->reports.pop_front();
-            const u32 n = report.size() < t.length ? static_cast<u32>(report.size()) : t.length;
-            __builtin_memcpy(reinterpret_cast<void*>(t.data), report.data(), n);
-            pipe_event(c, i, s.pipe_dci, t.trb, n < t.length ? CC_SHORT_PACKET : CC_SUCCESS, t.length - n);
+            if (f->halted) break;
         }
-        (void)owner;
     }
 }
 
@@ -414,7 +476,7 @@ void wait_for_signal(u64 ms) {
     for (u32 i = 1; i <= 64; ++i) {
         Fake* f = g_slots[i].device;
         if (!f || !g_slots[i].pipe_dci || f->halted) continue;
-        waiting = waiting || !f->reports.empty() || !f->here();
+        waiting = waiting || !f->reports.empty() || !f->second.empty() || !f->here();
         for (u32 port = 1; f->kind == Fake::Hub && port <= f->ports; ++port) waiting = waiting || (f->powered[port] && f->change[port]);
     }
     if (waiting) ms = 1;
@@ -426,8 +488,10 @@ void wait_for_signal(u64 ms) {
 #include "../kernel/src/drivers/usbtree.cpp"
 
 namespace xhci {
-std::deque<Queued>* queue_of(u32 slot) {
-    for (Device& d : g_dev) if (d.in_use && d.slot == slot && d.pipe_ring.mem.ok()) return &g_rings[d.pipe_ring.mem.phys];
+std::deque<Queued>* queue_of(u32 slot, u32 dci) {
+    for (Device& d : g_dev)
+        for (Pipe& p : d.pipe)
+            if (d.in_use && d.slot == slot && p.dci == dci && p.ring.mem.ok()) return &g_rings[p.ring.mem.phys];
     return nullptr;
 }
 
@@ -448,6 +512,8 @@ static void fresh(bool claim = false) {
     g_ctrl[0].doorbells = g_bells;
     g_ctrl[0].dcbaa.virt = g_dcbaa;
     g_typed.clear();
+    g_pointed.clear();
+    g_pressed.clear();
     g_buffers = 0;
     g_dead_controller = g_stuck_commands = false;
     g_most_slots = 32;
@@ -490,7 +556,7 @@ static void consistent(const char* when) {
             expect(g_slots[d.slot].used, "tree: every device's slot is open");
             expect(g_dcbaa[d.slot] == d.out_context.phys, "tree: the controller knows the context of every slot");
         } else {
-            expect(!d.ep0.mem.ok() && !d.small.ok() && !d.pipe_memory.ok() && !d.out_context.ok(), "tree: a device without a slot holds no memory");
+            expect(!d.ep0.mem.ok() && !d.small.ok() && !d.pipe[0].memory.ok() && !d.pipe[1].memory.ok() && d.pipe[0].face < 0 && !d.out_context.ok(), "tree: a device without a slot holds no memory");
         }
         if (d.place.parent >= 0 && !(d.kept && d.dead)) expect(g_dev[d.place.parent].in_use && g_dev[d.place.parent].kind == Kind::Hub, "tree: every device hangs on a hub that is there");
     }
@@ -632,8 +698,8 @@ static void odd_tests() {
     g_portsc[2] = PORT_PED | static_cast<u32>(Speed::Super) << 10;
     plug(fast, 2);
     run(3000);
-    check(note_at("7").find("mouse") != std::string::npos && note_at("8") == "nothing here can use it yet" && note_at("2").find("USB 3 half") != std::string::npos, "a mouse, an unknown device and a USB 3 hub are named and left alone");
-    check(used_slots() == 1, "and hold no slot");
+    check(note_at("7") == "mouse" && note_at("8") == "nothing here can use it yet" && note_at("2").find("USB 3 half") != std::string::npos, "a simple mouse is used, an unknown device and a USB 3 hub are named and left alone");
+    check(used_slots() == 2, "and hold no slot");
 
     fresh();
     Fake* last = fake(Fake::Hub);
@@ -673,6 +739,71 @@ static void odd_tests() {
     g_dead_controller = true;
     run(500);
     check(keyboards() == 0 && !g_ctrl[0].used && words().find("controller stopped working") != std::string::npos, "a controller that dies takes its devices along and says so");
+}
+
+static u32 faces() { u32 n = 0; for (const Face& f : g_face) n += f.used; return n; }
+
+static void human_tests() {
+    fresh();
+    Fake* plain = fake(Fake::Mouse);
+    plain->name = "Plain";
+    plug(plain, 5);
+    run(2000);
+    check(plain->boot && note_at("5") == "mouse" && keyboards() == 0 && pointers() == 1, "a mouse that does not describe itself speaks the simple protocol");
+    plain->reports.push_back({1, 3, 0xFE});
+    run(100);
+    check(g_pointed == "move 0 3 -2;button 1 1 0;", "and it points");
+    g_pointed.clear();
+    pull(plain);
+    run(500);
+    check(g_pointed == "button 1 0 0;" && faces() == 0, "a button held on a mouse that is pulled out is let go");
+    (void)words();
+
+    Fake* fine = fake(Fake::Mouse);
+    fine->told = true;
+    fine->name = "Fine";
+    plug(fine, 6);
+    run(1000);
+    check(!fine->boot && note_at("6") == "mouse" && words() == "Fine is plugged in, so point away\n", "a mouse without the simple protocol is read from its description");
+    check(g_dev[0].pipe[0].facts.max_packet == 4 && g_dev[0].pipe[0].length == 8, "a report longer than a packet gets a transfer of whole packets");
+    g_pointed.clear();
+    fine->reports.push_back({2, 0x80, 0x2C, 0x01, 0xD4, 0xFE, 0xFF});
+    run(100);
+    check(g_pointed == "move 0 300 -300;button 8 1 0;wheel 0 -120 0;", "with eight buttons, long steps and a wheel");
+    pull(fine);
+
+    Fake* both = fake(Fake::Receiver);
+    both->name = "Receiver";
+    plug(both, 7);
+    run(1000);
+    check(note_at("7") == "keyboard and mouse" && keyboards() == 1 && pointers() == 1 && faces() == 2, "a receiver is a keyboard and a mouse at once");
+    check(both->wishes.count(0x200) && both->wishes[0x200] == "1 " && !both->wishes.count(0x10200), "only its keyboard half is told about lights");
+    g_typed.clear();
+    g_pointed.clear();
+    tap(both, 4);
+    both->second.push_back({2, 1, 1, 0, 0, 0, 0});
+    run(100);
+    check(g_typed == "a" && g_pointed == "move 0 1 0;button 1 1 0;", "both halves work side by side");
+    both->fail_reports = 1;
+    tap(both, 5);
+    both->second.push_back({2, 0, 0, 0, 0, 0, 0});
+    run(500);
+    check(g_typed == "ab" && g_pointed.find("button 1 0 0;") != std::string::npos, "an error in one half stops neither");
+    pull(both);
+
+    Fake* pad = fake(Fake::Pad, Speed::High);
+    pad->name = "Pad";
+    plug(pad, 8);
+    run(1000);
+    check(note_at("8") == "touchpad" && pad->wishes[0x304] == "4 3 ", "a touchpad is told to report fingers");
+    g_pointed.clear();
+    pad->reports.push_back({1, 0x03 | 5 << 2, 0xFF, 0x0F, 0, 0, 1});
+    pad->reports.push_back({1, 0x00 | 5 << 2, 0xFF, 0x0F, 0, 0, 1});
+    run(100);
+    check(g_pointed == "finger 261 10000 0;fingers 1 10000 6000;fingers 0 10000 6000;", "and it does");
+    pull(pad);
+    run(500);
+    check(faces() == 0 && g_buffers == 0 && used_slots() == 0, "nothing is left of any of them");
 }
 
 static void storage_tests() {
@@ -729,8 +860,9 @@ static void random_tests() {
         std::vector<Fake*> out;
         for (u32 i = 0; i < 10; ++i) {
             const u32 k = roll(10);
-            Fake* f = fake(k < 4 ? Fake::Hub : k < 8 ? Fake::Board : k == 8 ? Fake::Stick : Fake::Mouse,
-                           static_cast<Speed>(1 + roll(3)));
+            const Fake::Kind rare[] = {Fake::Stick, Fake::Mouse, Fake::Receiver, Fake::Pad};
+            Fake* f = fake(k < 4 ? Fake::Hub : k < 7 ? Fake::Board : rare[roll(4)], static_cast<Speed>(1 + roll(3)));
+            f->told = roll(2);
             if (f->kind == Fake::Hub && f->speed == Speed::Low) f->speed = Speed::High;
             f->ports = 1 + roll(7);
             f->lies = wild && !roll(3);
@@ -741,6 +873,14 @@ static void random_tests() {
             if (f->port) {
                 if (roll(2)) pull(f);
                 else if (f->kind == Fake::Board) f->fail_reports = roll(3);
+                else if (f->kind != Fake::Hub && f->kind != Fake::Stick && roll(2)) {
+                    for (u32 n = roll(6); n--;) {
+                        std::vector<u8> r(roll(24));
+                        for (u8& x : r) x = static_cast<u8>(roll(256));
+                        if (!r.empty() && roll(4)) r[0] = static_cast<u8>(1 + roll(2));
+                        (roll(2) ? f->reports : f->second).push_back(r);
+                    }
+                }
                 else f->fail_next = roll(3);
             } else {
                 const bool root = !roll(3);
@@ -754,7 +894,7 @@ static void random_tests() {
             run(roll(4) ? roll(120) : 1500);
             consistent("random");
         }
-        for (Fake* f : out) { f->fail_next = f->fail_reports = 0; f->reports.clear(); }
+        for (Fake* f : out) { f->fail_next = f->fail_reports = 0; f->reports.clear(); f->second.clear(); }
         if (!wild) {
             run(6000);
             for (Fake* f : out) {
@@ -772,7 +912,8 @@ static void random_tests() {
         for (Fake* f : out) { f->lies = false; if (f->port) pull(f); }
         run(4000);
         consistent("end");
-        if (g_buffers || used_slots() || !listing().empty()) { printf("seed %u: %ld buffers, %u slots, '%s'\n", seed, g_buffers, used_slots(), listing().c_str()); expect(false, "tree: nothing is left once everything is pulled out"); }
+        for (const auto& [what, pressed] : g_pressed) if (pressed) { printf("seed %u: %x is still pressed\n", seed, what); expect(false, "tree: nothing stays pressed once everything is pulled out"); }
+        if (g_buffers || faces() || used_slots() || !listing().empty()) { printf("seed %u: %ld buffers, %u slots, '%s'\n", seed, g_buffers, used_slots(), listing().c_str()); expect(false, "tree: nothing is left once everything is pulled out"); }
     }
     printf("%lu keyboards typed after a random life\n", static_cast<unsigned long>(typed));
     check(typed > 200, "400 random lives of a USB tree, a third of them with devices that lie");
@@ -783,6 +924,7 @@ static void random_tests() {
 int main() {
     xhci::plain_tests();
     xhci::odd_tests();
+    xhci::human_tests();
     xhci::storage_tests();
     xhci::stuck_test();
     xhci::random_tests();

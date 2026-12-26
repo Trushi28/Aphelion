@@ -7,7 +7,7 @@ LOG_DIR="${LOG_DIR:-build/ci-logs}"
 LINE_ISO="${LINE_ISO:-build/aphelion-shell.iso}"
 DESK_ISO="${DESK_ISO:-build/aphelion-desk.iso}"
 USB_ISO="${USB_ISO:-build/aphelion-usb.iso}"
-SESSIONS="${SESSIONS:-typing polled nec plugging desk stick}"
+SESSIONS="${SESSIONS:-typing polled nec plugging pointing old desk stick}"
 case "$ACCEL" in
     tcg) JOBS="${JOBS:-3}" ;;
     kvm) JOBS="${JOBS:-4}" ;;
@@ -68,13 +68,13 @@ if session == "stick":
     devices = HUBS + BOARD + disk
 else:
     iso = os.environ["DESK_ISO" if session == "desk" else "LINE_ISO"]
-    devices = ["-cdrom", iso, "-boot", "d"] + (HUBS if session != "plugging" else []) + (BOARD if session not in ("plugging", "desk") else [])
+    devices = ["-cdrom", iso, "-boot", "d"] + (HUBS if session not in ("plugging", "old") else []) + (BOARD if session not in ("plugging", "desk", "old") else [])
 
 cpu = ["-enable-kvm", "-cpu", "host,+invtsc"] if accel == "kvm" else ["-cpu", "max"]
 serial_path, qmp_path = os.path.join(directory, "serial"), os.path.join(directory, "qmp")
-proc = subprocess.Popen(["qemu-system-x86_64", "-M", "q35,i8042=off", *cpu, "-m", "512M", "-smp", cores, "-display", "none", "-no-reboot",
+proc = subprocess.Popen(["qemu-system-x86_64", "-M", "q35" if session == "old" else "q35,i8042=off", *cpu, "-m", "512M", "-smp", cores, "-display", "none", "-no-reboot",
                          "-serial", "unix:%s,server=on,wait=off" % serial_path, "-qmp", "unix:%s,server=on,wait=off" % qmp_path,
-                         "-device", CONTROLLER, *devices], stdout=subprocess.DEVNULL, stderr=open(os.path.join(directory, "err"), "wb"))
+                         *(["-device", CONTROLLER] if session != "old" else []), *devices], stdout=subprocess.DEVNULL, stderr=open(os.path.join(directory, "err"), "wb"))
 serial = connect(serial_path)
 serial.setblocking(False)
 qmp = connect(qmp_path).makefile("rw")
@@ -277,6 +277,99 @@ def plugging():
         finish("a device that left is still in the list")
 
 
+def mouse(*events):
+    tell("input-send-event", events=[{"type": kind, "data": {"axis": what, "value": value}} if kind != "btn" else {"type": "btn", "data": {"button": what, "down": value}} for kind, what, value in events])
+    pump(GAP)
+
+
+def felt(pattern, what, since):
+    return expect(pattern.replace("SOURCE", r"[0-9]+"), what, since)
+
+
+def strokes():
+    since = len(transcript)
+    mouse(("rel", "x", 25), ("rel", "y", -7))
+    felt(r"move from SOURCE: 0 25 -7\n", "a step of the mouse", since)
+    for number, button in enumerate(("left", "right", "middle"), 1):
+        since = len(transcript)
+        mouse(("btn", button, True))
+        felt(r"button from SOURCE: %d 1 0\n" % number, "the %s button going down" % button, since)
+        mouse(("btn", button, False))
+        felt(r"button from SOURCE: %d 0 0\n" % number, "the %s button going up" % button, since)
+    for name, way in (("wheel-up", 120), ("wheel-down", -120)):
+        since = len(transcript)
+        mouse(("btn", name, True))
+        mouse(("btn", name, False))
+        felt(r"wheel from SOURCE: 0 %d 0\n" % way, "the wheel turning", since)
+    since = len(transcript)
+    total = 0
+    for step in range(200):
+        tell("input-send-event", events=[{"type": "rel", "data": {"axis": "x", "value": 3}}])
+    end = time.time() + (20 if slow else 5)
+    while total != 600 and time.time() < end:
+        pump(0.1)
+        total = sum(int(v) for v in re.findall(r"move from [0-9]+: 0 (-?[0-9]+) 0\n", plain(since)))
+    if total != 600:
+        finish("200 steps of 3 became %d" % total)
+
+
+def pointing():
+    ready(1)
+    tell("device_add", driver="usb-mouse", bus="xhci.0", port="2", id="mouse")
+    expect(r"\[usb\] QEMU USB Mouse at 6,.*: mouse\n", "the mouse being found", 0)
+    since = len(transcript)
+    type_text("feel\n")
+    expect("Escape leaves", "the word that shows what is felt", since)
+    pump(0.3)
+    strokes()
+    since = len(transcript)
+    event(["a"], True)
+    felt(r"key from SOURCE: 4 1 97\n", "a key going down", since)
+    felt(r"key from SOURCE: 4 2 97\n.*(\n.*)*key from SOURCE: 4 2 97\n", "the key repeating", since)
+    event(["a"], False)
+    felt(r"key from SOURCE: 4 0 0\n", "the key going up", since)
+    mouse(("btn", "left", True))
+    since = len(transcript)
+    tell("device_del", id="mouse")
+    felt(r"button from SOURCE: 1 0 0\n", "the button of a mouse that is pulled out being let go", since)
+    pump(0.5)
+    tell("device_add", driver="usb-tablet", bus="xhci.0", port="2", id="tablet")
+    expect(r"\[usb\] QEMU USB Tablet at 6,.*: pointer\n", "the tablet being found", since)
+    since = len(transcript)
+    mouse(("abs", "x", 0x7FFF), ("abs", "y", 0x4000))
+    felt(r"place from SOURCE: 0 65535 32768\n", "a place on the tablet", since)
+    mouse(("btn", "left", True))
+    felt(r"button from SOURCE: 1 1 0\n", "the button of the tablet", since)
+    press("esc")
+    pump(0.5)
+    run("echo back to typing", r"\nback to typing", "the shell going on")
+    since = len(transcript)
+    type_text("usb\n")
+    expect(r"  6  QEMU USB Tablet .*pointer", "the tablet in the list", since)
+
+
+def old():
+    expect(r"\[keyboard\] i8042: ready, controller config [0-9a-f]+, mouse: with a wheel", "the old mouse being found", 0, 60)
+    expect("▸", "the shell prompt", 0, 60)
+    pump(1.0 if slow else 0.4)
+    run("echo Typed the old way", r"\nTyped the old way", "a typed line running")
+    since = len(transcript)
+    type_text("feel\n")
+    expect("Escape leaves", "the word that shows what is felt", since)
+    pump(0.3)
+    strokes()
+    since = len(transcript)
+    event(["shift"], True)
+    event(["a"], True)
+    felt(r"key from 64: 225 1 0\n(.*\n)*.*key from 64: 4 1 65\n", "shift and a letter", since)
+    event(["a"], False)
+    event(["shift"], False)
+    felt(r"key from 64: 4 0 0\n(.*\n)*.*key from 64: 225 0 0\n", "both going up", since)
+    press("esc")
+    pump(0.5)
+    run("echo back to typing", r"\nback to typing", "the shell going on")
+
+
 def desk():
     ready(0)
     see("name what you want to see", "the desk", 60)
@@ -298,7 +391,7 @@ def stick_session():
     run("read disk:/note", r"\nwords from the keyboard", "the file read back")
 
 
-{"typing": typing, "polled": short, "nec": short, "plugging": plugging, "desk": desk, "stick": stick_session}[session]()
+{"typing": typing, "polled": short, "nec": short, "plugging": plugging, "pointing": pointing, "old": old, "desk": desk, "stick": stick_session}[session]()
 for bad in ("UNHANDLED INTERRUPT", "FATAL", "MISMATCH", "KERNEL PANIC", "stopped answering", "stopped working"):
     if bad in transcript.decode("utf-8", "replace"):
         finish("the log contains " + bad)

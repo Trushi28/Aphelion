@@ -359,6 +359,7 @@ inline i64 set_action(Thread& t, u64 signal, u64 next, u64 old, u64 set_bytes) {
         before = t.process->action[signal];
         if (next) t.process->action[signal] = a;
     }
+    if (next && signal == SIGINT && tty::settled(t.process->pid)) __atomic_store_n(&task::g_key_is_near, true, __ATOMIC_RELAXED);
     return old && !mem::put(old, before) ? EFAULT : 0;
 }
 
@@ -371,11 +372,9 @@ inline i64 set_mask(Thread& t, u64 how, u64 next, u64 old, u64 set_bytes) {
         set &= ~task::UNBLOCKABLE;
         if (how > 2) return EINVAL;
         const u64 after = how == 0 ? before | set : how == 1 ? before & ~set : set;
-        if (after & ~before & task::KEY_SIGNALS) {
-            tty::look(t);
-            if (task::deliverable(t)) return RESTART_ALWAYS;
-        }
+        if ((after & ~before & task::KEY_SIGNALS) && task::deliverable(t)) return RESTART_ALWAYS;
         t.mask = after;
+        if (before & ~after & task::KEY_SIGNALS) __atomic_store_n(&task::g_key_is_near, true, __ATOMIC_RELAXED);
     }
     return old && !mem::put(old, before) ? EFAULT : 0;
 }

@@ -6,6 +6,7 @@
 #include <cosmos/cpu.hpp>
 #include <cosmos/serial.hpp>
 #include <cosmos/clock.hpp>
+#include <cosmos/nsclock.hpp>
 #include <cosmos/vmm.hpp>
 #include <cosmos/gdt.hpp>
 #include <cosmos/fpu.hpp>
@@ -162,6 +163,46 @@ static bool claim(Satellite* s, u32 epoch) {
     return false;
 }
 
+struct Beat {
+    u32 after;
+    bool short_turn;
+};
+constexpr u32 HURRY_SLACK = 64;
+constexpr u64 NS_PER_MS = 1000000;
+static Beat g_beat[MAX_CORES] = {};
+static volatile u64 g_hurried = 0;
+static volatile u64 g_early_beats = 0;
+
+static void hurry(u32 me) {
+    const u64 at = __atomic_load_n(&g_next_wake, __ATOMIC_ACQUIRE);
+    if (at == ~0ull || !nsclock::uses_tsc()) return;
+    u64 claimed = __atomic_load_n(&g_hurried, __ATOMIC_ACQUIRE);
+    if (claimed == at) return;
+    const u64 now = nsclock::now(), due = at * NS_PER_MS, period = clock::TICK_MS * NS_PER_MS;
+    if (due <= now || due - now >= period) return;
+    const u64 span = due - now;
+    const u32 need = static_cast<u32>(span * g_ticks_per_period / period) + 2;
+    const u32 left = apic::read_timer_current();
+    if (left <= need + HURRY_SLACK) return;
+    if (!__atomic_compare_exchange_n(&g_hurried, &claimed, at, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    g_beat[me].after += left - need;
+    apic::restart_timer(need);
+}
+
+static bool early_beat(u32 me) {
+    Beat& b = g_beat[me];
+    if (b.after) {
+        apic::restart_timer(b.after);
+        b = Beat{0, true};
+        __atomic_store_n(&g_hurried, 0ull, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_early_beats, 1ull, __ATOMIC_RELAXED);
+        return true;
+    }
+    if (b.short_turn) apic::restart_timer(g_ticks_per_period);
+    b.short_turn = false;
+    return false;
+}
+
 static void sleep_insert_locked(Satellite* s) {
     Satellite** link = &g_sleepers;
     while (*link && (*link)->wake_at <= s->wake_at) link = &(*link)->sleep_next;
@@ -169,6 +210,7 @@ static void sleep_insert_locked(Satellite* s) {
     *link = s;
     s->timed = true;
     __atomic_store_n(&g_next_wake, g_sleepers->wake_at, __ATOMIC_RELEASE);
+    if (g_sleepers == s) hurry(apic::id());
 }
 
 static void sleep_remove_locked(Satellite* s) {
@@ -576,15 +618,36 @@ static void wake_due_sleepers() {
     }
 }
 
+static void look_around(u32 me, Satellite* cur) {
+    if (cur == &g_idle[me]) {
+        if (!g_runq[me].empty() || any_stealable(me)) {
+            g_lock[me].lock();
+            reschedule_locked(me, Leave::Requeue);
+        }
+        return;
+    }
+    if (g_runq[me].top_ring() < cur->ring) {
+        g_lock[me].lock();
+        reschedule_locked(me, Leave::Requeue);
+    }
+}
+
 static void timer_tick_handler(idt::Frame*) {
     apic::eoi();
     u32 me = apic::id();
+    if (early_beat(me)) {
+        wake_due_sleepers();
+        hurry(me);
+        if (Satellite* cur = g_current[me]) look_around(me, cur);
+        return;
+    }
     clock::tick(me);
     Satellite* cur = g_current[me];
     if (!cur) return;
     charge(cur, cpu::rdtsc());
 
     wake_due_sleepers();
+    hurry(me);
 
     if (cur == &g_idle[me]) ++g_idle_ticks[me];
     else { ++g_busy_ticks[me]; ++cur->run_ticks; }
@@ -614,18 +677,8 @@ static void resched_ipi_handler(idt::Frame*) {
     u32 me = apic::id();
     Satellite* cur = g_current[me];
     if (!cur) return;
-    if (cur == &g_idle[me]) {
-        if (!g_runq[me].empty() || any_stealable(me)) {
-            __atomic_fetch_add(&g_idle_wakeups, 1ull, __ATOMIC_RELAXED);
-            g_lock[me].lock();
-            reschedule_locked(me, Leave::Requeue);
-        }
-        return;
-    }
-    if (g_runq[me].top_ring() < cur->ring) {
-        g_lock[me].lock();
-        reschedule_locked(me, Leave::Requeue);
-    }
+    if (cur == &g_idle[me] && (!g_runq[me].empty() || any_stealable(me))) __atomic_fetch_add(&g_idle_wakeups, 1ull, __ATOMIC_RELAXED);
+    look_around(me, cur);
 }
 
 void init(u64 hhdm_offset, const u32* lapic_ids, u32 core_count) {
@@ -868,6 +921,7 @@ Stats stats() {
     s.boosts = __atomic_load_n(&g_boosts, __ATOMIC_RELAXED);
     s.preemptions = __atomic_load_n(&g_preemptions, __ATOMIC_RELAXED);
     s.idle_wakeups = __atomic_load_n(&g_idle_wakeups, __ATOMIC_RELAXED);
+    s.early_beats = __atomic_load_n(&g_early_beats, __ATOMIC_RELAXED);
     s.steals = __atomic_load_n(&g_steals, __ATOMIC_RELAXED);
     s.ipis_sent = __atomic_load_n(&g_ipis, __ATOMIC_RELAXED);
     s.spawned = __atomic_load_n(&g_spawned, __ATOMIC_RELAXED);

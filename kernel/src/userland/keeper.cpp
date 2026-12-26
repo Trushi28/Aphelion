@@ -7,8 +7,7 @@ namespace userland {
 namespace {
 
 constexpr u32 TURN_MS = 100;
-constexpr u32 LOOK_AGAIN_MS = 1000;
-constexpr u64 FIRST_REST_MS = 1000;
+constexpr u32 LOOK_AGAIN_MS = 100;
 constexpr u64 LONGEST_REST_MS = 60000;
 constexpr u64 CALM_MS = 60000;
 constexpr u64 SETTLE_MS = 3000;
@@ -59,7 +58,7 @@ void Keeper::forget_all() {
 
 void Keeper::loop(void* self) {
     Keeper& k = *static_cast<Keeper*>(self);
-    u64 rest = FIRST_REST_MS;
+    u64 rest = k.first_rest_ms;
     while (!k.settling) {
         if (!k.ready()) {
             orbital::sleep_ms(LOOK_AGAIN_MS);
@@ -76,7 +75,10 @@ void Keeper::loop(void* self) {
         }
         i32 status = static_cast<i32>(error);
         if (p) {
-            while (!wait(p, &status, TURN_MS)) k.listen();
+            while (!wait(p, &status, TURN_MS)) {
+                k.listen();
+                if (k.turn) k.turn(k);
+            }
             k.listen();
             {
                 Hold hold(k.lock);
@@ -86,7 +88,9 @@ void Keeper::loop(void* self) {
         }
         k.forget_all();
         if (k.settling) return;
-        if (clock::uptime_ms() - started >= CALM_MS) rest = FIRST_REST_MS;
+        const bool finished = p && status == 0 && !k.ready();
+        if (finished || clock::uptime_ms() - started >= CALM_MS) rest = k.first_rest_ms;
+        if (finished) continue;
         serial::printf("[%s] the keeper %s (%d); it starts again in %lu ms\n", k.name, p ? "ended" : "could not start", status, rest);
         orbital::sleep_ms(static_cast<u32>(rest));
         rest = rest * 2 < LONGEST_REST_MS ? rest * 2 : LONGEST_REST_MS;

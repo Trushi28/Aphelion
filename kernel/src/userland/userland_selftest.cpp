@@ -129,6 +129,7 @@ BLOB_DECL(spinner);
 BLOB_DECL(joinhang);
 BLOB_DECL(threadlimit);
 static_assert(userabi::MAX_LIVE_THREADS == 40, "threadlimit in blobs.asm carries the same number");
+static_assert(lens::channel::MAX_HANDLES == 16, "chanlimits in blobs.asm sends one handle more than this");
 BLOB_DECL(chanecho);
 BLOB_DECL(chanwait);
 BLOB_DECL(chanlimits);

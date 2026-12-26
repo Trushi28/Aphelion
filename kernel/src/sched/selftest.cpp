@@ -8,6 +8,7 @@
 #include <cosmos/timesrc.hpp>
 #include <cosmos/vmm.hpp>
 #include <cosmos/lens_text.hpp>
+#include <cosmos/nsclock.hpp>
 
 namespace orbital {
 
@@ -503,6 +504,42 @@ bool test_introspection() {
     return ok;
 }
 
+u64 ticks_so_far(u32* count) {
+    static CoreInfo info[64];
+    u64 n = 0;
+    *count = cores(info, 64);
+    for (u32 c = 0; c < *count; ++c) n += info[c].busy_ticks + info[c].idle_ticks;
+    return n;
+}
+
+bool test_short_sleep() {
+    constexpr u32 TIMES = 80, SPAN_MS = 5;
+    u32 count = 0;
+    const u64 ticks = ticks_so_far(&count), start = nsclock::now();
+    const u64 early = stats().early_beats;
+    u32 too_short = 0;
+    u64 worst = 0, span[TIMES];
+    for (u32 i = 0; i < TIMES; ++i) {
+        const u64 from = nsclock::now();
+        sleep_ms(SPAN_MS);
+        const u64 took = nsclock::now() - from;
+        if (took < SPAN_MS * 1000000ull) ++too_short;
+        if (took > worst) worst = took;
+        u32 at = i;
+        for (; at && span[at - 1] > took; --at) span[at] = span[at - 1];
+        span[at] = took;
+    }
+    const u64 usual_us = span[TIMES / 2] / 1000;
+    const u64 all_us = (nsclock::now() - start) / 1000;
+    const u64 passed = ticks_so_far(&count) - ticks, wanted = all_us * count / 1000 / clock::TICK_MS;
+    const u64 beats = stats().early_beats - early;
+    const bool precise = !nsclock::uses_tsc() || (beats >= TIMES / 4 && usual_us < SPAN_MS * 1000ull + 2500);
+    const bool ok = !too_short && precise && passed * 2 >= wanted && passed <= wanted + wanted / 4 + 2 * count;
+    serial::printf("[sched] %u sleeps of %u ms took %lu us as a rule, %lu us on average, worst %lu us, %lu early beats; %lu ticks where %lu belong\n", TIMES, SPAN_MS, usual_us, all_us / TIMES, worst / 1000, beats, passed, wanted);
+    serial::printf("[selftest] short sleeps: %s\n", ok ? "ok" : "MISMATCH");
+    return ok;
+}
+
 bool test_wake_latency() {
     CoreInfo cores_list[MAX_CORES_LISTED];
     u32 c = cores(cores_list, MAX_CORES_LISTED);
@@ -613,6 +650,7 @@ void orchestrator(void*) {
         ok = false;
     }
     ok = test_wake_latency() && ok;
+    ok = test_short_sleep() && ok;
     u64 b = boosts();
     serial::printf("[sched] priority boosts performed: %lu\n", b);
     ok = ok && b > 0;

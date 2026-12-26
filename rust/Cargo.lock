@@ -40,6 +40,9 @@ dependencies = [
 [[package]]
 name = "aphelion"
 version = "0.1.0"
+dependencies = [
+ "canvas",
+]
 
 [[package]]
 name = "autocfg"
@@ -67,6 +70,10 @@ checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
  "generic-array",
 ]
+
+[[package]]
+name = "canvas"
+version = "0.1.0"
 
 [[package]]
 name = "cc"
@@ -139,6 +146,14 @@ name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+
+[[package]]
+name = "cornea"
+version = "0.1.0"
+dependencies = [
+ "aphelion",
+ "canvas",
+]
 
 [[package]]
 name = "cpufeatures"
@@ -695,6 +710,13 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+
+[[package]]
+name = "sextant"
+version = "0.1.0"
+dependencies = [
+ "aphelion",
+]
 
 [[package]]
 name = "sha2"

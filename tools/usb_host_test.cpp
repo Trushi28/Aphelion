@@ -1,6 +1,10 @@
 #include <cosmos/diskmap.hpp>
 #include <cosmos/usbproto.hpp>
 #include <cosmos/usbkeys.hpp>
+#include <cosmos/hid.hpp>
+#include <cosmos/ps2mouse.hpp>
+#include <initializer_list>
+#include <string>
 #include <cosmos/keymap.hpp>
 #include <stdio.h>
 #include <stdlib.h>
@@ -368,23 +372,27 @@ static void malformed_usb_tests() {
 }
 
 struct Typed {
-    usbkeys::Keys keys;
-    input::Set1Decoder decoder;
+    hid::Device hid;
+    usbkeys::Board keys;
     input::Key got[64];
     u32 count = 0;
+    u32 changes = 0;
 
-    void take(const u8* codes, u32 n) {
+    Typed() { (void)hid.learn(hid::BOOT_KEYBOARD, sizeof(hid::BOOT_KEYBOARD)); }
+    void take(const hid::Change& c) {
         input::Key k;
-        for (u32 i = 0; i < n; ++i) if (decoder.feed(codes[i], &k) && count < 64) got[count++] = k;
+        ++changes;
+        if (keys.change(static_cast<u8>(c.code), c.a, &k) && count < 64) got[count++] = k;
     }
+    void raw(const u8* r, u32 n) { hid.feed(r, n, [this](const hid::Change& c) { take(c); }); }
+    void let_go() { hid.let_go([this](const hid::Change& c) { take(c); }); }
     void report(u8 held, u8 a = 0, u8 b = 0, u8 c = 0, u8 d = 0, u8 e = 0, u8 f = 0) {
         const u8 r[8] = {held, 0, a, b, c, d, e, f};
-        u8 codes[usbkeys::MOST_CODES];
-        take(codes, keys.report(r, 8, codes));
+        raw(r, 8);
     }
     void again() {
-        u8 codes[usbkeys::MOST_CODES];
-        take(codes, keys.again(codes));
+        input::Key k;
+        if (keys.again(&k) && count < 64) got[count++] = k;
     }
 };
 
@@ -455,7 +463,7 @@ static void key_tests() {
     expect(t.count == 0, "keys: letting go of the newest key ends the repeat");
     Typed lock;
     lock.report(0, 0x39);
-    expect(!lock.keys.holding() && lock.decoder.caps_on(), "keys: caps lock turns on and does not repeat");
+    expect(!lock.keys.holding() && (lock.keys.lights() & 2), "keys: caps lock turns on and does not repeat");
     lock.report(0);
     lock.report(0, 4);
     expect(lock.count == 1 && lock.got[0].cp == 'A', "keys: caps lock turns letters over");
@@ -466,10 +474,12 @@ static void key_tests() {
     held.report(0x01);
     held.report(0x01, 6);
     expect(held.count == 2 && held.got[1].ctrl(), "keys: one control key is let go, the other still counts");
-    u8 codes[usbkeys::MOST_CODES];
     const u8 bytes[8] = {0xFF, 0, 4, 5, 6, 7, 8, 9};
-    usbkeys::Keys cut;
-    expect(cut.report(bytes, 2, codes) == 0 && cut.report(bytes, 3, codes) == 8 + 4 + 1 && cut.report(bytes, 0, codes) == 0, "keys: a cut report is ignored or read as far as it goes");
+    Typed cut;
+    cut.raw(bytes, 0);
+    const u32 none = cut.changes;
+    cut.raw(bytes, 3);
+    expect(!none && cut.changes == 9 && cut.count == 1, "keys: a cut report is ignored or read as far as it goes");
 
     for (u32 round = 0; round < 20000; ++round) {
         Typed r;
@@ -478,16 +488,70 @@ static void key_tests() {
             u8* d = static_cast<u8*>(malloc(9));
             const u32 n = roll(10);
             for (u32 j = 0; j < 9; ++j) d[j] = static_cast<u8>(roll(4) ? roll(0x70) : roll(256));
-            u8 out[usbkeys::MOST_CODES];
-            most = most && r.keys.report(d, n, out) <= usbkeys::MOST_CODES;
-            most = most && r.keys.again(out) <= 2;
+            const u32 before = r.changes;
+            r.raw(d, n);
+            most = most && r.changes - before <= 8 + 6 + 6;
+            r.again();
             free(d);
         }
-        u8 out[usbkeys::MOST_CODES];
-        (void)r.keys.let_go(out);
-        if (!most || r.keys.holding() || r.keys.let_go(out)) expect(false, "keys: random reports stay in bounds and can all be let go");
+        r.let_go();
+        const u32 before = r.changes;
+        r.let_go();
+        if (!most || r.keys.holding() || r.changes != before) expect(false, "keys: random reports stay in bounds and can all be let go");
     }
     expect(true, "keys: 20000 keyboards with random reports");
+}
+
+static void scan_tests() {
+    bool ok = true;
+    for (u32 usage = 4; usage < 256; ++usage) {
+        const u16 code = usbkeys::code_of(static_cast<u8>(usage));
+        if (!code || usage == 0x32) continue;
+        for (bool up : {false, true}) {
+            usbkeys::ScanReader r;
+            u8 got = 0;
+            bool down = up;
+            if (code & usbkeys::E0) ok = ok && !r.feed(0xE0, &got, &down);
+            ok = ok && r.feed(static_cast<u8>((code & 0x7F) | (up ? 0x80 : 0)), &got, &down) && got == usage && down == !up;
+        }
+    }
+    expect(ok, "scan: every key of the old kind has the name it has on USB");
+    usbkeys::ScanReader r;
+    u8 usage = 0;
+    bool down = false, told = false;
+    for (u8 b : {0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5, 0xE0, 0x2A, 0xE0, 0xB6, 0xFA, 0xFE, 0x00, 0xFF}) told = told || r.feed(b, &usage, &down);
+    expect(!told && r.feed(0x1E, &usage, &down) && usage == 4 && down, "scan: pause, made-up shifts and answers of the keyboard are no keys");
+}
+
+static std::string g_told;
+static void tell(const hid::Change& c) {
+    const char* names[] = {"key", "media", "button", "move", "place", "wheel"};
+    g_told += std::string(names[static_cast<int>(c.event)]) + " " + std::to_string(c.code) + " " + std::to_string(c.a) + " " + std::to_string(c.b) + ";";
+}
+static std::string mouse(ps2mouse::Decoder& m, std::initializer_list<u8> bytes, u64 at = 0) {
+    g_told.clear();
+    for (u8 b : bytes) m.feed(b, at, &tell);
+    return g_told;
+}
+
+static void mouse_tests() {
+    ps2mouse::Decoder m;
+    m.become(ps2mouse::PLAIN);
+    expect(mouse(m, {0x09, 5, 3}) == "move 0 5 -3;button 1 1 0;", "mouse: up is up, and it moves before it presses");
+    expect(mouse(m, {0x38, 0xFF, 0xFE}) == "move 0 -1 2;button 1 0 0;", "mouse: left and down");
+    expect(mouse(m, {0xC8, 9, 9, 0x08, 0, 0}).empty(), "mouse: a step that ran over is no step");
+    expect(mouse(m, {0x01, 0x02, 0x08, 1, 0}) == "move 0 1 0;", "mouse: bytes that cannot start a packet are skipped");
+    expect(mouse(m, {0x08, 1}, 1000).empty() && mouse(m, {0x08, 2, 0}, 1000 + ps2mouse::GAP_NS + 1) == "move 0 2 0;", "mouse: after a pause a new packet starts");
+    m.become(ps2mouse::WHEEL);
+    expect(mouse(m, {0x08, 0, 0, 0xFF, 0x08, 0, 0, 1}) == "wheel 0 120 0;wheel 0 -120 0;", "mouse: the wheel away from you is up");
+    m.become(ps2mouse::FIVE_BUTTONS);
+    expect(mouse(m, {0x08, 0, 0, 0x3F, 0x08, 0, 0, 0x02, 0x08, 0, 0, 0x0E}) == "button 4 1 0;button 5 1 0;wheel 0 120 0;button 4 0 0;button 5 0 0;wheel 0 0 120;wheel 0 0 -120;", "mouse: five buttons and a wheel that tilts");
+    u64 told = 0;
+    for (u32 i = 0; i < 300000; ++i) {
+        if (!roll(1000)) m.become(static_cast<u8>(roll(5)));
+        m.feed(static_cast<u8>(roll(256)), roll(3) ? 0 : i * 100000000ull, [&told](const hid::Change& c) { told += c.a >= -15360 && c.a <= 15360 ? 1 : 1000000000; });
+    }
+    expect(told > 10000 && told < 1000000000, "mouse: 300,000 random bytes");
 }
 
 int main() {
@@ -501,5 +565,7 @@ int main() {
     pipe_tests();
     malformed_usb_tests();
     key_tests();
+    scan_tests();
+    mouse_tests();
     return g_failures ? 1 : 0;
 }
