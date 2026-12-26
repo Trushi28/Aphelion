@@ -436,6 +436,14 @@ int main(void) {
         check(!CloseHandle(h) && GetLastError() == ERROR_INVALID_HANDLE, "closing twice fails");
     }
 
+    WIN32_FILE_ATTRIBUTE_DATA copied;
+    check(CopyFileA("A:\\sysio.exe", "copied.exe", TRUE) && GetFileAttributesExA("copied.exe", GetFileExInfoStandard, &copied) && copied.nFileSizeLow == (DWORD)size.QuadPart, "the program copies a file out of its own folder");
+    SetLastError(0);
+    check(!CopyFileA("A:\\sysio.exe", "copied.exe", TRUE) && GetLastError() == ERROR_FILE_EXISTS, "but not over another one unless asked");
+    SetLastError(0);
+    check(!CopyFileA("A:\\nosuch.bin", "copied.exe", FALSE) && GetLastError() == ERROR_FILE_NOT_FOUND && GetFileAttributesExA("copied.exe", GetFileExInfoStandard, &copied) && copied.nFileSizeLow == (DWORD)size.QuadPart, "a missing file leaves the target alone");
+    check(DeleteFileA("copied.exe"), "the copy can be deleted");
+
     WIN32_FIND_DATAA fd;
     HANDLE s = FindFirstFileA("A:\\*.exe", &fd);
     int found_self = 0;
@@ -1750,7 +1758,10 @@ static void machine(void) {
     MEMORYSTATUSEX status;
     SYSTEMTIME now, back;
     FILETIME a, b, last;
-    int i, forward = 1, fine = 0;
+    LARGE_INTEGER rate, before, after, end, first;
+    ULARGE_INTEGER origin;
+    LONGLONG early, late, least, most;
+    int i, forward = 1, fine = 0, steady = 1;
     GetSystemInfo(&info);
     check(info.dwPageSize == 4096 && info.dwAllocationGranularity == 65536 && info.dwNumberOfProcessors >= 1 && info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64, "the system information describes this machine");
     status.dwLength = sizeof status;
@@ -1766,6 +1777,24 @@ static void machine(void) {
         last = a;
     }
     check(forward && fine, "the precise clock moves forward in steps below a millisecond");
+    QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&end);
+    end.QuadPart += rate.QuadPart * 45 / 1000;
+    for (i = 0; i == 0 || after.QuadPart < end.QuadPart; i++) {
+        ULARGE_INTEGER x;
+        QueryPerformanceCounter(&before);
+        GetSystemTimePreciseAsFileTime(&a);
+        QueryPerformanceCounter(&after);
+        x.LowPart = a.dwLowDateTime, x.HighPart = a.dwHighDateTime;
+        if (i == 0) first = before, origin = x;
+        early = (LONGLONG)(x.QuadPart - origin.QuadPart) - (after.QuadPart - first.QuadPart) * 10000000 / rate.QuadPart;
+        late = (LONGLONG)(x.QuadPart - origin.QuadPart) - (before.QuadPart - first.QuadPart) * 10000000 / rate.QuadPart;
+        if (i == 0) least = early, most = late;
+        if (early > least) least = early;
+        if (late < most) most = late;
+        steady = steady && least <= most + 1000;
+    }
+    check(steady, "the precise clock keeps step with the performance counter");
     GetSystemTime(&now);
     check(SystemTimeToFileTime(&now, &a) && FileTimeToSystemTime(&a, &back) && !memcmp(&now, &back, sizeof now) && now.wYear >= 1970, "calendar time converts both ways");
     GetSystemTimeAsFileTime(&b);

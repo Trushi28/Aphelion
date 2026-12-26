@@ -144,7 +144,7 @@ $(USER_DIR)/linuxpie.elf: tools/elf-samples/linux.cpp
 
 CARGO ?= cargo
 RUST_TARGET := x86_64-unknown-linux-gnu
-RUST_SOURCES := $(wildcard rust/Cargo.* rust/*/Cargo.toml rust/*/build.rs rust/aphelion/program.ld rust/*/src/*.rs rust/*/src/bin/*.rs)
+RUST_SOURCES := $(wildcard rust/Cargo.* rust/.cargo/config.toml rust/*/Cargo.toml rust/*/build.rs rust/aphelion/program.ld rust/*/src/*.rs rust/*/src/bin/*.rs)
 RUST_OUT := $(BUILD)/rust/$(RUST_TARGET)/release
 $(RUST_OUT)/moons: $(RUST_SOURCES)
 	cd rust && RUSTFLAGS="-C relocation-model=static" CARGO_TARGET_DIR=$(abspath $(BUILD)/rust) $(CARGO) build --offline --locked --release --target $(RUST_TARGET)

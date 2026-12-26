@@ -151,6 +151,7 @@ bool read_clock(pehost::Clock* out) {
     out->frequency = 10000000;
     out->wall_valid = (record.flags & userabi::CLOCK_WALL_VALID) != 0;
     out->wall_ms = out->wall_valid ? record.wall_ms : 0;
+    out->uptime_ms = record.uptime_ms;
     out->cores = static_cast<u32>(record.flags >> userabi::CLOCK_CORES_SHIFT) & userabi::CLOCK_CORES_MASK;
     return true;
 }

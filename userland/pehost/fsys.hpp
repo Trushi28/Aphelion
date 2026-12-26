@@ -320,27 +320,35 @@ inline i64 write_at(i64 handle, u64 offset, const void* buffer, u64 length) {
 }
 
 inline u32 copy_file(const Resolved& from, const Resolved& to, bool fail_if_exists) {
-    if (to.program || to.length == 0) return E_ACCESS_DENIED;
-    Opened source;
-    u32 e = open_path(from, ACCESS_GENERIC_READ, OPEN_EXISTING, 0, &source);
-    if (e) return e;
-    if (source.info.kind == FS_DIRECTORY) {
-        g_runtime->fs_close(source.handle);
+    if (to.program || to.length == 0 || (from.program && from.length == 0)) return E_ACCESS_DENIED;
+    Opened source{};
+    u32 e = 0;
+    if (from.program) {
+        u64 size = 0;
+        source.handle = g_runtime->file_open ? g_runtime->file_open(from.rel, &size) : -1;
+        if (source.handle < 0) return E_FILE_NOT_FOUND;
+    } else {
+        e = open_path(from, ACCESS_GENERIC_READ, OPEN_EXISTING, 0, &source);
+        if (e) return e;
+    }
+    auto close_source = [&] { from.program ? g_runtime->file_close(source.handle) : g_runtime->fs_close(source.handle); };
+    if (!from.program && source.info.kind == FS_DIRECTORY) {
+        close_source();
         return E_ACCESS_DENIED;
     }
     Opened target;
     e = open_path(to, ACCESS_GENERIC_WRITE | ACCESS_GENERIC_READ, fail_if_exists ? CREATE_NEW : CREATE_ALWAYS, 0, &target);
     if (e) {
-        g_runtime->fs_close(source.handle);
+        close_source();
         return e;
     }
     u8 chunk[1024];
     u64 offset = 0;
     u32 result = 0;
     for (;;) {
-        i64 got = read_at(source.handle, offset, chunk, sizeof(chunk));
+        i64 got = from.program ? g_runtime->file_read(source.handle, offset, chunk, sizeof(chunk)) : read_at(source.handle, offset, chunk, sizeof(chunk));
         if (got < 0) {
-            result = translate(got, E_ACCESS_DENIED);
+            result = from.program ? E_ACCESS_DENIED : translate(got, E_ACCESS_DENIED);
             break;
         }
         if (got == 0) break;
@@ -353,7 +361,7 @@ inline u32 copy_file(const Resolved& from, const Resolved& to, bool fail_if_exis
     }
     FsInfo seen{};
     if (result == 0 && g_runtime->fs_set_time && !from.program && g_runtime->fs_stat && g_runtime->fs_stat(source.handle, &seen) == 0) (void)g_runtime->fs_set_time(target.handle, seen.mtime_ms);
-    g_runtime->fs_close(source.handle);
+    close_source();
     g_runtime->fs_close(target.handle);
     return result;
 }

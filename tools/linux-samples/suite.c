@@ -1388,6 +1388,21 @@ static void others(void) {
     clock_gettime(CLOCK_REALTIME, &a);
     gettimeofday(&tv, NULL);
     CHECK(llabs((long long)tv.tv_sec - a.tv_sec) <= 1 && llabs((long long)time(NULL) - a.tv_sec) <= 1 && a.tv_sec > 1700000000);
+    long long least = 0, most = 0, before = 0, wall, after, end;
+    int steady = 1;
+    for (int i = 0; i == 0 || after < end; ++i) {
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        before = a.tv_sec * 1000000000ll + a.tv_nsec;
+        clock_gettime(CLOCK_REALTIME, &a);
+        wall = a.tv_sec * 1000000000ll + a.tv_nsec;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        after = a.tv_sec * 1000000000ll + a.tv_nsec;
+        if (i == 0) least = wall - after, most = wall - before, end = before + 45000000;
+        if (wall - after > least) least = wall - after;
+        if (wall - before < most) most = wall - before;
+        steady = steady && least <= most + 100000;
+    }
+    CHECK(steady);
     clock_gettime(CLOCK_MONOTONIC, &a);
     usleep(5000);
     clock_gettime(CLOCK_MONOTONIC, &b);

@@ -2,6 +2,7 @@ use crate::channel::{Channel, MAX_BYTES, Message};
 use crate::cord::{self, Cord};
 use crate::error::{Error, Result};
 use crate::handle::{Handle, Ready, Rights};
+use crate::time;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -237,6 +238,12 @@ impl Comet {
     }
 
     pub fn call(&self, place: &str, port: u16) -> Outcome<Line> {
+        self.call_within(place, port, None)
+    }
+
+    /// Gives up as `Why::Silent` when nobody has answered in that time.
+    pub fn call_within(&self, place: &str, port: u16, limit: Option<Duration>) -> Outcome<Line> {
+        let end = limit.map(|l| time::since_start().saturating_add(l));
         let mut kept = None;
         self.send(Request::new(Kind::Call, "", place, port), || {
             let (mine, theirs) = Cord::pair(ROOM, 0)?;
@@ -247,9 +254,16 @@ impl Comet {
         let mut b = [0; HELLO];
         let mut have = 0;
         while have < HELLO {
-            match cord.read(&mut b[have..]).unwrap_or(0) {
-                0 => return Err(Why::Broken),
-                n => have += n,
+            match cord.try_read(&mut b[have..]) {
+                Err(Error::NotReady) => {
+                    let left = end.map(|e| e.saturating_sub(time::since_start()));
+                    if left.is_some_and(|l| l.is_zero()) {
+                        return Err(Why::Silent);
+                    }
+                    let _ = cord.0.wait(Ready::READABLE, left);
+                }
+                Ok(0) | Err(_) => return Err(Why::Broken),
+                Ok(n) => have += n,
             }
         }
         let hello = Hello::read(&b).ok_or(Why::Broken)?;

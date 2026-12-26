@@ -139,18 +139,9 @@ inline u32 processors() {
 }
 
 inline u64 precise_time() {
-    constexpr u64 STEP = 10000000;
-    static volatile u64 offset = 0;
     Clock c;
     if (!read_clock(&c)) return 0;
-    u64 ticks = ticks_of(c);
-    if (!c.wall_valid) return ticks;
-    u64 seen = filetime_of(c.wall_ms) - ticks;
-    u64 held = __atomic_load_n(&offset, __ATOMIC_RELAXED);
-    while (held == 0 || seen > held || held - seen > STEP) {
-        if (__atomic_compare_exchange_n(&offset, &held, seen, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return seen + ticks;
-    }
-    return held + ticks;
+    return ticks_of(c) + (c.wall_valid ? filetime_of(c.wall_ms - c.uptime_ms) : 0);
 }
 
 inline bool narrow_name(const u16* wide, char* out) {

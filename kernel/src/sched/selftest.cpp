@@ -249,9 +249,21 @@ void mutex_waiter(void*) {
 
 void exit_with_arg(void* arg) { exit_with(static_cast<i32>(reinterpret_cast<u64>(arg))); }
 
-void sleepy_exit(void*) {
-    sleep_ms(300);
+constexpr u32 JOIN_CROWDS = 8, JOIN_CROWD = 40;
+struct { u32 release, crowd; } g_join_rig;
+
+void held_exit(void*) {
+    while (!__atomic_load_n(&g_join_rig.release, __ATOMIC_SEQ_CST)) sleep_ms(1);
     exit_with(7);
+}
+
+void crowd_member(void*) { __atomic_fetch_add(&g_join_rig.crowd, 1u, __ATOMIC_SEQ_CST); }
+
+void crowded_exit(void*) {
+    sleep_ms(5);
+    for (u32 i = 0; i < JOIN_CROWD; ++i)
+        while (!spawn("join-crowd", &crowd_member, nullptr)) sleep_ms(1);
+    exit_with(5);
 }
 
 void quiet_return(void*) {}
@@ -409,36 +421,56 @@ bool test_mutex() {
     return ok;
 }
 
+bool join_step(u32 step, JoinResult got, JoinResult want, i32 status, i32 wanted) {
+    if (got == want && (want != JoinResult::Exited || status == wanted)) return true;
+    serial::printf("[sched] join: step %u gave result %u and status %d, wanted %u and %d\n",
+                   step, static_cast<unsigned>(got), status, static_cast<unsigned>(want), wanted);
+    return false;
+}
+
 bool test_join() {
     bool ok = true;
     i32 status = -1;
 
     Satellite* a = spawn("join-exit", &exit_with_arg, reinterpret_cast<void*>(42ull));
-    ok = ok && a != nullptr;
-    u32 aid = a ? a->id : 0;
-    ok = ok && join(aid, &status, 2000) == JoinResult::Exited && status == 42;
+    const u32 aid = a ? a->id : 0;
+    JoinResult r = join(aid, &status, 2000);
+    ok = join_step(1, r, JoinResult::Exited, status, 42) && ok;
     status = -1;
-    ok = ok && join(aid, &status, 0) == JoinResult::Exited && status == 42;
+    r = join(aid, &status, 0);
+    ok = join_step(2, r, JoinResult::Exited, status, 42) && ok;
 
     Satellite* b = spawn("join-return", &quiet_return, nullptr);
-    ok = ok && b != nullptr;
     status = -1;
-    ok = ok && join(b ? b->id : 0, &status, 2000) == JoinResult::Exited && status == 0;
+    r = join(b ? b->id : 0, &status, 2000);
+    ok = join_step(3, r, JoinResult::Exited, status, 0) && ok;
 
-    ok = ok && join(0, &status, 10) == JoinResult::Unknown;
-    ok = ok && join(0x7FFFFFF0u, &status, 10) == JoinResult::Unknown;
-    ok = ok && join(current_id(), &status, 10) == JoinResult::Self;
+    ok = join_step(4, join(0, &status, 10), JoinResult::Unknown, 0, 0) && ok;
+    ok = join_step(5, join(0x7FFFFFF0u, &status, 10), JoinResult::Unknown, 0, 0) && ok;
+    ok = join_step(6, join(current_id(), &status, 10), JoinResult::Self, 0, 0) && ok;
 
-    Satellite* c = spawn("join-sleepy", &sleepy_exit, nullptr);
-    ok = ok && c != nullptr;
-    u32 cid = c ? c->id : 0;
-    u64 t0 = clock::uptime_ms();
-    ok = ok && join(cid, &status, 20) == JoinResult::TimedOut;
+    g_join_rig.release = 0;
+    Satellite* c = spawn("join-held", &held_exit, nullptr);
+    const u32 cid = c ? c->id : 0;
+    const u64 t0 = clock::uptime_ms();
+    ok = join_step(7, join(cid, &status, 20), JoinResult::TimedOut, 0, 0) && ok;
     ok = ok && clock::uptime_ms() - t0 >= 20;
+    __atomic_store_n(&g_join_rig.release, 1u, __ATOMIC_SEQ_CST);
     status = -1;
-    ok = ok && join(cid, &status, 3000) == JoinResult::Exited && status == 7;
+    r = join(cid, &status, 3000);
+    ok = join_step(8, r, JoinResult::Exited, status, 7) && ok;
 
-    serial::printf("[sched] join: exit status 42 and 7 delivered, natural return gives 0, unknown/self/timeout reported\n");
+    g_join_rig.crowd = 0;
+    for (u32 i = 0; i < JOIN_CROWDS; ++i) {
+        Satellite* d = spawn("join-crowded", &crowded_exit, nullptr);
+        status = -1;
+        r = join(d ? d->id : 0, &status, 3000);
+        ok = join_step(9 + i, r, JoinResult::Exited, status, 5) && ok;
+        ok = wait_for(&g_join_rig.crowd, (i + 1) * JOIN_CROWD, 3000) && ok;
+    }
+
+    serial::printf("[sched] join: exit status 42 and 7 delivered, natural return gives 0, unknown/self/timeout reported, %u ends found in crowds of %u\n",
+                   JOIN_CROWDS, JOIN_CROWD);
     serial::printf("[selftest] join: %s\n", ok ? "ok" : "MISMATCH");
     return ok;
 }

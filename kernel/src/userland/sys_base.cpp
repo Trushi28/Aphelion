@@ -64,7 +64,7 @@ i64 sys_clock(idt::Frame* f) {
     userabi::ClockRecord record{};
     record.uptime_ms = clock::uptime_ms();
     bool wall = clock::wall_valid();
-    record.wall_ms = wall ? clock::now_ms() : 0;
+    record.wall_ms = wall ? clock::wall_at(record.uptime_ms) : 0;
     record.tsc_khz = timesrc::tsc_khz();
     record.flags = (wall ? userabi::CLOCK_WALL_VALID : 0) | (userabi::tsc_usable(record.tsc_khz, timesrc::last().assumed, cpu::invariant_tsc() && nsclock::uses_tsc()) ? userabi::CLOCK_TSC_USABLE : 0) |
                    ((percore::cores_seen() & userabi::CLOCK_CORES_MASK) << userabi::CLOCK_CORES_SHIFT);

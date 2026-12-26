@@ -285,6 +285,7 @@ void faults() {
 
 u64 g_time_ms;
 u64 g_time_ns;
+u64 g_time_up;
 
 bool fake_clock(pehost::Clock* out) {
     out->counter = g_time_ns;
@@ -292,6 +293,7 @@ bool fake_clock(pehost::Clock* out) {
     out->wall_ms = g_time_ms;
     out->wall_valid = true;
     out->cores = 6;
+    out->uptime_ms = g_time_up;
     return true;
 }
 
@@ -303,18 +305,19 @@ void times() {
     bool forward = true, close_by = true, fine = false;
     u64 start_ms = 1700000000000ull;
     for (u32 i = 0; i < 200000; ++i) {
-        g_time_ns = 5000000000ull + i * 137;
         u64 true_ns = i * 137ull + 3400000;
-        g_time_ms = start_ms + true_ns / 10000000 * 10;
+        g_time_ns = 5000000000ull + true_ns;
+        g_time_up = 5000 + true_ns / 10000000 * 10;
+        g_time_ms = start_ms + g_time_up - 5000;
         u64 now, coarse;
         GetSystemTimePreciseAsFileTime(reinterpret_cast<u32*>(&now));
         GetSystemTimeAsFileTime(reinterpret_cast<u32*>(&coarse));
         forward = forward && now >= last && now >= coarse;
-        close_by = close_by && now <= (start_ms + pehost::FILETIME_UNIX_EPOCH_MS) * 10000 + true_ns / 100 + 1;
+        close_by = close_by && now == (start_ms + pehost::FILETIME_UNIX_EPOCH_MS) * 10000 + true_ns / 100;
         if (i && now != last && now - last <= 2) fine = true;
         last = now;
     }
-    expect(forward && close_by && fine, "the precise time moves in steps of 100 ns, never goes back, and is never behind the ordinary time nor ahead of the truth");
+    expect(forward && close_by && fine, "the precise time moves in steps of 100 ns, never goes back, and is never behind the ordinary time and is exactly the truth");
     expect(GetActiveProcessorCount(0xFFFF) == 6, "the processor count comes from the kernel");
     pehost::SystemTime s{ 2000, 2, 0, 29, 23, 59, 58, 999 };
     u64 ticks = 0;

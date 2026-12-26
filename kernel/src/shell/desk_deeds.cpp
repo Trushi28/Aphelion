@@ -12,11 +12,6 @@ constexpr char MOMENT[] = "/.desk/moment";
 
 void root_of(const Desk& d, Out& out) { out.add(d.realm->name()).put(':'); }
 
-bool exists(Desk& d, const char* path) {
-    nebula::Info info{};
-    return nebula::stat(d.session, path, &info) == Status::Ok;
-}
-
 Status swap(Desk& d, const char* path, const char* blob) {
     nebula::Blob now{}, old{};
     Status st = nebula::read_file(d.session, path, &now);
@@ -252,6 +247,11 @@ void say(Desk& d, const char* what, const char* subject, Status st) {
     Text<320> t;
     t.add(what).add(subject).add(": ").add(nebula::status_text(st));
     say(d, t.s, true);
+}
+
+bool exists(Desk& d, const char* path) {
+    nebula::Info info{};
+    return nebula::stat(d.session, path, &info) == Status::Ok;
 }
 
 void path_in(const Desk& d, const char* group, const char* name, Out& out) {

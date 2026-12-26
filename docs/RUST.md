@@ -1,6 +1,6 @@
 # Native programs in Rust
 
-`rust/aphelion` is a crate for programs that run on Aphelion itself, without the Linux host. It has no dependencies, is
+`rust/aphelion` is a crate for programs that run on Aphelion itself, without the Linux host. It needs no other crate, is
 `no_std` with `alloc`, and calls the kernel through the table in [RING3.md](RING3.md).
 
 ```rust
@@ -52,10 +52,18 @@ build/stellarfs put disk.img /NAME.apx build/rust/NAME.apx
 
 `apxpack` turns the finished ELF file into an APX image, the same step the C++ programs take.
 
+## Crates from others
+
+Nothing is downloaded when you build. Copies of the crates that `rust/seal` needs are in `rust/vendor`, with their licences, and Cargo compares
+each file with its checksum. `tools/vendor.py` makes the folder again after a change to a version; it needs the internet, leaves out
+tests and examples, and keeps 20 crates by name only because Cargo wants to see them although nothing here uses them.
+
+TLS needs more stack than the 32 KiB a program starts with. Call it from a thread, which has 256 KiB.
+
 ## Limits
 
-- No `std`, so crates that need it do not build. Crates that are `no_std` with `alloc` should; none has been tried.
+- No `std`, so crates that need it do not build. Crates that are `no_std` with `alloc` usually do: `rustls` and the RustCrypto crates run in `bring`.
 - The compiler runs on Linux, not on Aphelion.
 - A panic ends the program; it cannot be caught.
 - A thread that nobody joins keeps its stack until the program ends.
-- The network is `aphelion::comet`, with calls, visitors, letters and names. There is no TLS and no HTTP library; `rust/comet/src/http.rs` has the little that `bring` needs.
+- The network is `aphelion::comet`, with calls, visitors, letters and names. `seal::Talk` puts TLS over any line. There is no HTTP library; `rust/comet/src/http.rs` has the little that `bring` needs.

@@ -335,7 +335,9 @@ bool child_clock(pehost::Clock* out) {
     if (lx(228, 1, reinterpret_cast<u64>(mono)) != 0 || lx(228, 0, reinterpret_cast<u64>(wall)) != 0) return false;
     out->counter = mono[0] * 1000000000ull + mono[1];
     out->frequency = 1000000000ull;
-    out->wall_ms = wall[0] * 1000ull + wall[1] / 1000000ull;
+    out->uptime_ms = mono[0] * 1000ull + mono[1] / 1000000ull;
+    static const u64 base = wall[0] * 1000ull + wall[1] / 1000000ull - out->uptime_ms;
+    out->wall_ms = base + out->uptime_ms;
     out->wall_valid = true;
     return true;
 }

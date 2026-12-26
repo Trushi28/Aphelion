@@ -363,6 +363,7 @@ bool make_twice(Desk& d);
 bool save_page(Desk& d, const char* path, const char* title, const char* text, u64 size);
 bool new_page(Desk& d, const char* folder, const char* name, const char* text, u64 size, Out* path);
 void work_folder(const Desk& d, Out& out);
+bool exists(Desk& d, const char* path);
 bool undo(Desk& d);
 bool redo(Desk& d);
 void empty_gone(Desk& d);

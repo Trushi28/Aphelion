@@ -549,8 +549,14 @@ i64 futex_wake(volatile u32*) {
     return 0;
 }
 u64 clock_ns() { return host_ns(); }
+u64 g_wall_base_ms = 0;
 i64 clock(userabi::ClockRecord* out) {
     *out = userabi::ClockRecord{};
+    if (g_wall_base_ms) {
+        out->uptime_ms = host_ns() / 10000000 * 10;
+        out->wall_ms = g_wall_base_ms + out->uptime_ms;
+        out->flags = userabi::CLOCK_WALL_VALID;
+    }
     return 0;
 }
 void yield() { sched_yield(); }
@@ -2461,6 +2467,25 @@ void sharing_checks() {
     good = good && time.seconds == 0 && time.nanoseconds == 11000000 && host_call(lx::SYS_clock_gettime, own_clock, g_mine + STRUCT_AT) == 0 && host_call(lx::SYS_clock_gettime, strange, g_mine + STRUCT_AT) == lx::EINVAL;
     good = good && host_call(lx::SYS_clock_gettime, 3, g_mine + STRUCT_AT) == 0 && *reinterpret_cast<i64*>(mine(STRUCT_AT + 8)) == 3000000;
     expect(good, "processor time is reported for a program, its threads and its children");
+    os::g_wall_base_ms = 1700000000123ull;
+    auto read_ns = [&](u64 clock) {
+        lx::Timespec t{};
+        good = host_call(lx::SYS_clock_gettime, clock, g_mine + STRUCT_AT) == 0 && good;
+        __builtin_memcpy(&t, mine(STRUCT_AT), sizeof(t));
+        return t.seconds * 1000000000ll + t.nanoseconds;
+    };
+    good = true;
+    for (const i64 until = read_ns(1) + 45000000;;) {
+        const i64 before = read_ns(1), wall = read_ns(0), after = read_ns(1);
+        i64 rough[2] = {};
+        good = host_call(lx::SYS_gettimeofday, g_mine + STRUCT_AT) == 0 && good;
+        __builtin_memcpy(rough, mine(STRUCT_AT), sizeof(rough));
+        const i64 last = read_ns(1), base = 1700000000123000000ll, second = rough[0] * 1000000000ll + rough[1] * 1000;
+        good = good && wall >= base + before && wall <= base + after && second + 1000 > base + after && second <= base + last;
+        if (!good || after > until) break;
+    }
+    os::g_wall_base_ms = 0;
+    expect(good, "the wall clock runs exactly with the nanosecond clock while the kernel's own moves in steps of 10 ms");
     lx::task::g_waited = lx::Spent{};
 
     good = true;

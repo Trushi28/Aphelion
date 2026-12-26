@@ -113,10 +113,9 @@ u64 ticked_ms() { return __atomic_load_n(&g_ticks, __ATOMIC_RELAXED) * TICK_MS; 
 
 u32 grain_ms() { return nsclock::uses_tsc() ? 1 : TICK_MS; }
 
-u64 now_ms() {
-    if (!wall_valid()) return 0;
-    return __atomic_load_n(&g_base_ms, __ATOMIC_RELAXED) + uptime_ms();
-}
+u64 wall_at(u64 uptime) { return wall_valid() ? __atomic_load_n(&g_base_ms, __ATOMIC_RELAXED) + uptime : 0; }
+
+u64 now_ms() { return wall_at(uptime_ms()); }
 
 u64 boot_wall_ms() { return g_boot_wall_ms; }
 

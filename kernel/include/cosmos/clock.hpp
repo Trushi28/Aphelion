@@ -10,6 +10,7 @@ void sync();
 void tick(u32 apic_id);
 
 bool wall_valid();
+u64 wall_at(u64 uptime);
 u64 now_ms();
 u64 uptime_ms();
 u64 ticked_ms();

@@ -8,7 +8,7 @@ STELLARFS="${STELLARFS:-build/stellarfs}"
 ACCEL="${ACCEL:-tcg}"
 LOG_DIR="${LOG_DIR:-build/ci-logs}"
 case "$ACCEL" in tcg) JOBS="${JOBS:-3}" ;; kvm) JOBS="${JOBS:-6}" ;; *) echo "unknown ACCEL: $ACCEL (tcg or kvm)" >&2; exit 2 ;; esac
-for f in "$ISO" "$STELLARFS"; do [ -e "$f" ] || { echo "$f is missing: run make iso and make stellarfs" >&2; exit 2; }; done
+for f in "$ISO" "$STELLARFS" build/userland/bring.apx; do [ -e "$f" ] || { echo "$f is missing: run make iso and make stellarfs" >&2; exit 2; }; done
 
 mkdir -p "$LOG_DIR"
 DIR="$(mktemp -d)"
@@ -26,13 +26,14 @@ case "$WANTED" in all | *mac*)
 esac
 
 cat >"$DIR/session.py" <<'PY'
-import hashlib, http.client, http.server, os, random, re, select, socket, struct, subprocess, sys, threading, time
+import atexit, hashlib, http.client, http.server, os, random, re, select, socket, ssl, struct, subprocess, sys, threading, time
 
 name, root, iso, stellarfs, accel, cores = sys.argv[1:7]
 here = os.path.join(root, name)
 os.makedirs(here)
 ROWS, COLS = 100, 200
 PEST = "build/rust/pest.apx"
+BRING = os.environ.get("BRING", "build/userland/bring.apx")
 exec(open("tools/glass.py").read())
 slow = 1 if accel == "kvm" else 4
 at = lambda n: os.path.join(here, n)
@@ -61,6 +62,7 @@ class Machine:
                                       "-drive", f"file={self.at('disk')},format=raw,if=none,id=d", "-device", "nvme,serial=a,drive=d", *net,
                                       "-serial", f"unix:{self.at('s')},server=on,wait=off", "-monitor", f"unix:{self.at('m')},server=on,wait=off"],
                                      stdout=subprocess.DEVNULL, stderr=open(self.at("err"), "w"))
+        atexit.register(self.qemu.kill)
         self.serial, self.monitor = self.reach("s"), self.reach("m")
 
     def reach(self, n):
@@ -140,7 +142,7 @@ class Server(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        Server.asked.append((self.path, dict(self.headers)))
+        Server.asked.append((self.path, dict(self.headers), self.server.server_address[1]))
         where = self.path.split("?")[0]
         whole = {"/big.bin": big, "/odd.bin": odd, "/small.txt": small, "/": small, "/caf%C3%A9%20list.txt": small, "/empty.txt": b""}.get(where)
         if whole is not None:
@@ -168,9 +170,20 @@ class Server(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(b"%x;why=not\r\n%s\r\n" % (len(part), part))
                 i += n
             self.wfile.write(b"0\r\nX: y\r\n\r\n")
-        elif where == "/old.bin":
+        elif where in ("/old.bin", "/rude.bin"):
             self.wfile.write(b"HTTP/1.0 200 OK\r\n\r\n" + odd)
+            self.wfile.flush()
+            if where == "/old.bin" and isinstance(self.connection, ssl.SSLSocket):
+                try:
+                    self.connection.unwrap()
+                except OSError:
+                    pass
             self.close_connection = True
+        elif where.startswith("/to/"):
+            self.send_response(301)
+            self.send_header("Location", where[4:].replace("_", "/"))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif where.startswith("/turn"):
             self.send_response(302)
             self.send_header("Location", {"/turn1": "turn2", "/turn2": "/odd.bin"}.get(where, "/turning"))
@@ -197,12 +210,70 @@ class Server(http.server.BaseHTTPRequestHandler):
             self.send_error(404)
 
 
-def serve():
+def serve(sealed=None):
     s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
     s.daemon_threads = True
     s.handle_error = lambda *a: None
+    if sealed:
+        s.socket = sealed.wrap_socket(s.socket, server_side=True, do_handshake_on_connect=False)
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s.server_address[1]
+
+
+class Papers:
+    def __init__(self):
+        self.ca = self.make("ca", None, (-9, 900), ["-addext", "basicConstraints=critical,CA:TRUE"])
+
+    def make(self, name, whose, days, more, kind="ec"):
+        when = lambda d: time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + d * 86400))
+        key = ["ec", "-pkeyopt", "ec_paramgen_curve:P-256"] if kind == "ec" else ["rsa:2048"]
+        paper, secret = at(name + ".pem"), at(name + ".key")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", *key, "-nodes", "-keyout", secret, "-out", paper, "-subj", f"/CN={name}",
+                        "-not_before", when(days[0]), "-not_after", when(days[1]), *more], check=True, capture_output=True)
+        return paper, secret
+
+    def server(self, name, places="IP:10.0.2.2,IP:10.0.2.100", days=(-2, 30), own=False, kind="ec", tune=None):
+        vouched = [] if own else ["-CA", self.ca[0], "-CAkey", self.ca[1]]
+        c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        c.load_cert_chain(*self.make(name, places, days, [*vouched, "-addext", f"subjectAltName={places}", "-addext", "basicConstraints=critical,CA:FALSE"], kind))
+        if tune:
+            tune(c)
+        return serve(c)
+
+
+def between(port, change):
+    """A stranger on the way who hands everything on, except what `change` makes of the answers."""
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 0))
+    s.listen(8)
+
+    def carry(a, b, how):
+        done = 0
+        try:
+            while data := a.recv(16384):
+                changed = how(data, done)
+                done += len(data)
+                if changed is None:
+                    break
+                b.sendall(changed)
+        except OSError:
+            pass
+        for one in (a, b):
+            try:
+                one.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def meet():
+        while True:
+            a, _ = s.accept()
+            b = socket.create_connection(("127.0.0.1", port))
+            threading.Thread(target=carry, args=(a, b, lambda d, n: d), daemon=True).start()
+            threading.Thread(target=carry, args=(b, a, change), daemon=True).start()
+
+    threading.Thread(target=meet, daemon=True).start()
+    return s.getsockname()[1]
 
 
 def free_port(kind=socket.SOCK_STREAM):
@@ -285,7 +356,7 @@ if name in MODELS:
         m.say(f"bring {base}/small.txt", "small 2.txt is on the desk", "a second one gets a name of its own")
         for path, said in (("short.bin", "the line broke before everything was here; nothing was kept"), ("nowhere", r"there is no such thing there \(404\)"), ("turning", "only sends me from one place to the next")):
             m.say(f"bring {base}/{path}", said, f"{path}: the trouble is told")
-        m.say("bring https://10.0.2.2/x", "only talks in secret", "https is refused with a reason")
+        m.say(f"bring https://{base}/x", r"does not talk in secret \(https\) at that port", "a place that cannot talk in secret is told")
         m.say(f"bring 10.0.2.2:{free_port()}/x", "nobody answers at that port", "a closed port is told at once")
         m.say(f"bring {base}/drip.bin", r"↓ drip.bin: \d+% of 976 KiB", "the top line shows how far a slow thing is")
         m.say("comet", rf"→ bring talks to {re.escape(base)}", "comet shows who is talking")
@@ -302,8 +373,74 @@ if name in MODELS:
             m.same(n, bytes)
         left = [n for n in ("short.bin", "drip.bin", "turning", "nowhere") if m.kept(n) is not None]
         check(not left, f"nothing half is left on the disk {left or ''}")
-        h = next(h for p, h in Server.asked if p == "/small.txt")
+        h = next(h for p, h, _ in Server.asked if p == "/small.txt")
         check(h.get("Host") == base and h.get("User-Agent") == "aphelion", "it asks politely")
+elif name == "secret":
+    made = Papers()
+
+    def only(version, ciphers):
+        def tune(c):
+            c.maximum_version = version
+            if version < ssl.TLSVersion.TLSv1_2:
+                c.minimum_version = version
+            c.set_ciphers(ciphers)
+
+        return tune
+
+    good, plain = made.server("good"), serve()
+    aes = made.server("aes", kind="rsa", tune=only(ssl.TLSVersion.TLSv1_2, "ECDHE-RSA-AES256-GCM-SHA384"))
+    chacha = made.server("chacha", tune=only(ssl.TLSVersion.TLSv1_2, "ECDHE-ECDSA-CHACHA20-POLY1305"))
+    old = made.server("old", kind="rsa", tune=only(ssl.TLSVersion.TLSv1_1, "ALL:@SECLEVEL=0"))
+    places = "IP:10.0.2.2,IP:10.0.2.101"
+    expired, future = made.server("expired", places, days=(-9, -2)), made.server("future", days=(3, 30))
+    wrong, own = made.server("wrong", "DNS:other.example"), made.server("own", own=True)
+    spoiled = between(good, lambda d, n: bytes([*d[:-1], d[-1] ^ 4]) if n < 150_000 <= n + len(d) else d)
+    cut = between(good, lambda d, n: d if n < 150_000 else None)
+    with open(at("hand.py"), "w") as f:
+        f.write("import os, socket, sys, threading\ns = socket.create_connection(('127.0.0.1', int(sys.argv[1])))\n"
+                "def up():\n    while b := os.read(0, 65536):\n        s.sendall(b)\n    s.shutdown(socket.SHUT_WR)\n"
+                "threading.Thread(target=up, daemon=True).start()\nwhile b := s.recv(65536):\n    while b:\n        b = b[os.write(1, b):]\n")
+    ways = "".join(f",guestfwd=tcp:10.0.2.{h}:{p}-cmd:{sys.executable} {at('hand.py')} {to}" for h, p, to in ((100, 443, good), (100, 80, plain), (101, 443, expired), (101, 80, plain), (102, 80, plain)))
+    m = Machine([("visit.apx", BRING), ("ca.pem", made.ca[0]), ("page.txt", "Makefile")], card("virtio-net-pci", ways))
+    m.see("page.txt", "the desk is up", 30)
+    asked = lambda port: [p for p, _, to in Server.asked if to == port]
+    note = "does not talk in secret, so others could read or change it"
+
+    def visit(where, thing, said, what, wait=20):
+        m.run(f"visit.apx {where} {thing} trusting ca.pem", said, what, wait)
+
+    visit(f"https://10.0.2.2:{good}/big.bin", "sealed.bin", "sealed.bin is on the desk", f"{len(big) >> 20} MiB arrive in secret", 60)
+    visit(f"https://10.0.2.2:{aes}/odd.bin", "aes.bin", "aes.bin is on the desk", "an older server with AES and RSA")
+    visit(f"10.0.2.2:{chacha}/chunks.bin", "chacha.bin", "chacha.bin is on the desk", "an older server with ChaCha20, and nobody said https")
+    visit("10.0.2.100/small.txt", "usual.txt", "usual.txt is on the desk", "an address without anything in front is asked in secret first")
+    check(note not in m.glass.show() and asked(good)[-1] == "/small.txt" and not asked(plain), "and nothing is said in the open")
+    check([h.get("Host") for p, h, to in Server.asked if to == good][-1] == "10.0.2.100", "with its plain name")
+    visit(f"https://10.0.2.2:{good}/old.bin", "polite.bin", "polite.bin is on the desk", "an end that is announced is an end")
+    visit(f"https://10.0.2.2:{good}/rude.bin", "rude.bin", "the line broke before everything was here; nothing was kept", "an end that is not announced is none")
+    visit(f"https://10.0.2.2:{spoiled}/odd.bin", "spoiled.bin", "somebody on the way to 10.0.2.2 changed what was said", "one changed bit is noticed")
+    visit(f"https://10.0.2.2:{cut}/odd.bin", "cut.bin", "the line broke before everything was here; nothing was kept", "a cut line is noticed")
+    before = len(Server.asked)
+    proof = "cannot prove who it is: "
+    day = lambda d: time.strftime("%-d %B %Y", time.gmtime(time.time() + d * 86400))
+    visit(f"https://10.0.2.2:{expired}/x", "no1", f"10.0.2.2 {proof}its proof ran out on {day(-2)}", "a certificate that ran out is refused")
+    visit("10.0.2.101/small.txt", "no2", f"10.0.2.101 {proof}its proof ran out on {day(-2)}", "also when nobody said https")
+    visit(f"https://10.0.2.2:{future}/x", "no3", f"{proof}its proof only counts from {day(3)}, and this computer thinks it is {day(0)}", "one that does not count yet is refused")
+    visit(f"https://10.0.2.2:{wrong}/x", "no4", f"{proof}its proof is for other.example", "one for somebody else is refused")
+    visit(f"https://10.0.2.2:{own}/x", "no5", f"{proof}nobody this computer trusts vouches for it", "one that somebody made for himself is refused")
+    visit(f"https://10.0.2.2:{old}/x", "no6", "10.0.2.2 and this computer know no secret language in common", "a language from long ago is refused")
+    m.say(f"bring https://10.0.2.2:{good}/small.txt as no7", f"{proof}nobody this computer trusts vouches for it", "the desk trusts nobody new")
+    m.say("bring 10.0.2.100/small.txt as no8", f"{proof}nobody this computer trusts vouches for it", "and never tries again in the open")
+    check(len(Server.asked) == before, "none of them was told what was wanted")
+    visit(f"https://10.0.2.2:{good}/to/http:__10.0.2.2:{plain}_small.txt", "no9", "it wants to go on where everybody on the way can read and change things", "a sealed line does not lead to an open one")
+    visit(f"http://10.0.2.2:{plain}/to/https:__10.0.2.2:{good}_small.txt", "up.txt", "up.txt is on the desk", "an open one may lead to a sealed one")
+    visit(f"10.0.2.2:{plain}/small.txt", "open.txt", f"10.0.2.2 {note}", "a place without secrets still works, and that is told")
+    m.say("bring 10.0.2.102/small.txt as silent.txt", f"10.0.2.102 {note}", "also when nobody answers at the secret port", 25)
+    m.say(f"bring http://10.0.2.2:{plain}/small.txt as asked.txt", "asked.txt is on the desk", "who asks for http gets it")
+    m.leave()
+    for n, bytes in (("sealed.bin", big), ("aes.bin", odd), ("chacha.bin", odd), ("polite.bin", odd), ("usual.txt", small), ("up.txt", small), ("open.txt", small), ("silent.txt", small), ("asked.txt", small)):
+        m.same(n, bytes)
+    left = [n for n in ("rude.bin", "spoiled.bin", "cut.bin", *(f"no{i}" for i in range(1, 10))) if m.kept(n) is not None]
+    check(not left, f"nothing of the others is left on the disk {left or ''}")
 elif name == "offer":
     out = free_port()
     open(at("big.bin"), "wb").write(big)
@@ -560,7 +697,7 @@ elif name == "two":
 sys.exit(0 if all(results) else 1)
 PY
 
-case "$WANTED" in all) SESSIONS="two offer linux mac windows pest fallen virtio polled e1000 e1000e unplugged unplugged-virtio nocard" ;; *) SESSIONS="$WANTED" ;; esac
+case "$WANTED" in all) SESSIONS="two secret offer linux mac windows pest fallen virtio polled e1000 e1000e unplugged unplugged-virtio nocard" ;; *) SESSIONS="$WANTED" ;; esac
 export DIR ISO STELLARFS ACCEL CORES
 printf '%s\n' $SESSIONS | xargs -P "$JOBS" -I{} sh -c 'python3 "$DIR/session.py" {} "$DIR" "$ISO" "$STELLARFS" "$ACCEL" "$CORES" >"$DIR/{}.txt" 2>&1 || : >"$DIR/{}.bad"'
 BAD=0

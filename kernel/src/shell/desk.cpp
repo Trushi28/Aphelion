@@ -196,6 +196,19 @@ void after_visit(Desk& d) {
     d.painted = false;
 }
 
+[[gnu::noinline]] bool starts_at_home(Desk& d, u32 program, const char* path, const char* folder, u32 argc, char* const* argv, Out& home) {
+    if (d.sky.thing[program].app || !ends_loosely(path, ".exe") || !same(folder, d.view.place.path)) return false;
+    for (u32 i = 0; i < argc; ++i) {
+        Text<PATH_BYTES> named_here;
+        named_here.add(folder).put('/').add(argv[i]);
+        if (argv[i][0] && exists(d, named_here.s)) return false;
+    }
+    u32 cut = static_cast<u32>(cstr::length(path));
+    while (cut && path[cut - 1] != '/') --cut;
+    if (cut) home.add(path, cut - 1);
+    return cut != 0;
+}
+
 [[gnu::noinline]] void run(Desk& d, u32 program, const char* args, const char* folder, bool alone = false) {
     if (d.view.place.where != Where::Now) { say(d, "programs run in the present; `now` returns to it", true); return; }
     char* text = static_cast<char*>(kheap::alloc(LINE_BYTES * 2 + PATH_BYTES + NAME_BYTES * 2 + sizeof(char*) * (MAX_ARGS + 1)));
@@ -240,6 +253,8 @@ void after_visit(Desk& d) {
     if (!ok) {
         say(d, "there is no thing with that number, or the line is too long", true);
     } else {
+        Text<PATH_BYTES> home;
+        if (starts_at_home(d, program, path, folder, argc, argv, home)) folder = home.s;
         const u32 count = note_shared(d, shared, MAX_SHARED);
         d.hooks.write(d.hooks.ctx, "\x1b[0m\x1b[2J\x1b[H\x1b[?25h", 17);
         const Finish f = d.hooks.run(d.hooks.ctx, folder, path, argc, argv, alone);

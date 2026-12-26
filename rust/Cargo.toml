@@ -1,6 +1,7 @@
 [workspace]
-members = ["aphelion", "chorus", "comet", "moons", "samples"]
+members = ["aphelion", "chorus", "comet", "moons", "samples", "seal"]
 resolver = "2"
+exclude = ["vendor"]
 
 [profile.release]
 panic = "abort"
@@ -10,3 +11,6 @@ codegen-units = 1
 
 [profile.dev]
 panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 2

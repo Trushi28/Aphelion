@@ -82,13 +82,14 @@ None of the following exists yet. This is the direction:
 - [x] Mach-O loader for 64-bit x86 command-line programs: 64 commands, from `bash` and coreutils to `sqlite3`, give the same output and status on Aphelion as with the same loader on Linux (tested in QEMU, never compared with a real Mac; sockets work, frameworks do not)
 - [x] A crate for native Rust programs, and moons, the background helpers (tested in QEMU; the crate is `no_std`, and the compiler itself does not run on Aphelion)
 - [x] Sound: Intel HD Audio playback and recording, mixed in ring 3, for native, Windows and Linux programs (tested in QEMU, where every sample is compared; no real speaker or microphone yet)
-- [x] Network: virtio and Intel e1000 cards, TCP, UDP, DHCP and DNS in ring 3, for native, Linux, macOS and Windows programs (tested in QEMU, where every download is compared; no real card yet, no IPv6, no TLS of its own)
+- [x] Network: virtio and Intel e1000 cards, TCP, UDP, DHCP and DNS in ring 3, for native, Linux, macOS and Windows programs (tested in QEMU, where every download is compared; no real card yet, no IPv6)
+- [x] `https`: tried first for every address on the Desk, with certificates checked against Mozilla's list (`rustls`, in ring 3; no revocation checks)
 - [ ] Voice pipeline
 - [ ] On-device model runtime
 
 ## Building
 
-Requires a C++20 compiler (`g++` or `x86_64-elf-g++`), Rust 1.87 or newer (`cargo`, no crates are downloaded), `nasm`, `xorriso`, `mtools`, `git` and QEMU.
+Requires a C++20 compiler (`g++` or `x86_64-elf-g++`), Rust 1.87 or newer (`cargo`; the crates it needs are in `rust/vendor`, none are downloaded), `nasm`, `xorriso`, `mtools`, `git` and QEMU.
 Limine is downloaded automatically on the first build.
 
 ```sh
@@ -212,7 +213,8 @@ what they say, and `record idea` listens until you `hush`. A page called `NAME.t
 
 ### Other computers
 
-`bring example.org/map.png` puts a thing from the web on the desk while you go on. `2 offer` lets other computers have what is
+`bring example.org/map.png` puts a thing from the web on the desk while you go on. The line is secret whenever the other side can
+do that, you are told when it is not, and a place that cannot prove who it is gets refused. `2 offer` lets other computers have what is
 at 2, until you `recall` it. `comet` shows which program talks to whom, `recall` ends all of it, and `alone PROGRAM` starts a
 program that cannot reach anybody. [Network](docs/NETWORK.md) explains the rest.
 
@@ -332,7 +334,7 @@ kernel/
     userland/   ring 3: processes, threads, syscalls, fault policy, bundled programs
   include/cosmos/
 userland/       programs that run in ring 3: C runtime, hello, echo, the PE host, the syscall fuzzer
-rust/           the crate for native programs, the keeper of the moons, Chorus the mixer, Comet the network, samples
+rust/           the crate for native programs, the keeper of the moons, Chorus the mixer, Comet the network, seal for https, samples, and copies of crates from others (vendor)
 tools/          host-side tests, the font baker, the CI boot and shell checks
 docs/
 ```
@@ -353,4 +355,5 @@ docs/
 
 ## License
 
-Aphelion is released under the [MIT License](LICENSE).
+Aphelion is released under the [MIT License](LICENSE). The crates in `rust/vendor` are the work of others and keep their own
+licences, which are in their folders (MIT, Apache 2.0, BSD, ISC and similar; Mozilla's list of authorities is under CDLA-Permissive 2.0).

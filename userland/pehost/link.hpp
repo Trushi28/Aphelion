@@ -15,6 +15,7 @@ struct Clock {
     u64 wall_ms = 0;
     bool wall_valid = false;
     u32 cores = 0;
+    u64 uptime_ms = 0;
 };
 
 struct FsInfo {

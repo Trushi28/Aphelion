@@ -2619,7 +2619,7 @@ void extended_tests() {
     g_fake_clock = pehost::Clock{ 20000000, 10000000, 99, false };
     GetSystemTimeAsFileTime(ft);
     expect(((static_cast<u64>(ft[1]) << 32) | ft[0]) == 2000ull * 10000, "without a wall clock the uptime is used as the time");
-    g_fake_clock = pehost::Clock{ 20000000, 10000000, 86400000, true };
+    g_fake_clock = pehost::Clock{ 20000000, 10000000, 86400000, true, 0, 2000 };
     u32 precise[2] = { 1, 1 };
     GetSystemTimePreciseAsFileTime(precise);
     GetSystemTimeAsFileTime(ft);
@@ -4098,6 +4098,17 @@ void fsys_tests() {
     expect(CopyFileA("d1\\f.txt", "d1\\g.txt", 1) == 1 && mem_find("d1/g.txt") >= 0 && g_mem[mem_find("d1/g.txt")].size == g_mem[mem_find("d1/f.txt")].size && g_mem[mem_find("d1/g.txt")].size > 0 && memcmp(g_mem[mem_find("d1/g.txt")].data, g_mem[mem_find("d1/f.txt")].data, g_mem[mem_find("d1/f.txt")].size) == 0, "fsys: CopyFile copies the content");
     SetLastError(0);
     expect(CopyFileA("d1\\f.txt", "d1\\g.txt", 1) == 0 && GetLastError() == 80 && g_mem_opens == g_mem_closes, "fsys: fail-if-exists is ERROR_FILE_EXISTS and closes the source");
+    g_fake_chunk = 7;
+    const u32 own_opened = g_fake_opened, own_closed = g_fake_closed;
+    expect(CopyFileA("A:b.dat", "d1\\own.dat", 1) == 1 && mem_find("d1/own.dat") >= 0 && g_mem[mem_find("d1/own.dat")].size == 300 && memcmp(g_mem[mem_find("d1/own.dat")].data, g_fake_pattern, 300) == 0, "fsys: a file is copied out of the program directory");
+    g_fake_chunk = 0;
+    SetLastError(0);
+    expect(CopyFileA("A:\\a.txt", "d1\\own.dat", 1) == 0 && GetLastError() == 80, "fsys: not over another file unless asked");
+    SetLastError(0);
+    expect(CopyFileA("A:\\none", "d1\\own.dat", 0) == 0 && GetLastError() == 2 && g_mem[mem_find("d1/own.dat")].size == 300, "fsys: a missing one leaves the target alone");
+    SetLastError(0);
+    expect(CopyFileA("A:\\", "d1\\own.dat", 0) == 0 && GetLastError() == 5 && CopyFileA("d1\\own.dat", "A:\\new", 0) == 0 && GetLastError() == 5, "fsys: the directory itself is no file and takes none");
+    expect(g_fake_opened - own_opened == 2 && g_fake_closed - own_closed == 2 && g_mem_opens == g_mem_closes && DeleteFileA("d1\\own.dat") == 1, "fsys: copying out of the program directory closes what it opened");
     expect(MoveFileA("d1\\g.txt", "d1\\d2\\h.txt") == 1 && mem_find("d1/d2/h.txt") >= 0 && mem_find("d1/g.txt") < 0, "fsys: MoveFile crosses directories");
     SetLastError(0);
     expect(MoveFileA("d1\\f.txt", "d1\\d2\\h.txt") == 0 && GetLastError() == 183, "fsys: a move onto a file is ERROR_ALREADY_EXISTS");

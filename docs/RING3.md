@@ -82,7 +82,7 @@ Number in `rax`, arguments in `rdi, rsi, rdx, r10, r8, r9`, result in `rax`. Eve
 | 30 | process_create | file, arg handle or 0, out, flags (0) | 0, process handle in `*out` |
 | 31 | process_status | process handle, out | 0 and the status as a 64-bit value, or -5 while it runs |
 | 32 | process_kill | process handle | 0, or -6 if it is already ending |
-| 33 | clock | out | 0 and a 32-byte record: uptime_ms, wall_ms (0 unless the wall clock is trusted), tsc_khz, flags (1 wall valid, 2 TSC usable, bits 8 to 15 the number of running cores) |
+| 33 | clock | out | 0 and a 32-byte record: uptime_ms, wall_ms (0 unless the wall clock is trusted; both come from one reading, so their difference changes only when the clock is set, and with `clock_ns` it gives the exact time), tsc_khz, flags (1 wall valid, 2 TSC usable, bits 8 to 15 the number of running cores) |
 | 34 | futex_wait | address, expected, timeout in ms or all ones for none | 0 when woken, -5 at once when the word no longer holds `expected`, -10 on timeout, -3 for an address that is null, not 4-byte aligned or not in user space |
 | 35 | futex_wake | address, count | 0, the number woken is not reported (the kernel returned the number until 2026-11-20, which the table did not say; nothing used it) |
 | 36 | file_unlink | dir, path, path_len, flags | 0; flag 1 means the target must be a directory, flag 0 that it must be a file, and a mismatch is -16; -17 for a directory that is not empty, -18 for a node in use, -15 not found. Needs the Unlink right on `dir` |

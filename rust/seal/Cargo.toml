@@ -1,0 +1,23 @@
+[package]
+name = "seal"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "Conversations nobody on the way can read or change"
+
+[dependencies]
+rustls = { version = "=0.23.49", default-features = false, features = ["tls12"] }
+webpki-roots = "=1.0.12"
+sha2 = { version = "0.10", default-features = false }
+hmac = { version = "0.12", default-features = false }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "ecdsa"] }
+p384 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa"] }
+rsa = { version = "0.9", default-features = false, features = ["sha2"] }
+
+[dev-dependencies]
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12"] }

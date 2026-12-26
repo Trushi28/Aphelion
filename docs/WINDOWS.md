@@ -334,7 +334,7 @@ Limits:
 
 ### W5d.7: clock precision (done)
 
-`QueryPerformanceCounter` and the system time are in nanoseconds from `clock_ns` (40): the processor's counter when the kernel measured it, it is invariant, and all cores agree on it, otherwise a hardware timer that all cores share (HPET or the ACPI timer). The 10 ms tick is used only when a machine has neither. Boots without an HPET are part of CI. Local time is UTC. This has been run under QEMU with and without KVM, not on real hardware.
+`QueryPerformanceCounter` and the system time are in nanoseconds from `clock_ns` (40): the processor's counter when the kernel measured it, it is invariant, and all cores agree on it, otherwise a hardware timer that all cores share (HPET or the ACPI timer). The 10 ms tick is used only when a machine has neither. Boots without an HPET are part of CI. `GetSystemTimePreciseAsFileTime` adds the time of day at the start to that counter, so the two always move together. Local time is UTC. This has been run under QEMU with and without KVM, not on real hardware.
 
 ### The console (done)
 
@@ -359,7 +359,7 @@ tools/get-nethack.sh ~/nethack          download it from nethack.org and check i
 tools/ci-nethack.sh ~/nethack           play it by script on a booted Aphelion
 ```
 
-To play it yourself, put the files on a disk with `build/stellarfs load <disk image> <list>`, where each line of the list is a path on Aphelion, a tab and the file on your computer, type `nethack.exe` on the Desk, or `run NetHack.exe` in its folder in Helm.
+To play it yourself, put the files on a disk with `build/stellarfs load <disk image> <list>`, where each line of the list is a path on Aphelion, a tab and the file on your computer, type `nethack.exe` on the Desk, or `run NetHack.exe` in its folder in Helm. The Desk's front page starts a Windows program in the folder it lies in, so its saved games stay beside it. A word after its name that is a thing on the front page keeps it there instead, and inside a constellation it always works in that constellation, where it then keeps separate games.
 
 It asks for functions of libraries that belong to a Windows desktop. `userland/pehost/desktop.hpp` answers them, and the rule is that nothing is invented:
 

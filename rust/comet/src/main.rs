@@ -109,6 +109,8 @@ struct Comet {
     buffer: Vec<u8>,
     told: String,
     told_at: u64,
+    /// When to tell what is held back for now.
+    tell_at: Option<u64>,
     busy: bool,
 }
 
@@ -622,7 +624,9 @@ impl Comet {
     }
 
     fn tell(&mut self, now: u64) -> Result<()> {
+        self.tell_at = None;
         if now < self.told_at + TELL_EVERY && !self.told.is_empty() {
+            self.tell_at = Some(self.told_at + TELL_EVERY);
             return Ok(());
         }
         let state = self.state();
@@ -652,7 +656,7 @@ impl Comet {
                     self.told = text;
                     self.told_at = now;
                 }
-                Err(Error::NotReady) => {}
+                Err(Error::NotReady) => self.tell_at = Some(now + TELL_EVERY),
                 Err(e) => return Err(e),
             }
         }
@@ -668,7 +672,7 @@ impl Comet {
         let first = watch.len();
         watch.extend(self.folk.iter().map(|f| Watch::new(f.handle(), f.want(&self.sky))));
         let calls = self.folk.iter().filter_map(|f| if let Deed::Calling(_, c) = &f.deed { (c.line.is_some() && !c.left.is_empty()).then_some(c.until) } else { None }).min();
-        let due = self.sky.due().into_iter().chain(calls).chain(self.sky.settles(now).filter(|_| !self.early.is_empty())).min();
+        let due = self.sky.due().into_iter().chain(calls).chain(self.tell_at).chain(self.sky.settles(now).filter(|_| !self.early.is_empty())).min();
         let limit = if self.busy { Some(0) } else { due.map(|d| d.saturating_sub(now)) };
         self.busy = false;
         let _ = wait_any(&mut watch, limit.map(Duration::from_micros));
@@ -747,6 +751,6 @@ fn run(start: Start) -> Result<()> {
     let mac: Option<[u8; 6]> = given.bytes.as_slice().try_into().ok().filter(|_| card.is_some());
     let mut sky = Sky::new(mac, key(&given.bytes));
     sky.wake(now());
-    let mut comet = Comet { parent, line, card, sky, folk: Vec::new(), arrivals: Vec::new(), early: Vec::new(), buffer: vec![0; MOST], told: String::new(), told_at: 0, busy: true };
+    let mut comet = Comet { parent, line, card, sky, folk: Vec::new(), arrivals: Vec::new(), early: Vec::new(), buffer: vec![0; MOST], told: String::new(), told_at: 0, tell_at: None, busy: true };
     comet.keep()
 }

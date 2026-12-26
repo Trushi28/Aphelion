@@ -35,7 +35,7 @@ constexpr u32 WAKE_BATCH = 64;
 constexpr int STACK_ORDER = 3;
 constexpr u32 MAX_CORES = 256;
 constexpr u32 IDLE_SLOT_BASE = MAX_SATELLITES;
-constexpr u32 EXIT_RING = 32;
+constexpr u32 EXIT_RING = 256;
 
 static_assert((universe::PAGE_SIZE << STACK_ORDER) == constellation::STACK_BYTES, "stack size must match the guarded slot layout");
 static_assert(IDLE_SLOT_BASE + MAX_CORES <= constellation::STACK_SLOTS, "not enough guarded stack slots");
@@ -109,6 +109,14 @@ static cpu::Spinlock g_sleep_lock;
 static volatile u64 g_next_wake = ~0ull;
 
 static ExitRecord g_exits[EXIT_RING];
+
+struct JoinWait {
+    u32 id;
+    JoinResult result;
+    i32 status;
+    JoinWait* next;
+};
+static JoinWait* g_joins = nullptr;
 static u32 g_exit_next = 0;
 static cpu::Spinlock g_exit_lock;
 static WaitQueue g_exit_queue;
@@ -512,6 +520,11 @@ static void record_exit(Satellite* s) {
     r.status = s->exit_status;
     r.run_ticks = s->run_ticks;
     copy_name(r.name, s->name);
+    for (JoinWait* w = g_joins; w; w = w->next) {
+        if (w->id != s->id) continue;
+        w->status = s->exit_status;
+        w->result = JoinResult::Exited;
+    }
     g_exit_lock.unlock();
     cpu::irq_restore(f);
     __atomic_fetch_add(&g_exited, 1ull, __ATOMIC_RELAXED);
@@ -1107,29 +1120,41 @@ void SleepLock::unlock() {
 
 namespace {
 
-struct JoinWait {
-    u32 id;
-    JoinResult result;
-    i32 status;
-};
-
 bool join_ready(void* p) {
     auto* w = static_cast<JoinWait*>(p);
+    bool alive = false;
+    for (auto& s : g_pool) alive = alive || (__atomic_load_n(&s.in_use, __ATOMIC_ACQUIRE) && s.id == w->id);
     u64 f = cpu::irq_save();
     g_exit_lock.lock();
-    bool found = false;
-    for (u32 i = 0; i < EXIT_RING; ++i) {
-        const ExitRecord& r = g_exits[i];
-        if (r.id == w->id && r.id != 0) { w->status = r.status; found = true; break; }
-    }
+    const bool ended = w->result == JoinResult::Exited;
+    if (!ended && !alive) w->result = JoinResult::Unknown;
     g_exit_lock.unlock();
     cpu::irq_restore(f);
-    if (found) { w->result = JoinResult::Exited; return true; }
-    for (auto& s : g_pool) {
-        if (__atomic_load_n(&s.in_use, __ATOMIC_ACQUIRE) && s.id == w->id) return false;
+    return ended || !alive;
+}
+
+void join_begin(JoinWait& w) {
+    u64 f = cpu::irq_save();
+    g_exit_lock.lock();
+    for (const ExitRecord& r : g_exits) {
+        if (r.id != w.id) continue;
+        w.status = r.status;
+        w.result = JoinResult::Exited;
     }
-    w->result = JoinResult::Unknown;
-    return true;
+    w.next = g_joins;
+    g_joins = &w;
+    g_exit_lock.unlock();
+    cpu::irq_restore(f);
+}
+
+void join_end(JoinWait& w) {
+    u64 f = cpu::irq_save();
+    g_exit_lock.lock();
+    JoinWait** at = &g_joins;
+    while (*at != &w) at = &(*at)->next;
+    *at = w.next;
+    g_exit_lock.unlock();
+    cpu::irq_restore(f);
 }
 
 }
@@ -1137,9 +1162,10 @@ bool join_ready(void* p) {
 JoinResult join(u32 id, i32* status, u64 timeout_ms) {
     if (id == 0) return JoinResult::Unknown;
     if (id == current_id()) return JoinResult::Self;
-    JoinWait w{ id, JoinResult::TimedOut, 0 };
-    bool done = g_exit_queue.wait_until_for(&join_ready, &w, timeout_ms);
-    if (!done) return JoinResult::TimedOut;
+    JoinWait w{ id, JoinResult::TimedOut, 0, nullptr };
+    join_begin(w);
+    (void)g_exit_queue.wait_until_for(&join_ready, &w, timeout_ms);
+    join_end(w);
     if (w.result == JoinResult::Exited && status) *status = w.status;
     return w.result;
 }

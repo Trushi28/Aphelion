@@ -517,7 +517,7 @@ the HPET from a `ci-boot.sh` machine.
 `tools/ci-real.sh <directory>` types commands into a booted Aphelion that run the unmodified `ninja.exe` and
 Microsoft's `msvcp140.dll`, including a real build. `tools/real-binaries.sh <directory>` downloads them first and
 runs them in the Linux harness. `tools/ci-nethack.sh <directory>` plays the official Windows build of NetHack in
-both of its displays, reading the screen as a player would (`tools/glass.py`, which `ci-desk.sh` uses too);
+both of its displays, from the line shell and from the Desk, reading the screen as a player would (`tools/glass.py`, which `ci-desk.sh` uses too);
 `tools/get-nethack.sh <directory>` downloads it. These are third-party files, are never committed, and are not part
 of CI.
 

@@ -5,7 +5,6 @@
 namespace lx::sysinfo {
 
 constexpr u64 SECOND = 1000000000;
-constexpr i64 DRIFT = 5000000;
 
 struct Uname {
     char part[6][65];
@@ -31,17 +30,9 @@ struct Memory {
 static_assert(sizeof(Memory) == 112);
 
 inline u64 wall_ns() {
-    static volatile i64 offset = 0;
     userabi::ClockRecord record{};
-    u64 now = os::clock_ns();
-    if (os::clock(&record) != 0 || !(record.flags & userabi::CLOCK_WALL_VALID)) return now;
-    i64 fresh = static_cast<i64>(record.wall_ms * MS) - static_cast<i64>(now);
-    i64 kept = __atomic_load_n(&offset, __ATOMIC_ACQUIRE);
-    if (kept == 0 || fresh - kept > DRIFT || kept - fresh > DRIFT) {
-        kept = fresh;
-        __atomic_store_n(&offset, kept, __ATOMIC_RELEASE);
-    }
-    return static_cast<u64>(static_cast<i64>(now) + kept);
+    const bool known = os::clock(&record) == 0 && (record.flags & userabi::CLOCK_WALL_VALID);
+    return os::clock_ns() + (known ? (record.wall_ms - record.uptime_ms) * MS : 0);
 }
 
 inline u32 cores() {

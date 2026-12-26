@@ -707,6 +707,33 @@ static void test_programs() {
     CHECK(g_ran.count == 3 && desk::same(g_ran.args, "<lisbon plan.txt>"), "opened with");
     CHECK(holds("disk:/trip/lisbon plan.txt", "rewritten") && holds("disk:/summer/lisbon plan.txt", "rewritten"), "a program that replaces a shared thing changes it everywhere");
     CHECK(star("disk:/trip/lisbon plan.txt") == star("disk:/summer/lisbon plan.txt"), "and it is still one thing");
+    const Ran before = g_ran;
+    CHECK(nebula::make_path(g_side, "disk:/cave") == nebula::Status::Ok && nebula::write_file(g_side, "disk:/cave/delve.exe", "MZ......", 8) == nebula::Status::Ok &&
+              nebula::write_file(g_side, "disk:/cave/map.txt", "x", 1) == nebula::Status::Ok && nebula::write_file(g_side, "disk:/rope.txt", "x", 1) == nebula::Status::Ok,
+          "a Windows program in a constellation of its own");
+    home();
+    auto starts_in = [](const char* typed, const char* folder) {
+        line(typed);
+        type(" ");
+        CHECK(desk::same(g_ran.program, "disk:/cave/delve.exe") && desk::same(g_ran.folder, folder), "where a Windows program starts");
+    };
+    starts_in("delve", "disk:/cave");
+    starts_in("delve.exe -uVega map.txt", "disk:/cave");
+    starts_in("delve rope.txt", "disk:");
+    line("rope.txt with delve");
+    type(" ");
+    CHECK(desk::same(g_ran.folder, "disk:") && desk::same(g_ran.args, "<rope.txt>"), "a page is opened where it lies");
+    line("trip");
+    starts_in("delve", "disk:/trip");
+    line("cave");
+    starts_in("delve", "disk:/cave");
+    home();
+    line("tally");
+    type(" ");
+    CHECK(desk::same(g_ran.program, "disk:/work/tally") && desk::same(g_ran.folder, "disk:"), "other programs work where you are");
+    g_ran = before;
+    CHECK(nebula::remove(g_side, "disk:/cave/delve.exe") == nebula::Status::Ok && nebula::remove(g_side, "disk:/cave/map.txt") == nebula::Status::Ok && nebula::remove(g_side, "disk:/rope.txt") == nebula::Status::Ok, "gone again");
+    home();
     g_ran.status = 3;
     line("snake");
     SAID("with status 3");

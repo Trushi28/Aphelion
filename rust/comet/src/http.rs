@@ -8,12 +8,24 @@ const MOST_HOST: usize = 200;
 const MOST_PATH: usize = 2048;
 const MOST_CHUNK_LINE: usize = 1024;
 
+/// How to talk to a place: nobody said, so that only the two can read it, or so that everybody on the way can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Any,
+    Sealed,
+    Open,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Address {
+    pub way: Way,
     pub host: String,
-    pub port: u16,
+    pub port: Option<u16>,
     pub path: String,
 }
+
+const SEALED_PORT: u16 = 443;
+const OPEN_PORT: u16 = 80;
 
 fn starts(text: &str, with: &str) -> bool {
     text.get(..with.len()).is_some_and(|t| t.eq_ignore_ascii_case(with))
@@ -21,11 +33,11 @@ fn starts(text: &str, with: &str) -> bool {
 
 impl Address {
     pub fn read(text: &str) -> Result<Address, &'static str> {
-        let rest = match text.split_once("://") {
-            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => rest,
-            Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => return Err("that place only talks in secret (https), and I cannot do that yet; an http address works"),
-            Some(_) => return Err("I only know addresses that start with http://"),
-            None => text,
+        let (way, rest) = match text.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (Way::Sealed, rest),
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (Way::Open, rest),
+            Some(_) => return Err("I only know addresses that start with https:// or http://"),
+            None => (Way::Any, text),
         };
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (whom, path) = rest.split_at(end);
@@ -33,8 +45,8 @@ impl Address {
             return Err("I do not send names and passwords");
         }
         let (host, port) = match whom.rsplit_once(':') {
-            None => (whom, 80),
-            Some((host, port)) => (host, port.parse().ok().filter(|p| *p != 0 && port.bytes().all(|b| b.is_ascii_digit())).ok_or("the number after : must be between 1 and 65535")?),
+            None => (whom, None),
+            Some((host, port)) => (host, Some(port.parse().ok().filter(|p| *p != 0 && port.bytes().all(|b| b.is_ascii_digit())).ok_or("the number after : must be between 1 and 65535")?)),
         };
         let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._".contains(&b);
         if host.is_empty() || host.len() > MOST_HOST || !host.bytes().all(plain) {
@@ -52,15 +64,32 @@ impl Address {
         if clean.len() > MOST_PATH {
             return Err("that address is too long");
         }
-        Ok(Address { host: host.to_ascii_lowercase(), port, path: clean })
+        let way = match (way, port) {
+            (Way::Any, Some(SEALED_PORT)) => Way::Sealed,
+            (Way::Any, Some(OPEN_PORT)) => Way::Open,
+            _ => way,
+        };
+        Ok(Address { way, host: host.to_ascii_lowercase(), port, path: clean })
     }
 
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or(if self.way == Way::Open { OPEN_PORT } else { SEALED_PORT })
+    }
+
+    fn scheme(&self) -> &'static str {
+        if self.way == Way::Open { "http" } else { "https" }
+    }
+
+    /// Where the place sends us on. It never leads from a sealed line to an open one.
     pub fn follow(&self, to: &str) -> Result<Address, &'static str> {
-        if starts(to, "http://") || starts(to, "https://") {
+        if starts(to, "https://") {
             return Address::read(to);
         }
-        if let Some(rest) = to.strip_prefix("//") {
-            return Address::read(rest);
+        if starts(to, "http://") {
+            return if self.way == Way::Open { Address::read(to) } else { Err("it wants to go on where everybody on the way can read and change things; with http:// in front I do that") };
+        }
+        if to.starts_with("//") {
+            return Address::read(&format!("{}:{to}", self.scheme()));
         }
         let path = self.path.split('?').next().unwrap_or("/");
         let path = match to.as_bytes().first() {
@@ -68,11 +97,12 @@ impl Address {
             Some(b'?') => format!("{path}{to}"),
             _ => format!("{}{to}", &path[..path.rfind('/').map_or(0, |i| i + 1)]),
         };
-        Address::read(&format!("{}:{}{path}", self.host, self.port))
+        Address::read(&format!("{}://{}:{}{path}", self.scheme(), self.host, self.port()))
     }
 
     pub fn ask(&self) -> String {
-        let host = if self.port == 80 { self.host.clone() } else { format!("{}:{}", self.host, self.port) };
+        let usual = if self.way == Way::Open { OPEN_PORT } else { SEALED_PORT };
+        let host = if self.port() == usual { self.host.clone() } else { format!("{}:{}", self.host, self.port()) };
         format!("GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: aphelion\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", self.path)
     }
 
@@ -286,6 +316,9 @@ pub struct Wish {
 impl Wish {
     /// `None` while the wish has not arrived in full; an error is the code to answer with.
     pub fn read(b: &[u8]) -> Result<Option<Wish>, u16> {
+        if b.first().is_some_and(|c| !c.is_ascii_alphabetic()) {
+            return Err(400);
+        }
         let Some(end) = end_of_head(b) else {
             return if b.len() >= MOST_HEAD { Err(431) } else { Ok(None) };
         };
@@ -313,29 +346,44 @@ mod tests {
     fn addresses() {
         let good = |text: &str, host: &str, port, path: &str, name: &str| {
             let a = Address::read(text).unwrap();
-            assert_eq!((a.host.as_str(), a.port, a.path.as_str(), a.name().as_str()), (host, port, path, name), "{text}");
+            assert_eq!((a.host.as_str(), a.port(), a.path.as_str(), a.name().as_str()), (host, port, path, name), "{text}");
         };
         good("http://example.org", "example.org", 80, "/", "example.org.html");
-        good("Example.ORG/a/b.txt", "example.org", 80, "/a/b.txt", "b.txt");
+        good("Example.ORG/a/b.txt", "example.org", 443, "/a/b.txt", "b.txt");
         good("10.0.2.2:8000/my%20book.txt?x=1#y", "10.0.2.2", 8000, "/my%20book.txt?x=1", "my book.txt");
         good("HTTP://10.0.2.2?q", "10.0.2.2", 80, "/?q", "index.html");
-        good("a.b/x y", "a.b", 80, "/x%20y", "x y");
-        good("a.b/%2e%2e%2fetc%2Fsecret", "a.b", 80, "/%2e%2e%2fetc%2Fsecret", "etc secret");
-        good("a.b/caf\u{e9}/", "a.b", 80, "/caf%C3%A9/", "caf\u{e9}");
-        good(&format!("a.b/{}.tar", "\u{e9}".repeat(60)), "a.b", 80, &format!("/{}.tar", "%C3%A9".repeat(60)), &format!("{}.tar", "\u{e9}".repeat(18)));
-        for bad in ["", "http://", "https://a.b", "ftp://a.b", "a.b:0/", "a.b:70000", "a.b:+1", "me:pw@a.b", "a b.c", "a\r\nX: y", "/x"] {
+        good("a.b/x y", "a.b", 443, "/x%20y", "x y");
+        good("a.b/%2e%2e%2fetc%2Fsecret", "a.b", 443, "/%2e%2e%2fetc%2Fsecret", "etc secret");
+        good("a.b/caf\u{e9}/", "a.b", 443, "/caf%C3%A9/", "caf\u{e9}");
+        good(&format!("a.b/{}.tar", "\u{e9}".repeat(60)), "a.b", 443, &format!("/{}.tar", "%C3%A9".repeat(60)), &format!("{}.tar", "\u{e9}".repeat(18)));
+        good("https://a.b", "a.b", 443, "/", "a.b.html");
+        good("HTTPS://a.b:8443/c", "a.b", 8443, "/c", "c");
+        for (text, way) in [("a.b", Way::Any), ("a.b:8000", Way::Any), ("a.b:80", Way::Open), ("a.b:443", Way::Sealed), ("http://a.b:443", Way::Open), ("https://a.b:80", Way::Sealed)] {
+            assert_eq!(Address::read(text).unwrap().way, way, "{text}");
+        }
+        for bad in ["", "http://", "https://", "ftp://a.b", "a.b:0/", "a.b:70000", "a.b:+1", "me:pw@a.b", "a b.c", "a\r\nX: y", "/x"] {
             assert!(Address::read(bad).is_err(), "{bad:?}");
         }
     }
 
     #[test]
     fn following() {
-        let a = Address::read("http://a.b:8000/one/two?x=/y").unwrap();
-        for (to, text) in [("/z", "a.b:8000/z"), ("z", "a.b:8000/one/z"), ("?k", "a.b:8000/one/two?k"), ("//c.d/e", "c.d/e"), ("http://c.d/e", "c.d/e"), ("HTTP://c.d:81", "c.d:81/")] {
-            assert_eq!(a.follow(to), Address::read(text), "{to}");
+        let read = |t: &str| Address::read(t);
+        let a = read("http://a.b:8000/one/two?x=/y").unwrap();
+        for (to, text) in [("/z", "http://a.b:8000/z"), ("z", "http://a.b:8000/one/z"), ("?k", "http://a.b:8000/one/two?k"), ("//c.d/e", "http://c.d/e"), ("http://c.d/e", "http://c.d/e"), ("HTTP://c.d:81", "http://c.d:81/"), ("https://c.d/", "https://c.d")] {
+            assert_eq!(a.follow(to), read(text), "{to}");
         }
-        assert!(a.follow("https://c.d/").is_err());
         assert_eq!(a.ask(), "GET /one/two?x=/y HTTP/1.1\r\nHost: a.b:8000\r\nUser-Agent: aphelion\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+        let sealed = read("https://a.b/one/two").unwrap();
+        for (to, text) in [("/z", "https://a.b:443/z"), ("z", "https://a.b:443/one/z"), ("//c.d/e", "https://c.d/e"), ("https://c.d:1/e", "https://c.d:1/e")] {
+            assert_eq!(sealed.follow(to), read(text), "{to}");
+        }
+        for to in ["http://a.b/", "HTTP://c.d/x"] {
+            assert!(sealed.follow(to).is_err() && read("a.b").unwrap().follow(to).is_err(), "a sealed line never leads to an open one");
+        }
+        for (text, host) in [("https://a.b", "a.b"), ("https://a.b:80", "a.b:80"), ("http://a.b:443", "a.b:443"), ("http://a.b:80", "a.b")] {
+            assert!(read(text).unwrap().ask().contains(&format!("\r\nHost: {host}\r\n")), "{text}");
+        }
     }
 
     #[test]
@@ -376,6 +424,7 @@ mod tests {
         assert_eq!(Wish::read(b"GET /a%20b?c HTTP/1.1\r\nHost: x\r\n\r\n"), Ok(Some(Wish { only_head: false, path: "/a b".into() })));
         assert_eq!(Wish::read(b"HEAD / HTTP/1.0\r\n\r\n"), Ok(Some(Wish { only_head: true, path: "/".into() })));
         assert_eq!(Wish::read(b"GET / HTTP/1.1\r\n"), Ok(None));
+        assert_eq!(Wish::read(&[22, 3, 1, 2, 0, 1]), Err(400), "somebody who wants to talk in secret is told at once");
         for (bad, code) in [(&b"POST / HTTP/1.1\r\n\r\n"[..], 405), (b"GET /\r\n\r\n", 400), (b"GET x HTTP/1.1\r\n\r\n", 400), (b"\xFF\xFF\r\n\r\n", 400)] {
             assert_eq!(Wish::read(bad), Err(code));
         }
