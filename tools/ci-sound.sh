@@ -16,7 +16,7 @@ DIR="$(mktemp -d)"
 trap 'if [ -n "${KEEP:-}" ]; then echo "kept: $DIR"; else rm -rf "$DIR"; fi' EXIT
 
 gcc -O2 -w -static tools/linux-samples/dsp.c -o "$DIR/dsp"
-case "$WANTED" in all | *linux32*) gcc -m32 -O2 -w -static tools/linux-samples/dsp.c -o "$DIR/dsp32" ;; esac
+case "$WANTED" in all | *linux32*) gcc -m32 -march=x86-64 -O2 -w -static tools/linux-samples/dsp.c -o "$DIR/dsp32" ;; esac
 
 cat >"$DIR/session.py" <<'PY'
 import array, math, os, random, re, select, shutil, socket, struct, subprocess, sys, time, wave

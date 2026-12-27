@@ -17,8 +17,8 @@ trap 'if [ -n "${KEEP:-}" ]; then echo "kept: $DIR"; else rm -rf "$DIR"; fi' EXI
 case "$WANTED" in all | *linux*)
     gcc -O2 -w -static tools/linux-samples/net.c -o "$DIR/net-static" 2>/dev/null
     gcc -O2 -w tools/linux-samples/net.c -o "$DIR/net-dynamic"
-    gcc -m32 -O2 -w -static tools/linux-samples/net.c -o "$DIR/net32-static" 2>/dev/null
-    gcc -m32 -O2 -w tools/linux-samples/net.c -o "$DIR/net32-dynamic"
+    gcc -m32 -march=x86-64 -O2 -w -static tools/linux-samples/net.c -o "$DIR/net32-static" 2>/dev/null
+    gcc -m32 -march=x86-64 -O2 -w tools/linux-samples/net.c -o "$DIR/net32-dynamic"
     if command -v go >/dev/null; then
         for size in amd64:go-net 386:go32-net; do CGO_ENABLED=0 GOARCH="${size%:*}" GOCACHE="${GOCACHE:-$DIR/go}" GOFLAGS=-mod=mod go build -o "$DIR/${size#*:}" tools/linux-samples/net.go; done
     fi

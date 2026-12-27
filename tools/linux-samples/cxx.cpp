@@ -38,7 +38,7 @@ int main() {
     for (const auto& [name, folder] : found) std::cout << name << (folder ? "/" : "") << "\n";
     std::cout << std::filesystem::remove_all("deep") << " removed\n";
     try {
-        std::vector<int>().at(3);
+        (void)std::vector<int>().at(3);
     } catch (const std::out_of_range&) {
         std::cout << "caught\n";
     }
