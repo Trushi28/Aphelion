@@ -1,7 +1,7 @@
 #include <cosmos/helm_view.hpp>
 #include <cosmos/keysahead.hpp>
 #include <cosmos/helm_rows.hpp>
-#include <cosmos/desk.hpp>
+#include <cosmos/desk_host.hpp>
 #include <cosmos/nebula_realms.hpp>
 #include <cosmos/cornea.hpp>
 #include <cosmos/input.hpp>
@@ -442,13 +442,9 @@ constexpr Table TABLE{"editor", COMMANDS, sizeof(COMMANDS) / sizeof(COMMANDS[0])
 
 }
 
-Shell* open_shell() {
-    Editor* e = static_cast<Editor*>(kheap::alloc_zeroed(sizeof(Editor)));
-    Shell* sh = static_cast<Shell*>(kheap::alloc_zeroed(sizeof(Shell)));
-    if (!e || !sh) {
-        serial::writeln("[helm] out of memory");
-        return nullptr;
-    }
+namespace {
+
+void register_all() {
     register_builtin_commands();
     register_fs_commands();
     register_text_commands();
@@ -460,6 +456,26 @@ Shell* open_shell() {
     register_sys_commands();
     desk::register_command();
     register_table(&TABLE);
+}
+
+}
+
+Shell* quiet_shell(u32 cols) {
+    Shell* sh = static_cast<Shell*>(kheap::alloc_zeroed(sizeof(Shell)));
+    if (!sh) return nullptr;
+    register_all();
+    init(*sh, Sink{nullptr, nullptr}, false, cols, nebula::disk_is_mounted() ? "disk" : "ram");
+    return sh;
+}
+
+Shell* open_shell() {
+    Editor* e = static_cast<Editor*>(kheap::alloc_zeroed(sizeof(Editor)));
+    Shell* sh = static_cast<Shell*>(kheap::alloc_zeroed(sizeof(Shell)));
+    if (!e || !sh) {
+        serial::writeln("[helm] out of memory");
+        return nullptr;
+    }
+    register_all();
     g_editor = e;
     init(*sh, Sink{&terminal_write, nullptr}, true, cornea::metrics().cols, nebula::disk_is_mounted() ? "disk" : "ram");
     sh->interrupt_poll = &poll_interrupt;

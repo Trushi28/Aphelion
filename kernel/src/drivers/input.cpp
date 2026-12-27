@@ -34,6 +34,11 @@ bool g_sense_lost = false;
 bool g_taken = false;
 bool g_line_taken = false;
 
+constexpr u32 MEDIA = 16;
+u16 g_media[MEDIA];
+u32 g_media_head = 0;
+u32 g_media_tail = 0;
+
 usbkeys::Board g_ps2_board;
 usbkeys::ScanReader g_scan;
 u32 g_ps2_down[8] = {};
@@ -97,6 +102,15 @@ void typed(const Key& key, u8 source) {
     if (!sense(key_sense(0, senseabi::TYPED, &key, 0, source))) (void)push(key);
 }
 
+void note_media(u16 code) {
+    if (code != usbkeys::MEDIA_MUTE && code != usbkeys::MEDIA_LOUDER && code != usbkeys::MEDIA_SOFTER) return;
+    u64 flags = cpu::irq_save();
+    g_lock.lock();
+    if (g_media_head - g_media_tail < MEDIA) g_media[g_media_head++ % MEDIA] = code;
+    g_lock.unlock();
+    cpu::irq_restore(flags);
+}
+
 bool pop(Key& out) {
     u64 flags = cpu::irq_save();
     g_lock.lock();
@@ -145,6 +159,10 @@ bool push(const Key& key) {
 }
 
 void press(usbkeys::Board& board, u8 usage, bool down, u8 source) {
+    if (const u16 media = usbkeys::media_of(usage)) {
+        feed_change(hid::Change{hid::Event::Media, hid::Role::Keyboard, media, down, 0}, source);
+        return;
+    }
     Key key;
     const bool got = board.change(usage, down, &key);
     if (down && usage == USAGE_ESCAPE && (board.mods() & MOD_CTRL) && (board.mods() & MOD_ALT) && g_rescue && g_rescue()) return;
@@ -160,9 +178,19 @@ void press_again(usbkeys::Board& board, u8 source) {
 
 void feed_change(const hid::Change& c, u8 source) {
     if (c.event == hid::Event::Key) return;
+    if (c.event == hid::Event::Media && c.a) note_media(c.code);
     constexpr senseabi::Kind KINDS[] = {senseabi::Kind::Key, senseabi::Kind::Media, senseabi::Kind::Button, senseabi::Kind::Move,
                                         senseabi::Kind::Place, senseabi::Kind::Wheel, senseabi::Kind::Finger, senseabi::Kind::Fingers};
     (void)sense(senseabi::Sense{nsclock::now(), KINDS[static_cast<u32>(c.event)], source, c.code, c.a, c.b, 0, static_cast<senseabi::Tool>(c.role), 0});
+}
+
+u16 take_media() {
+    u64 flags = cpu::irq_save();
+    g_lock.lock();
+    const u16 code = g_media_head != g_media_tail ? g_media[g_media_tail++ % MEDIA] : static_cast<u16>(0);
+    g_lock.unlock();
+    cpu::irq_restore(flags);
+    return code;
 }
 
 void feed_scancode(u8 byte) {

@@ -6,5 +6,9 @@ rust-version = "1.87"
 license = "MIT"
 description = "Native programs for the Aphelion operating system"
 
+[features]
+# Leaves out what the host has already; only tests on the host want this.
+hosted = []
+
 [dependencies]
 canvas = { path = "../canvas" }

@@ -1082,6 +1082,65 @@ static void test_same_traffic_as_nebula() {
     free(d);
 }
 
+static void test_names_and_moments() {
+    Domain* d = new_domain();
+    lens::test_unseal();
+    fixture("disk");
+    fixture("ram");
+    Lens disk = must_mint(*d, "disk:/", ALL), root = must_mint(*d, "disk:/proj", ALL), ram = must_mint(*d, "ram:/proj", ALL);
+    CHECK(lens::link(*d, root, "readme.txt", "src/again.txt").ok() && content_is("disk:/proj/src/again.txt", "hello lens"), "a file gets a second name");
+    Lens a = must_open(*d, root, "readme.txt", ALL), b = must_open(*d, root, "src/again.txt", Right::Read), other = must_open(*d, root, "src/main.c", Right::Read);
+    CHECK(lens::node_of(*d, a).value().id == lens::node_of(*d, b).value().id && lens::node_of(*d, a).value().id != lens::node_of(*d, other).value().id, "two names of one file have one identity");
+    CHECK(lens::stat(*d, b).value().links == 2, "both names are counted");
+    lens::write(*d, a, 0, txt("HELLO"));
+    lens::close(*d, a);
+    CHECK(content_is("disk:/proj/src/again.txt", "HELLO lens"), "what is written under one name is read under the other");
+    nebula::Listing rows{};
+    CHECK(lens::collect(*d, root, &rows, true).ok(), "the folder lists");
+    bool named = false;
+    for (u32 i = 0; i < rows.count; ++i)
+        if (same(rows.items[i].name, "readme.txt")) named = rows.items[i].star == lens::node_of(*d, b).value().id;
+    nebula::release(rows);
+    CHECK(named, "a listing tells the identity");
+    CHECK_L(lens::link(*d, root, "readme.txt", "src/main.c"), Status::Exists, "a name that is taken stays what it is");
+    CHECK_L(lens::link(*d, root, "src", "src2"), Status::IsADirectory, "a folder has one name");
+    CHECK_L(lens::link(*d, root, "nothing", "x"), Status::NotFound, "a name for nothing");
+    CHECK_L(lens::link(*d, root, "../proj/readme.txt", "x"), Status::Escape, "a link does not climb out");
+    CHECK_L(lens::link(*d, root, "readme.txt", "../x"), Status::Escape, "in either direction");
+    CHECK_L(lens::link(*d, ram, "readme.txt", "x"), Status::Unsupported, "memory has one name for a file");
+    Lens looker = lens::narrow(*d, root, ALL & ~Rights(Right::Create)).value();
+    CHECK_L(lens::link(*d, looker, "readme.txt", "x"), Status::Denied, "a new name needs the right to create");
+    Lens still = lens::narrow(*d, root, ALL, true).value();
+    CHECK_L(lens::link(*d, still, "readme.txt", "x"), Status::ReadOnly, "and a folder that may be changed");
+
+    const u32 before = stellar::live_snapshot_count();
+    Lens plain = lens::narrow(*d, disk, ALL & ~Rights(Right::Freeze)).value();
+    CHECK_L(lens::keep_moment(*d, plain), Status::Denied, "a moment needs the right to freeze");
+    CHECK_L(lens::forget_moment(*d, plain, 1), Status::Denied, "forgetting one does, too");
+    CHECK_L(lens::look_at_moments(*d, plain), Status::Denied, "and looking");
+    CHECK_L(lens::keep_moment(*d, root), Status::Unsupported, "a moment is one of the whole disk");
+    CHECK_L(lens::keep_moment(*d, ram), Status::Unsupported, "and not of memory");
+    CHECK_L(lens::keep_moment(*d, b), Status::NotADirectory, "nor of a file");
+    auto id = lens::keep_moment(*d, disk);
+    CHECK(id.ok() && stellar::live_snapshot_count() == before + 1, "a moment is kept");
+    CHECK(lens::unlink(*d, root, "src/main.c").ok(), "something goes");
+    auto all = lens::look_at_moments(*d, disk);
+    CHECK(all.ok() && lens::read_only_of(*d, all.value()).value() && !lens::rights_of(*d, all.value()).value().has(Right::Write), "the moments can only be looked at");
+    char path[64] = {}, digits[24];
+    u32 many = 0, at = 0;
+    for (u64 v = id.value(); v; v /= 10) digits[many++] = static_cast<char>('0' + v % 10);
+    while (many) path[at++] = digits[--many];
+    for (const char* p = "/proj/src/main.c"; *p; ++p) path[at++] = *p;
+    Lens old = must_open(*d, all.value(), path, Right::Read);
+    char buf[64];
+    CHECK(read_text(*d, old, 0, buf, sizeof(buf)) && same(buf, "int main;"), "what is gone is still in the moment");
+    CHECK_L(lens::unlink(*d, all.value(), path), Status::Denied, "the past does not change");
+    CHECK(lens::epoch_count(*d) == 0, "moments are not epochs of this table");
+    CHECK(lens::forget_moment(*d, disk, id.value()).ok() && stellar::live_snapshot_count() == before, "a moment is forgotten");
+    CHECK_L(lens::forget_moment(*d, disk, id.value()), Status::NotFound, "only once");
+    lens::close_all(*d);
+}
+
 static void test_epochs() {
     Domain* d = new_domain();
     lens::test_unseal();
@@ -3072,6 +3131,7 @@ int main() {
     printf("-- traffic matches Nebula\n");
     test_same_traffic_as_nebula();
     printf("-- epoch views\n");
+    test_names_and_moments();
     test_epochs();
     test_epoch_limits();
     printf("-- sys probes\n");

@@ -6,6 +6,8 @@ namespace usbkeys {
 
 constexpr u16 E0 = 0xE000;
 constexpr u8 FIRST_HELD = 0xE0;
+constexpr u8 MUTE = 0x7F, LOUDER = 0x80, SOFTER = 0x81;
+constexpr u16 MEDIA_MUTE = 0xE2, MEDIA_LOUDER = 0xE9, MEDIA_SOFTER = 0xEA;
 
 constexpr u16 CODES[] = {
     0, 0, 0, 0, 0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26,
@@ -26,8 +28,10 @@ constexpr bool is_lock(u8 usage) { return usage == 0x39 || usage == 0x47 || usag
 constexpr u8 usage_of(u16 code) {
     for (u32 i = 0; i < 8; ++i) if (HELD_CODES[i] == code) return static_cast<u8>(FIRST_HELD + i);
     for (u32 i = 4; code && i < CODE_COUNT; ++i) if (CODES[i] == code) return static_cast<u8>(i);
-    return 0;
+    return code == (E0 | 0x20) ? MUTE : code == (E0 | 0x30) ? LOUDER : code == (E0 | 0x2E) ? SOFTER : 0;
 }
+
+constexpr u16 media_of(u8 usage) { return usage == MUTE ? MEDIA_MUTE : usage == LOUDER ? MEDIA_LOUDER : usage == SOFTER ? MEDIA_SOFTER : 0; }
 
 class Board {
 public:

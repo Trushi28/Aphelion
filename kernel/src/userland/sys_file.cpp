@@ -22,6 +22,7 @@ void fill_entry(const nebula::Entry& e, fileabi::DirEntry* out) {
     out->size = e.size;
     out->mtime_ms = e.mtime_ms;
     out->kind = e.kind == nebula::Kind::Dir ? fileabi::KIND_DIRECTORY : fileabi::KIND_FILE;
+    out->star = e.star;
     u32 n = 0;
     while (e.name[n] && n + 1 < fileabi::NAME_CAP) {
         out->name[n] = e.name[n];
@@ -252,6 +253,58 @@ i64 sys_file_rename(idt::Frame* f) {
     lens::Lens dir(f->rdi);
     lens::Done d = lens::rename(p->handles.domain, dir, from, dir, to, (flags & fileabi::RENAME_REPLACE) != 0, (flags & fileabi::RENAME_UNWRITTEN) != 0);
     return d.ok() ? 0 : fileabi::error_of(d.status());
+}
+
+i64 sys_file_link(idt::Frame* f) {
+    Process* p = current_process();
+    char from[fileabi::MAX_PATH + 1];
+    char to[fileabi::MAX_PATH + 1];
+    i64 e = fetch_path(p, f->rsi, f->rdx, from);
+    if (e) return e;
+    e = fetch_path(p, f->r10, f->r8, to);
+    if (e) return e;
+    TableGuard guard(p->handles.lock);
+    lens::Done d = lens::link(p->handles.domain, lens::Lens(f->rdi), from, to);
+    return d.ok() ? 0 : fileabi::error_of(d.status());
+}
+
+i64 sys_file_identity(idt::Frame* f) {
+    Process* p = current_process();
+    fileabi::Identity id{};
+    if (!user_write(p, f->rsi, &id, sizeof(id))) return userabi::ERR_FAULT;
+    {
+        TableGuard guard(p->handles.lock);
+        lens::Result<nebula::Node> node = lens::node_of(p->handles.domain, lens::Lens(f->rdi));
+        if (!node.ok()) return fileabi::error_of(node.status());
+        id = { node.value().id, node.value().scope };
+    }
+    return user_write(p, f->rsi, &id, sizeof(id)) ? 0 : userabi::ERR_FAULT;
+}
+
+i64 sys_moment(idt::Frame* f) {
+    Process* p = current_process();
+    const lens::Lens disk(f->rdi);
+    if (f->rsi > fileabi::MOMENT_LOOK || (f->rsi != fileabi::MOMENT_FORGET && f->rdx != 0)) return userabi::ERR_INVAL;
+    if (f->rsi == fileabi::MOMENT_FORGET) {
+        TableGuard guard(p->handles.lock);
+        lens::Done d = lens::forget_moment(p->handles.domain, disk, f->rdx);
+        return d.ok() ? 0 : d.status() == lens::Status::NoSuchEpoch ? fileabi::ERR_NOTFOUND : fileabi::error_of(d.status());
+    }
+    u64 made = 0;
+    if (!user_write(p, f->r10, &made, sizeof(made))) return userabi::ERR_FAULT;
+    TableGuard guard(p->handles.lock);
+    if (f->rsi == fileabi::MOMENT_KEEP) {
+        lens::Result<u64> id = lens::keep_moment(p->handles.domain, disk);
+        if (!id.ok()) return fileabi::error_of(id.status());
+        made = id.value();
+        return user_write(p, f->r10, &made, sizeof(made)) ? 0 : userabi::ERR_FAULT;
+    }
+    lens::Result<lens::Lens> all = lens::look_at_moments(p->handles.domain, disk);
+    if (!all.ok()) return fileabi::error_of(all.status());
+    made = all.value().raw;
+    if (user_write(p, f->r10, &made, sizeof(made))) return 0;
+    (void)lens::close(p->handles.domain, all.value());
+    return userabi::ERR_FAULT;
 }
 
 i64 sys_file_resize(idt::Frame* f) {

@@ -369,6 +369,7 @@ Status list_node(Realm* realm, Node dir, Listing* out, bool with_info, bool sort
         Entry& e = out->items[out->count++];
         copy_name(e.name, names.items[i].name);
         e.kind = names.items[i].kind;
+        e.star = names.items[i].node.id;
         e.size = 0;
         e.mtime_ms = 0;
         if (with_info) {

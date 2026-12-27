@@ -32,6 +32,6 @@ QPID=$!
 
 python3 -I tools/serial-session.py "$DIR/serial" "$LIMIT" "$LOG_DIR/rust-$ACCEL-$CORES.log" "a native Rust program works on Aphelion" <<'STEPS'
 go disk:/r		the folder of the program is entered
-run tour.apx	.*?words \{"one": 2, "three": 1, "two": 3\}[\r\n]+.*?threads 8994 \[40000, 40001, 40002, 40003\][\r\n]+.*?slept true[\r\n]+.*?file "café ₹\\nsecond\\n"[\r\n]+.*?missing there is no such thing[\r\n]+.*?listed true[\r\n]+.*?child 20000 4 9000 true[\r\n]+.*?exit status 0	memory, threads, locks, time, files, long arguments, pipes and a child program
+run tour.apx	.*?words \{"one": 2, "three": 1, "two": 3\}[\r\n]+.*?threads 8994 \[40000, 40001, 40002, 40003\][\r\n]+.*?slept true[\r\n]+.*?file "café ₹\\nsecond\\n"[\r\n]+.*?missing there is no such thing[\r\n]+.*?listed true[\r\n]+.*?child 20000 4 9000 true[\r\n]+.*?orphan true 5 4 1[\r\n]+.*?exit status 0	memory, threads, locks, time, files, long arguments, pipes and a child program
 run tour.apx child	.*?the request makes no sense.*?exit status 1	an error that reaches the end is said and becomes the exit status
 STEPS

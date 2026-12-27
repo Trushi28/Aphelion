@@ -62,11 +62,13 @@ static void bootcfg_tests() {
     c = parse("sysfuzz_seed=7 sysfuzz_seed=9");
     expect(c.sysfuzz_seed == 9 && c.rejected == 0, "bootcfg: the last seed given wins");
     c = parse("mode=shell");
-    expect(c.face == Face::Desk, "bootcfg: the desk is the face unless the command line says otherwise");
+    expect(c.face == Face::Halo && __builtin_strcmp(name(c.face), "halo") == 0, "bootcfg: Halo is the face unless the command line says otherwise");
+    c = parse("mode=shell face=desk");
+    expect(c.face == Face::Desk && c.rejected == 0 && __builtin_strcmp(name(c.face), "desk") == 0, "bootcfg: face=desk starts the Desk");
     c = parse("mode=shell face=line");
     expect(c.face == Face::Line && c.rejected == 0 && __builtin_strcmp(name(c.face), "line") == 0, "bootcfg: face=line starts the line shell");
     c = parse("face=lines");
-    expect(c.face == Face::Desk && c.rejected == 1, "bootcfg: an unknown face is rejected and the desk stays");
+    expect(c.face == Face::Halo && c.rejected == 1, "bootcfg: an unknown face is rejected and Halo stays");
     c = parse("timer=hpet");
     expect(c.timer == TimerPref::Hpet, "bootcfg: timer=hpet");
     c = parse("timer=pm");

@@ -100,6 +100,44 @@ Result<Epoch> epoch_of(Domain& d, Lens l) {
     return Result<Epoch>::success(is_view(s) ? Epoch(s->node.scope) : Epoch::none());
 }
 
+namespace {
+
+Result<Slot*> whole_disk(Domain& d, Lens disk) {
+    Result<Slot*> sr = slot_of(d, disk);
+    if (!sr.ok()) return sr;
+    Slot* s = sr.value();
+    if (s->kind != NodeKind::Folder) return Result<Slot*>::fail(Status::NotADirectory);
+    if (!s->rights.has(Right::Freeze)) return Result<Slot*>::fail(Status::Denied);
+    if (s->realm != nebula::disk_realm() || s->node.id != stellar::ROOT_STAR) return Result<Slot*>::fail(Status::Unsupported);
+    if (!s->realm->available()) return Result<Slot*>::fail(Status::Unavailable);
+    return sr;
+}
+
+}
+
+Result<u64> keep_moment(Domain& d, Lens disk) {
+    Result<Slot*> sr = whole_disk(d, disk);
+    if (!sr.ok()) return Result<u64>::fail(sr.status());
+    u64 id = 0;
+    const Status st = from_nebula(nebula::disk_snapshot(&id));
+    return st == Status::Ok ? Result<u64>::success(id) : Result<u64>::fail(st);
+}
+
+Done forget_moment(Domain& d, Lens disk, u64 id) {
+    Result<Slot*> sr = whole_disk(d, disk);
+    if (!sr.ok()) return Done::fail(sr.status());
+    const Status st = from_nebula(nebula::disk_snapshot_delete(id));
+    return st == Status::Ok ? Done::success() : Done::fail(st);
+}
+
+Result<Lens> look_at_moments(Domain& d, Lens disk) {
+    Result<Slot*> sr = whole_disk(d, disk);
+    if (!sr.ok()) return Result<Lens>::fail(sr.status());
+    nebula::Realm* past = nebula::snap_realm();
+    const Rights rights = sr.value()->rights & (VIEW_RIGHTS | Right::Delegate);
+    return alloc_slot(d, past, past->root(), past->root(), rights, true, 0, "moments");
+}
+
 u32 epoch_count(const Domain& d) {
     u32 n = 0;
     for (u32 i = 0; i < MAX_EPOCHS; ++i)

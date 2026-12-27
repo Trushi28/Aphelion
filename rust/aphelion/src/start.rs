@@ -32,6 +32,7 @@ pub(crate) const COMET: usize = 11;
 pub(crate) const PANES: usize = 12;
 pub(crate) const FLAG_NULL_OUTPUT: u16 = 8;
 pub(crate) const FLAG_NULL_ERRORS: u16 = 16;
+pub(crate) const FLAG_TERMINALS: u16 = 32 | 64 | 128;
 const FLAG_COMMAND_LINE: u16 = 1;
 const FLAG_START_AT: u16 = 2;
 const FLAG_ALL: u16 = 511;
@@ -47,7 +48,7 @@ pub struct Start {
     pub home: Option<Folder>,
     pub work: Option<Folder>,
     pub input: Option<Stream>,
-    pub keys: Option<Channel>,
+    pub keys: Option<Stream>,
     pub screen: Option<(u16, u16)>,
     pub sound: Option<Speaker>,
     pub comet: Option<Comet>,
@@ -145,7 +146,7 @@ fn accept(message: Message) -> Result<Start> {
         home: slot[DIRECTORY].take().map(Folder),
         work: slot[WORK].take().map(Folder),
         input: slot[INPUT].take().map(Stream),
-        keys: slot[KEYS].take().map(Channel),
+        keys: slot[KEYS].take().map(Stream),
         screen: (h.columns != 0).then_some((h.columns, h.rows)),
         sound: slot[SOUND].take().map(Speaker::new),
         comet: slot[COMET].take().map(|line| Comet::new(line, &name)),
@@ -199,7 +200,7 @@ pub fn enter<T: Outcome>(channel: u64, run: fn(Start) -> T) -> i64 {
     }
 }
 
-pub(crate) fn encode(args: &[&str], environment: &[&str], present: u32, flags: u16) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+pub(crate) fn encode(args: &[&str], environment: &[&str], present: u32, flags: u16, screen: (u16, u16)) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     if args.len() > MAX_ARGS || environment.len() > MAX_ENV {
         return Err(Error::Limit);
     }
@@ -220,7 +221,7 @@ pub(crate) fn encode(args: &[&str], environment: &[&str], present: u32, flags: u
     bytes.extend_from_slice(&MAGIC.to_le_bytes());
     bytes.extend_from_slice(&VERSION.to_le_bytes());
     bytes.extend_from_slice(&flags.to_le_bytes());
-    for n in [args.len() as u32, environment.len() as u32, present, text.len() as u32, 0] {
+    for n in [args.len() as u32, environment.len() as u32, present, text.len() as u32, screen.0 as u32 | (screen.1 as u32) << 16] {
         bytes.extend_from_slice(&n.to_le_bytes());
     }
     if apart {
@@ -244,7 +245,7 @@ mod tests {
     #[test]
     fn what_is_written_is_read_back() {
         for (args, environment) in [(vec!["tour"], vec![]), (vec!["a", "", "caf\u{e9} \u{20b9}"], vec!["HOME=/", ""]), (vec![], vec![])] {
-            let (bytes, apart) = encode(&args, &environment, 1 << OUTPUT, 0).unwrap();
+            let (bytes, apart) = encode(&args, &environment, 1 << OUTPUT, 0, (0, 0)).unwrap();
             assert!(apart.is_none());
             assert_eq!(read(&bytes, 1).unwrap(), (args.iter().map(|s| s.to_string()).collect(), environment.iter().map(|s| s.to_string()).collect()));
         }
@@ -254,10 +255,10 @@ mod tests {
     fn text_moves_apart_exactly_when_it_no_longer_fits() {
         let room = MAX_BYTES - HEADER;
         let fits = "x".repeat(room - 1);
-        let (bytes, apart) = encode(&[&fits], &[], 0, 0).unwrap();
+        let (bytes, apart) = encode(&[&fits], &[], 0, 0, (0, 0)).unwrap();
         assert!(apart.is_none() && bytes.len() == MAX_BYTES);
         let long = "x".repeat(room);
-        let (bytes, apart) = encode(&[&long], &[], 0, 0).unwrap();
+        let (bytes, apart) = encode(&[&long], &[], 0, 0, (0, 0)).unwrap();
         assert!(bytes.len() == HEADER && apart.unwrap().len() == room + 1);
         let h = header(&bytes, 1).unwrap();
         assert!(h.present == 1 << TEXT && h.text == room + 1);
@@ -266,16 +267,16 @@ mod tests {
 
     #[test]
     fn limits_are_refused() {
-        assert_eq!(encode(&vec![""; MAX_ARGS + 1], &[], 0, 0).unwrap_err(), Error::Limit);
-        assert_eq!(encode(&[], &vec![""; MAX_ENV + 1], 0, 0).unwrap_err(), Error::Limit);
-        assert_eq!(encode(&["a\0b"], &[], 0, 0).unwrap_err(), Error::Invalid);
-        assert_eq!(encode(&[&"x".repeat(MAX_LONG_TEXT)], &[], 0, 0).unwrap_err(), Error::TooBig);
-        assert!(encode(&[&"x".repeat(MAX_LONG_TEXT - 1)], &[], 0, 0).is_ok());
+        assert_eq!(encode(&vec![""; MAX_ARGS + 1], &[], 0, 0, (0, 0)).unwrap_err(), Error::Limit);
+        assert_eq!(encode(&[], &vec![""; MAX_ENV + 1], 0, 0, (0, 0)).unwrap_err(), Error::Limit);
+        assert_eq!(encode(&["a\0b"], &[], 0, 0, (0, 0)).unwrap_err(), Error::Invalid);
+        assert_eq!(encode(&[&"x".repeat(MAX_LONG_TEXT)], &[], 0, 0, (0, 0)).unwrap_err(), Error::TooBig);
+        assert!(encode(&[&"x".repeat(MAX_LONG_TEXT - 1)], &[], 0, 0, (0, 0)).is_ok());
     }
 
     #[test]
     fn each_broken_field_is_refused() {
-        let (good, _) = encode(&["one", "two"], &["K=v"], 1 << WORK, 0).unwrap();
+        let (good, _) = encode(&["one", "two"], &["K=v"], 1 << WORK, 0, (0, 0)).unwrap();
         assert!(read(&good, 1).is_ok());
         for (at, value) in [(0, 0u8), (4, 9), (7, 0x80), (8, 3), (12, 0), (18, 1), (20, 1), (good.len() - 1, b'x'), (HEADER, 0xFF)] {
             let mut bad = good.clone();
@@ -290,7 +291,7 @@ mod tests {
 
     #[test]
     fn random_damage_never_panics() {
-        let (good, _) = encode(&["one", "two", "three"], &["K=v"], 3, 0).unwrap();
+        let (good, _) = encode(&["one", "two", "three"], &["K=v"], 3, 0, (0, 0)).unwrap();
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = || {
             state ^= state << 13;

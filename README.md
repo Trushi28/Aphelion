@@ -48,19 +48,21 @@ built in, described under [Goals](#goals).
 - PS/2 keyboard and serial input through one key-event queue, a kernel log ring and ACPI/keyboard-controller reboot
 - Mice, tablets, touch screens and touchpads that are read by the description they give of themselves, over USB and I2C, with gestures (never tried
   on a real touchpad)
-- Windows: a second Cornea in ring 3 puts them together, shows only finished frames, and comes back with every window in its place when it falls. So far
-  only sample programs open any; a shell to use them with comes next
+- Windows: a second Cornea in ring 3 puts them together, shows only finished frames, and comes back with every window in its place when it falls
+- Halo, where Aphelion starts: a desktop with a home screen, windows side by side or floating, an overview, four spaces, notes, clock, sound and network.
+  You click, or you say what you want in one line that shows what Enter will do. The same shell works as plain text, also over a serial line
+- Visit, which shows web pages as text with links that work (no pictures, scripts or films, so many modern sites will not work)
 - Nebula, a non-POSIX namespace: `realm:/path` names over RAM, the Stellar disk, read-only snapshots and live kernel
   state, with Unicode names, partial I/O over whole-file Stellar handles and cross-realm copy
-- The Desk, where Aphelion starts: name what you want and it appears, point at it with numbers, and a line says in plain
+- The Desk, where your files are: name what you want and it appears, point at it with numbers, and a line says in plain
   words what Enter will do. Things live in constellations instead of folders, one thing can be in several, and you can
-  look at how they were `yesterday`
+  look at how they were `yesterday`. It works by keyboard, by mouse as an explorer with pictures and a time slider, and as plain text
 - Moons: helpers that are described by the promise they keep instead of by how to start them, with a keeper that runs, rests
   and explains them
 - Sound: a driver for Intel HD Audio and Chorus, a mixer in ring 3. Wave files and tunes written in words play while you work,
   `record` listens, and Windows and Linux programs can play too (never tried on a real speaker)
 - An `aphelion` crate for native programs in Rust
-- Helm, a line shell for people who like to type commands: plain words (`list`, `read`, `copy`, `find`), typed rows flowing through pipes, rows you can point at
+- Helm, a line shell for repairs, scripts and tests: plain words (`list`, `read`, `copy`, `find`), typed rows flowing through pipes, rows you can point at
   with `@1`, blocks, words you teach it, sums with units, `undo` for files, colours and suggestions while you type, a
   guided tour, and full-screen programs such as `vim` and `less` on the same terminal
 - Two boot entries from one ISO: a shell and a test suite
@@ -109,8 +111,11 @@ sudo apt install build-essential git nasm xorriso mtools qemu-system-x86 qemu-ut
 make iso            # build the kernel and build/aphelion.iso (-O2)
 make iso OPT=-O0    # unoptimized build for debugging; objects rebuild when OPT changes
 make iso FPU=1      # x87/SSE2/AVX on every core, saved per Satellite (kernel code itself stays general-register only)
-make run            # boot in QEMU
+make iso FACE=desk  # an image that starts with the Desk instead of Halo (FACE=line: with Helm)
+make run            # boot in QEMU, with KVM if this computer has it, a sound card and a mouse that needs no catching
 make run-smp        # boot with 4 cores
+make run AUDIO=pa   # sound goes to PipeWire, PulseAudio, ALSA or macOS, whichever is found; name one to choose it, or none for silence
+make run MIC=1      # Aphelion may also use this computer's microphone (off if nothing is said)
 make run-nvme       # boot with an NVMe disk (SMP=4 for multi-core)
 make run-ahci       # boot with an AHCI/SATA disk
 make run-headless   # serial output only
@@ -174,9 +179,53 @@ What this means in practice:
 `make run-usb` and `make run-uefi-usb` boot the usb profile in QEMU from an emulated xHCI stick (`build/usb.img`,
 the ISO padded to `USB_IMG_SIZE`, 256M by default).
 
+## Halo, the desktop
+
+Aphelion starts with Halo. Click what you see, or press the Star key (the Windows key) and say what you want:
+
+| You say | What happens |
+| --- | --- |
+| `nethack`, `letter` | opens the program, page or song with that name, or offers what sounds like it |
+| `wikipedia.org` · `look up comets` | opens that place in the web; reads about it in Wikipedia |
+| `louder` · `sound 5` · `silence` | also with the volume keys, or by a click on the bars at the bottom |
+| `left` · `right` · `whole` · `free` · `close` · `close all` | what happens to the window in front |
+| `windows` · `space 2` · `home` | everything that is open; another set of windows; no window in the way |
+| `12 * 7` · `time` | a sum; the time and the day |
+| `files` | your files, in the window of the Desk |
+| `help` · `restart` · `turn off` | examples; the computer itself |
+
+| Keys | |
+| --- | --- |
+| Star, or Alt+Space | the line, from anywhere |
+| Alt+Tab · Alt+F4 | the next window; close this one |
+| Star and an arrow | the window on that half, all over the screen, or free again |
+| Star+1 to Star+4 | another space; with Shift the window comes along |
+| Ctrl+Alt+Escape | the Desk as a text screen and back, whatever the windows are doing |
+
+Programs that write text, from Aphelion, Linux, Windows or macOS, get a window of their own. If Halo should fall, it is back a moment later, and the windows stay.
+`halo` on the Desk of an image built with `FACE=desk`, or in Helm, starts Halo as plain text with the same words.
+
+Limits: films have no viewer yet; the only keyboard layout is the US one; letters exist for Latin, Greek and Cyrillic; windows of Windows and macOS programs
+come later; there is no lock screen and there are no users; all of it has only been tried in QEMU.
+
 ## The desk
 
-Aphelion does not start with a prompt and a current folder. It starts with your things. There are three habits to learn:
+The Desk has no prompt and no current folder. It shows your things. `files` in Halo opens it as a window with two faces, and **F4** or the
+button at the top right goes from one to the other. Your place, what you chose and `undo` stay the same.
+
+**By mouse** it is an explorer: constellations and kinds of things on the left, icons or a list in the middle, a closer look on the right.
+
+| You do | What happens |
+| --- | --- |
+| click · Ctrl+click · Shift+click · draw a box | chooses one, one more, a row of them, everything in the box |
+| double-click | opens a page to read or change, a picture, a song, a program in its own window |
+| drag onto a constellation, or onto *Thrown away* | files them there; throws them away |
+| right-click | everything else: rename, a second one, offer, undo, a new page |
+| the clock, then the slider | the desk as it was; *Restore* brings a thing back from there |
+
+At the bottom it says the words that do the same, such as `3 into trip`, so one face teaches the other.
+
+**By keyboard** you say it. There are three habits to learn:
 
 ```
 pages                 see: a kind of thing, a constellation, or any part of a name
@@ -198,7 +247,10 @@ into trip, a new constellation`. Each line narrows what you see, and Esc goes ba
 | `yesterday` · `pages 3 days ago` · `moments` | the desk as it was; `1 restore` brings a thing back from there |
 | `new shopping list` · `jot call the bank` | a page to write on; a line added to the page called jots |
 | `2 with vim` · `vim #2` · `snake` | start a program, with a thing or without |
+| `play bells` · `read plan` | open the thing with that name |
 | `12*30 + 4` · `2 GiB in MiB` | the answer is there before you press Enter |
+| `again` · `call that tidy` | does your last line again; gives it a name |
+| `it is 14:05` | tells the Desk and Halo what time it is where you are |
 | `learn tidy` … `done`, then `tidy` | remembers what you do in between, as a thing called `tidy.routine` |
 | `sky` · `stars` · `running` · `memory` · `log` | the constellations as star maps; a flight; the machine |
 
@@ -239,14 +291,15 @@ needs clock
 to install or enable; see [Moons](docs/MOONS.md).
 
 Limits: at most 64 constellations and 16384 things are shown; a folder inside a constellation appears as one bundle, which
-can be opened and moved but not copied or brought back from the past whole; a page holds 1 MiB; pictures and films
-have no viewer yet; `undo` reaches back 32 changes and ends at a restart, while `gone` and moments stay; without a disk
-there are no moments and a thing is in one constellation at most; times are in UTC.
+can be opened and moved but not copied or brought back from the past whole; a page holds 1 MiB; pictures are PNG, BMP and
+ordinary JPEG (not progressive ones, GIF or WebP), and films have no viewer yet; `undo` reaches back 32 changes and ends with the Desk,
+while `gone` and moments stay; without a disk there are no moments and a thing is in one constellation at most; times are in UTC until you
+say what time it is, and summer time does not come by itself; the mouse works in the window only, not on the text screen.
 
-## Helm, the line shell
+## Helm, the shell for repairs
 
-`helm` on the desk opens a line shell, and `desk` comes back. It is a tool for exact work, scripts and disk care, and most of the
-boot tests drive it. `make iso FACE=line` builds an image that starts with it.
+You do not need Helm to use Aphelion. `helm` on the text screen of the Desk (Ctrl+Alt+Escape goes there) opens it, and `desk` comes back. It also
+appears by itself if the Desk cannot start. It is a tool for exact work, scripts and disk care, and most of the boot tests drive it. `make iso FACE=line` builds an image that starts with it, and `FACE=desk` one that starts with the Desk.
 
 It greets you as `aphelion <location> ▸`. Locations look like `ram:/notes`, `disk:/proj/src`, `snap:/3/proj` and
 `sys:/memory`; a colon before the first slash names a realm, and `./a:b` spells a file whose name contains a colon.
@@ -339,11 +392,11 @@ kernel/
     console/    Cornea terminal, font and UTF-8
     drivers/    framebuffer, serial, keyboard, input queue, klog, virtio-blk, AHCI, NVMe, xHCI, USB hubs, keyboards, mice and storage, HID, I2C touchpads, HD Audio, virtio-net, virtio-gpu, Intel e1000
     fs/         Stellar FS, the Nebula namespace and its realms
-    shell/      the Desk, and Helm: parser, line editor, commands
+    shell/      Helm: parser, line editor, commands; the loop that keeps the Desk running on the text screen
     userland/   ring 3: processes, threads, syscalls, fault policy, bundled programs
   include/cosmos/
-userland/       programs that run in ring 3: C runtime, hello, echo, the PE host, the syscall fuzzer
-rust/           the crate for native programs, the keeper of the moons, Chorus the mixer, Comet the network, Cornea the windows, canvas to draw with, Sextant for the firmware's code, seal for https, samples, and copies of crates from others (vendor)
+userland/       programs that run in ring 3: C runtime, hello, echo, the mind of the Desk, the PE host, the syscall fuzzer
+rust/           the crate for native programs, the keeper of the moons, Chorus the mixer, Comet the network, Cornea the windows, Halo and the Desk, canvas to draw with, picture for PNG, BMP and JPEG, Sextant for the firmware's code, seal for https, samples, and copies of crates from others (vendor)
 tools/          host-side tests, the font bakers, the CI boot and shell checks
 docs/
 ```

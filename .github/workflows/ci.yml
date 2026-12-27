@@ -98,7 +98,10 @@ jobs:
         run: make iso FACE=line MENU_TIMEOUT=0 ISO=build/aphelion-shell.iso
 
       - name: Build the desk image
-        run: make iso MENU_TIMEOUT=0 ISO=build/aphelion-desk.iso
+        run: make iso FACE=desk MENU_TIMEOUT=0 ISO=build/aphelion-desk.iso
+
+      - name: Build the image that starts with Halo
+        run: make iso MENU_TIMEOUT=0 ISO=build/aphelion-halo.iso
 
       - name: Build the USB image
         run: make iso FACE=line PROFILE=usb MENU_TIMEOUT=0 ISO=build/aphelion-usb.iso
@@ -111,7 +114,7 @@ jobs:
 
       # An artifact forgets which files can be run. A tar does not.
       - name: Pack the images
-        run: tar -cf images.tar build/aphelion-test.iso build/aphelion-shell.iso build/aphelion-desk.iso build/aphelion-usb.iso build/stellarfs build/userland/machhost.elf build/userland/bring.apx build/rust/*.apx
+        run: tar -cf images.tar build/aphelion-test.iso build/aphelion-shell.iso build/aphelion-desk.iso build/aphelion-halo.iso build/aphelion-usb.iso build/stellarfs build/userland/machhost.elf build/userland/bring.apx build/rust/*.apx
 
       - uses: actions/upload-artifact@v4
         with:
@@ -328,6 +331,16 @@ jobs:
           JOBS: 2
           SESSIONS: windows fall panic windows-card fall-card panic-card touch moth moth-card
         run: tools/ci-panes.sh 2
+      - name: Use the desktop by mouse, keys and words, and Halo as plain text
+        if: always()
+        env:
+          ACCEL: kvm
+        run: tools/ci-halo.sh 2
+      - name: Do the same job on the Desk by keyboard and by mouse, and compare the disks
+        if: always()
+        env:
+          ACCEL: kvm
+        run: tools/ci-explorer.sh 2
       - uses: actions/upload-artifact@v4
         if: always()
         with:

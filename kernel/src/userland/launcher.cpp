@@ -1,5 +1,6 @@
 #include <cosmos/chorus.hpp>
 #include <cosmos/comet.hpp>
+#include <cosmos/halo.hpp>
 #include <cosmos/panes.hpp>
 #include <cosmos/userland_apps.hpp>
 #include <cosmos/userland.hpp>
@@ -37,6 +38,14 @@ extern "C" const u8 apx_comet_start[];
 extern "C" const u8 apx_comet_end[];
 extern "C" const u8 apx_cornea_start[];
 extern "C" const u8 apx_cornea_end[];
+extern "C" const u8 apx_halo_start[];
+extern "C" const u8 apx_halo_end[];
+extern "C" const u8 apx_scroll_start[];
+extern "C" const u8 apx_scroll_end[];
+extern "C" const u8 apx_visit_start[];
+extern "C" const u8 apx_visit_end[];
+extern "C" const u8 apx_desk_start[];
+extern "C" const u8 apx_desk_end[];
 extern "C" const u8 apx_sextant_start[];
 extern "C" const u8 apx_sextant_end[];
 extern "C" const u8 apx_bring_start[];
@@ -128,6 +137,10 @@ const Entry ENTRIES[] = {
     { "record", apx_record_start, apx_record_end },
     { "comet", apx_comet_start, apx_comet_end },
     { "cornea", apx_cornea_start, apx_cornea_end },
+    { "halo", apx_halo_start, apx_halo_end },
+    { "scroll", apx_scroll_start, apx_scroll_end },
+    { "visit", apx_visit_start, apx_visit_end },
+    { "desk", apx_desk_start, apx_desk_end },
     { "sextant", apx_sextant_start, apx_sextant_end },
     { "bring", apx_bring_start, apx_bring_end },
     { "knock", apx_knock_start, apx_knock_end },
@@ -210,6 +223,9 @@ struct Relay {
     void* ctx;
     char line[256];
     u32 held;
+    u8 chunk[READ_BYTES];
+    usize have;
+    usize done;
 };
 
 void relay_flush(Relay& r) {
@@ -217,21 +233,31 @@ void relay_flush(Relay& r) {
     r.held = 0;
 }
 
+void relay_chunk(Relay& r) {
+    while (r.done < r.have) {
+        const char c = static_cast<char>(r.chunk[r.done++]);
+        r.line[r.held++] = c;
+        if (c == '\n' || r.held == sizeof(r.line)) relay_flush(r);
+    }
+}
+
 enum class Pull { Nothing, Some, End };
 
-Pull pull(lens::Domain& d, lens::Lens from, Relay& r) {
-    u8 chunk[READ_BYTES];
+template <typename Before>
+Pull pull(lens::Domain& d, lens::Lens from, Relay& r, Before before) {
     for (u32 turn = 0; turn < READS_PER_TURN; ++turn) {
-        lens::Result<usize> got = lens::read(d, from, 0, lens::Bytes(chunk, sizeof(chunk)));
+        lens::Result<usize> got = lens::read(d, from, 0, lens::Bytes(r.chunk, sizeof(r.chunk)));
         if (!got.ok() && got.status() == lens::Status::NotReady) return turn ? Pull::Some : Pull::Nothing;
         if (!got.ok() || got.value() == 0) return Pull::End;
-        for (usize i = 0; i < got.value(); ++i) {
-            r.line[r.held++] = static_cast<char>(chunk[i]);
-            if (chunk[i] == '\n' || r.held == sizeof(r.line)) relay_flush(r);
-        }
+        r.have = got.value();
+        r.done = 0;
+        before();
+        relay_chunk(r);
     }
     return Pull::Some;
 }
+
+Pull pull(lens::Domain& d, lens::Lens from, Relay& r) { return pull(d, from, r, [] {}); }
 
 class Keys {
 public:
@@ -272,6 +298,8 @@ public:
         return !asked_ || clock::uptime_ms() - asked_at_ < INTERRUPT_PATIENCE_MS;
     }
 
+    void forgive() { asked_ = 0; }
+
     void finish() {
         u64 left = waiting() + held_;
         if (asked_ && sent_ + held_ - asked_ < left) left = sent_ + held_ - asked_;
@@ -305,6 +333,14 @@ bool plain_name(const char* name) {
 }
 
 constexpr u32 NAME_CAP = 56;
+
+bool is_shell(const Request& request, const char* host, const char* name) {
+    if (!request.terminal || request.folder_domain || request.alone || host) return false;
+    constexpr const char* SHELLS[] = {"halo", "desk"};
+    for (const char* shell : SHELLS)
+        if (cstr::equal(name, shell)) return true;
+    return false;
+}
 
 bool has_dot(const char* name) {
     for (u32 i = 0; name[i]; ++i) {
@@ -417,6 +453,25 @@ Report run(const char* name, Emit emit, Interrupted interrupted, void* ctx) {
     return run(request);
 }
 
+namespace {
+
+struct Player {
+    const Request& request;
+    lens::Domain& domain;
+    lens::Lens output;
+    Relay& relay;
+};
+
+bool show(void* ctx, const char* what) {
+    Player& p = *static_cast<Player*>(ctx);
+    relay_chunk(p.relay);
+    while (pull(p.domain, p.output, p.relay) == Pull::Some) {}
+    relay_flush(p.relay);
+    return p.request.show && (!what[0] || p.request.show(what));
+}
+
+}
+
 Report run(const Request& request) {
     const char* name = request.name;
     Emit emit = request.emit;
@@ -519,6 +574,7 @@ Report run(const Request& request) {
         lens::Result<lens::Rights> have = lens::rights_of(*request.work_domain, request.work);
         if (have.ok()) {
             lens::Rights mine = have.value() & (lens::RIGHTS_READ_WRITE | lens::Right::Execute | lens::Right::Delegate);
+            if (is_shell(request, host_name, canon)) mine = mine | (have.value() & lens::Right::Freeze);
             lens::Result<lens::Lens> work = lens::delegate(*request.work_domain, request.work, session.domain(), mine);
             if (work.ok()) begin.work = work.value();
         }
@@ -573,6 +629,9 @@ Report run(const Request& request) {
         lens::Result<lens::Lens> file = lens::open_at(session.domain(), dir, canon, lens::Right::Read | lens::Right::Execute);
         if (file.ok()) launched = file.value();
     }
+    lens::Lens line;
+    halo::Ear ear;
+    if (is_shell(request, host_name, canon)) begin.line = &line;
     if (!launched.is_null()) {
         p = launch_started(label, session.table(), launched, begin, &error);
     }
@@ -582,14 +641,19 @@ Report run(const Request& request) {
         return report;
     }
 
-    Relay relay{ emit, ctx, {}, 0 };
+    Relay relay{ emit, ctx, {}, 0, {}, 0, 0 };
+    Player player{ request, session.domain(), output, relay };
+    const auto listen = [&] {
+        if (!line.is_null()) halo::attend(session.table(), line, ear, halo::Stage{ &show, &player });
+    };
     bool open = true;
     bool finished = false;
     bool killed = false;
     u64 killed_at = 0;
     i32 status = -1;
     for (;;) {
-        Pull got = open ? pull(session.domain(), output, relay) : Pull::Nothing;
+        listen();
+        Pull got = open ? pull(session.domain(), output, relay, listen) : Pull::Nothing;
         if (got == Pull::End) {
             open = false;
             relay_flush(relay);
@@ -603,6 +667,10 @@ Report run(const Request& request) {
             break;
         }
         if (!killed && (keys.wanted() ? !keys.feed() : interrupted && interrupted(ctx))) {
+            if (!line.is_null() && halo::ask_to_stop(session.table(), line, ear)) {
+                keys.forgive();
+                continue;
+            }
             killed = true;
             killed_at = clock::uptime_ms();
             (void)kill(p);

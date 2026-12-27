@@ -16,7 +16,7 @@ constexpr u32 MAX_PATH = 255;
 constexpr u32 MAX_IO = 65536;
 constexpr u32 SMALL_IO = 1024;
 constexpr u32 MAX_LISTED_ENTRIES = 131072;
-constexpr u32 NAME_CAP = 256;
+constexpr u32 NAME_CAP = 248;
 constexpr u64 MAX_PIPE_BYTES = 65536;
 
 constexpr u32 CREATE_DIRECTORY = 1;
@@ -60,10 +60,20 @@ struct DirEntry {
     u32 kind;
     u32 name_len;
     char name[NAME_CAP];
+    u64 star;
 };
 
+struct Identity {
+    u64 star;
+    u64 scope;
+};
+
+constexpr u64 MOMENT_KEEP = 0;
+constexpr u64 MOMENT_FORGET = 1;
+constexpr u64 MOMENT_LOOK = 2;
+
 static_assert(sizeof(Stat) == 32, "the stat record is part of the user ABI");
-static_assert(sizeof(DirEntry) == 24 + NAME_CAP, "the directory entry record is part of the user ABI");
+static_assert(sizeof(DirEntry) == 280, "the directory entry record is part of the user ABI");
 
 constexpr lens::Rights PROCESS_RIGHTS = lens::Right::Read | lens::Right::Write | lens::Right::Delegate;
 constexpr lens::Rights LISTING_RIGHTS = lens::Right::Read | lens::Right::Enumerate | lens::Right::Delegate;

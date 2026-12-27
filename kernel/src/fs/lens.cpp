@@ -450,6 +450,15 @@ Result<nebula::Info> stat(Domain& d, Lens l) {
     return Result<nebula::Info>::success(inf);
 }
 
+Result<nebula::Node> node_of(Domain& d, Lens l) {
+    Result<Slot*> sr = slot_of(d, l);
+    if (!sr.ok()) return Result<nebula::Node>::fail(sr.status());
+    Slot* s = sr.value();
+    if (s->rights.empty()) return Result<nebula::Node>::fail(Status::Denied);
+    if (s->kind == NodeKind::Stream) return Result<nebula::Node>::fail(Status::Unsupported);
+    return Result<nebula::Node>::success(s->node);
+}
+
 Result<u32> label_of(Domain& d, Lens l, char* out, u32 cap) {
     Result<Slot*> sr = slot_of(d, l);
     if (!sr.ok()) return Result<u32>::fail(sr.status());

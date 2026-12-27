@@ -70,6 +70,9 @@ const SysFn g_table[userabi::SYS_COUNT] = {
     &sys_process_usage,
     &sys_cord_create,
     &sys_cord_finish,
+    &sys_file_link,
+    &sys_file_identity,
+    &sys_moment,
 };
 
 static_assert(tlb::MAX_CORES <= 64, "a process records the cores it ran on as one bit per shootdown slot");

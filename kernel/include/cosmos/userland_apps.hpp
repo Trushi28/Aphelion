@@ -49,6 +49,7 @@ struct Request {
     lens::Lens folder;
     const Terminal* terminal = nullptr;
     bool alone = false;
+    bool (*show)(const char* what) = nullptr;
     Emit emit = nullptr;
     Interrupted interrupted = nullptr;
     void* ctx = nullptr;

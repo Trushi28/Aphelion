@@ -4,6 +4,9 @@
 
 namespace sys {
 
+#ifdef FAR_HOST
+i64 call(u64 nr, u64 a = 0, u64 b = 0, u64 c = 0, u64 d = 0, u64 e = 0, u64 f = 0);
+#else
 inline i64 call(u64 nr, u64 a = 0, u64 b = 0, u64 c = 0, u64 d = 0, u64 e = 0, u64 f = 0) {
     i64 result;
     register u64 r10 asm("r10") = d;
@@ -12,6 +15,7 @@ inline i64 call(u64 nr, u64 a = 0, u64 b = 0, u64 c = 0, u64 d = 0, u64 e = 0, u
     asm volatile("syscall" : "=a"(result) : "a"(nr), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
     return result;
 }
+#endif
 
 [[noreturn]] inline void exit(i64 status) {
     call(userabi::SYS_EXIT, static_cast<u64>(status));
@@ -58,6 +62,11 @@ inline i64 file_unlink(u64 dir, const char* path, u64 length, u64 flags) {
 inline i64 file_rename(u64 dir, const char* from, u64 from_length, const char* to, u64 to_length, u64 flags) {
     return call(userabi::SYS_FILE_RENAME, dir, reinterpret_cast<u64>(from), from_length, reinterpret_cast<u64>(to), to_length, flags);
 }
+inline i64 file_link(u64 dir, const char* from, u64 from_length, const char* to, u64 to_length) {
+    return call(userabi::SYS_FILE_LINK, dir, reinterpret_cast<u64>(from), from_length, reinterpret_cast<u64>(to), to_length);
+}
+inline i64 file_identity(u64 file, void* out) { return call(userabi::SYS_FILE_IDENTITY, file, reinterpret_cast<u64>(out)); }
+inline i64 moment(u64 disk, u64 what, u64 id, u64* out) { return call(userabi::SYS_MOMENT, disk, what, id, reinterpret_cast<u64>(out)); }
 inline i64 file_set_time(u64 file, u64 mtime_ms) { return call(userabi::SYS_FILE_SET_TIME, file, mtime_ms); }
 inline i64 file_resize(u64 file, u64 size) { return call(userabi::SYS_FILE_RESIZE, file, size); }
 inline i64 file_stat(u64 file, void* out) { return call(userabi::SYS_FILE_STAT, file, reinterpret_cast<u64>(out)); }

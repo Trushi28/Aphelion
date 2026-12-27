@@ -6,6 +6,7 @@ use crate::time;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use canvas::shell::{Order, Role};
 use canvas::talk::{Ask, MOST_AREAS, Say, Seat, Shape, Tell};
 use canvas::{Area, Areas, Canvas, Letters, Writer};
 use core::time::Duration;
@@ -26,11 +27,20 @@ impl Panes {
         Panes { line, name: String::from(name) }
     }
 
+    /// A line that somebody handed over, such as the one only the shell gets.
+    pub fn from_line(line: Handle, name: &str) -> Panes {
+        Panes::new(line, name)
+    }
+
     pub fn share(&self) -> Result<Handle> {
         self.line.narrow(Rights::WRITE | Rights::DELEGATE)
     }
 
     pub fn open(&self, title: &str, w: u16, h: u16) -> Result<Pane> {
+        self.open_as(None, title, w, h)
+    }
+
+    pub fn open_as(&self, role: Option<Role>, title: &str, w: u16, h: u16) -> Result<Pane> {
         let mut pane = Pane {
             line: Channel(self.share()?),
             ask: Ask { w, h, seat: [0; 16], name: self.name.clone(), title: String::from(title) },
@@ -41,6 +51,8 @@ impl Panes {
             scale: 100,
             limits: None,
             shape: Shape::Arrow,
+            role,
+            times: 0,
             ours: true,
             turn: 0,
             left: Areas::new(),
@@ -63,6 +75,8 @@ pub struct Pane {
     scale: u16,
     limits: Option<Limits>,
     shape: Shape,
+    role: Option<Role>,
+    times: u32,
     ours: bool,
     turn: u32,
     left: Areas,
@@ -143,6 +157,10 @@ impl Pane {
                 }
                 self.talk = Some(talk);
                 self.ask.seat = seat;
+                self.times += 1;
+                if let Some(role) = self.role {
+                    self.say(&Say::Order(Order::Role(role)), Vec::new())?;
+                }
                 self.take_size((w as i32, h as i32), scale)?;
                 if let Some((least, most)) = self.limits {
                     self.say(&Say::Limits { least, most }, Vec::new())?;
@@ -237,6 +255,11 @@ impl Pane {
         }
     }
 
+    /// Whether something was heard already and is only to be taken. Ask before going to sleep on `handle`.
+    pub fn has_news(&self) -> bool {
+        !self.heard.is_empty()
+    }
+
     pub fn try_next(&mut self) -> Result<Option<Tell>> {
         self.next(Some(Duration::ZERO))
     }
@@ -285,6 +308,29 @@ impl Pane {
         }
         self.shape = shape;
         self.quietly(Say::Shape(shape))
+    }
+
+    /// Asks for another size from inside; a `Size` follows as it does from outside.
+    pub fn set_size(&mut self, w: i32, h: i32) -> Result<()> {
+        while !self.ours {
+            self.hear(None)?;
+        }
+        if self.size == (w, h) {
+            return Ok(());
+        }
+        match self.take_size((w, h), self.scale) {
+            Err(Error::Closed) => self.ask_again(),
+            other => other,
+        }
+    }
+
+    /// How often this window was opened; it grows when Cornea fell and came back.
+    pub fn times(&self) -> u32 {
+        self.times
+    }
+
+    pub fn order(&mut self, order: Order) -> Result<()> {
+        self.quietly(Say::Order(order))
     }
 
     pub fn seat(&self) -> Seat {

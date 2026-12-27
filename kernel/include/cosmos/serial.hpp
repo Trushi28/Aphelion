@@ -14,6 +14,7 @@ u64 lines_between();
 void putc(char c);
 void console_write(const char* s, u32 n);
 void enter_panic();
+void finish();
 bool selftest();
 void write(const char* s);
 void writeln(const char* s);

@@ -1,5 +1,5 @@
 [workspace]
-members = ["aphelion", "canvas", "chorus", "comet", "cornea", "moons", "samples", "seal", "sextant"]
+members = ["aphelion", "canvas", "chorus", "comet", "cornea", "desk", "fetch", "halo", "moons", "picture", "samples", "seal", "sextant"]
 resolver = "2"
 exclude = ["vendor"]
 
@@ -21,8 +21,20 @@ opt-level = 2
 [profile.dev.package.cornea]
 opt-level = 2
 
+[profile.dev.package.desk]
+opt-level = 2
+
+[profile.dev.package.halo]
+opt-level = 2
+
 [profile.dev.package.sextant]
 opt-level = 2
 
+[profile.dev.package.picture]
+opt-level = 2
+
 [profile.release.package.canvas]
+opt-level = 3
+
+[profile.release.package.picture]
 opt-level = 3

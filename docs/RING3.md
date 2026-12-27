@@ -45,7 +45,7 @@ This series lets the kernel run unprivileged code in its own address space, ente
 
 ## Native syscall ABI
 
-Number in `rax`, arguments in `rdi, rsi, rdx, r10, r8, r9`, result in `rax`. Everything except `rax`, `rcx` and `r11` is preserved. Errors are small negative numbers. This is the one table of all 45 calls, numbers 0 to 44; the sections below explain them.
+Number in `rax`, arguments in `rdi, rsi, rdx, r10, r8, r9`, result in `rax`. Everything except `rax`, `rcx` and `r11` is preserved. Errors are small negative numbers. This is the one table of all 51 calls, numbers 0 to 50; the sections below explain them.
 
 | Nr | Name | Arguments | Result |
 |---|---|---|---|
@@ -77,7 +77,7 @@ Number in `rax`, arguments in `rdi, rsi, rdx, r10, r8, r9`, result in `rax`. Eve
 | 25 | file_write | handle, offset, buf, len | bytes written. An offset of all ones writes at the end of the file, wherever that is when the call runs; it needs only Append, any other offset needs Write. A length of 0 changes nothing but makes the caller the writer of the file, or reports -18 if another handle already is |
 | 26 | file_stat | handle, out | 0, 32-byte record: size, mtime_ms, kind (0 file, 1 directory, 2 stream), links, flags. For the reading end of a pipe and for a cord, size is the number of bytes waiting; for any other stream it is 0. Flags of a cord: 4, the other end has finished; 8, the cord is broken |
 | 27 | file_create | dir, path, path_len, rights, flags, out | 0; flag 1 makes a directory and `out` is not written |
-| 28 | dir_entry | dir, index, out | 0 and a 280-byte record, or 1 when `index` is past the end |
+| 28 | dir_entry | dir, index, out | 0 and a 280-byte record (size, time, kind, length of the name, 248 bytes for the name, identity), or 1 when `index` is past the end |
 | 29 | pipe_create | capacity, out[2] | 0, read end then write end |
 | 30 | process_create | file, arg handle or 0, out, flags (0) | 0, process handle in `*out` |
 | 31 | process_status | process handle, out | 0 and the status as a 64-bit value, or -5 while it runs |
@@ -97,6 +97,9 @@ Number in `rax`, arguments in `rdi, rsi, rdx, r10, r8, r9`, result in `rax`. Eve
 | 45 | process_usage | process handle or 0, out | 0 and four 64-bit counts of nanoseconds: user and kernel time of the process, then user and kernel time of the calling thread. 0 asks about the caller; for another process the thread counts are 0 and the handle needs Read. Charged from the TSC at every system call, thread switch and timer tick, so it is measured and not sampled; interrupts and faults taken in user mode count as user time. -1 when the TSC rate is unknown |
 | 46 | cord_create | capacity (1 to 65536) of each direction, flags, out[2] | 0, the two ends, each with read, write, append and delegate. Flag 1 (*whole*) makes a write go in completely or not at all (-5), and refuses one above half the capacity (-9). Flag 2 (*polite*) counts dropping the first end as having finished, unless it left something unread or the cord is broken already; flag 4 does so for the second; without it, dropping an end that did not finish breaks the cord, so a program that dies in the middle does not look like one that was done |
 | 47 | cord_finish | cord end, how | 0. How 0: this end has said everything, the other reads what is left and then 0. How 1: the cord is broken, both ends get -6 once what was sent has been read. Needs Write; -3 for anything that is not a cord |
+| 48 | file_link | dir, from, from_len, to, to_len | 0; the file `from` can be found under the name `to` as well, and stays one file. Both paths are relative to `dir`. A name that is taken is -12, a folder -16, a realm where a file has one name only (memory) -3. Needs the Create right on `dir` |
+| 49 | file_identity | handle, out | 0 and two 64-bit numbers. Two handles with the same pair are the same file or folder, whatever its names are. `dir_entry` tells the first number too |
+| 50 | moment | disk, what, id, out | 0. What 0 keeps the whole disk as it is now and stores the number of that moment, 1 forgets the moment `id` (-15 if there is none), 2 stores a handle to a folder that can only be read and holds one folder for each moment, named by its number. `disk` must be the root of the disk with the Freeze right, which only the shell and the Desk get |
 
 The GS and FS bases are per thread and independent of each other. A new thread reads 0 for both. A base need not point at mapped memory; an access through `gs:` or `fs:` to an unmapped address faults like any other. A Linux ELF executor uses FS for thread-local storage and a Windows PE host uses GS for the TEB, so both are native.
 
@@ -191,7 +194,7 @@ New error codes: -14 for an image that fails validation, -15 not found, -16 wron
 
 **Duplicates share one open file.** `handle_narrow` on a file handle, and sending the duplicate to another process, give a second handle to the same open file: both may write, each sees at once what the other wrote, and appends from both never overlap. A file still has one writer in the sense that a separate `file_open` for writing is refused with -18 while any writing handle is open. The bytes are written back whenever a writing handle closes, and the file is free for the next writer when the last writing handle is gone, even if handles that only read remain.
 
-`process_create` reads an APX v1 image from a file handle that has both Read and Execute, validates it completely (below), builds the address space and starts one thread. The only handle the new process gets is the argument handle, which is moved out of the caller (it needs the Delegate right), and it arrives in `rdi`; a channel end is the usual choice and everything else is negotiated over it. The caller gets a process handle (Read, Write, Delegate). `handle_wait` on it reports Readable and Hangup once the process has exited, `process_status` returns the exit status (a kill gives -512, a fault gives -256 minus the vector), and `process_kill` ends it. Closing the last handle to a process kills it, as in Zircon, so there is no fire-and-forget spawn; a parent that wants a child to outlive it must hand the process handle to someone else first. Exited processes whose handles are gone are freed lazily by `sweep_detached()`, which `process_create` runs first, so the 48 process slots are not used up by finished children; the kernel self-test also calls it.
+`process_create` reads an APX v1 image from a file handle that has both Read and Execute, validates it completely (below), builds the address space and starts one thread. The only handle the new process gets is the argument handle, which is moved out of the caller (it needs the Delegate right), and it arrives in `rdi`; a channel end is the usual choice and everything else is negotiated over it. The caller gets a process handle (Read, Write, Delegate). `handle_wait` on it reports Readable and Hangup once the process has exited, `process_status` returns the exit status (a kill gives -512, a fault gives -256 minus the vector), and `process_kill` ends it. Closing the last handle to a process kills it, as in Zircon, so there is no fire-and-forget spawn; a parent that wants a child to outlive it must hand the process handle to someone else first. The child itself will do: `Launch::on_its_own` sends it a copy of its own handle, which goes when the child ends. Exited processes whose handles are gone are freed lazily by `sweep_detached()`, which `process_create` runs first, so the 48 process slots are not used up by finished children; the kernel self-test also calls it.
 
 APX v1 is a 64-byte header followed by a code section and an optional initial-data section. Little-endian fields: magic `APX1`, version 1, header size 64, flags (0, or 1 for a high image; anything else is refused), code offset, code size, entry offset into the code, data pages, data offset, data size, total file size, CRC-32 of everything after the header, and 20 reserved bytes that must be zero. Code goes at `0x400000` read and execute, data pages at `0x800000` read and write, with the initial bytes copied in and the rest zero. The parser (`kernel/include/cosmos/apx.hpp`) refuses a wrong magic, version, header size, flags or reserved bytes; a zero or oversized code section; an entry outside the code; more than 64 data pages or initial data larger than its pages; unaligned sections (16 bytes); sections that overlap or lie outside the file; a file size that differs from the header or from the end of the last section; and a checksum mismatch. Padding between sections is allowed and is covered by the checksum. The limits are 64 code pages and 64 data pages (raised from 16 and 8), so an image is at most 524,352 bytes. The whole file is read into a kernel buffer, validated, copied into fresh frames and freed.
 
@@ -379,6 +382,31 @@ The request is `PANE`, version (1), the length of the name, width, height, a sea
 | `e` reason | the window is gone |
 
 When the channel closes without `e`, Cornea has fallen. The program asks again with its last seat, for up to 20 seconds, and the user sees the window in its old place.
+
+**The shell's line.** Windows that are asked for on a second line, which only Halo gets, may give orders. `rust/canvas/src/shell.rs` holds them: `R` role (home, strip, note or card), `B` bring, `C` close, `H` hide, `F` fill (free, whole, left, right), `N` space, `M` send to a space, and `O` overview. The shell hears `w` (a window, its state, space, name and title), `g` (it is gone), `n` (the space) and `h` (the Star key was pressed alone). An order on a window from the ordinary line ends that window.
+
+Halo's other channel is the one it was started with, and the Desk on the text screen has one like it. A `halo` or `desk` that somebody starts from the bundled programs with a terminal gets it without the crown; nothing else does. Whoever can write to `ram:/apps` could put another program there under one of these names.
+
+| From the kernel | |
+|---|---|
+| `crown` | the handle of the shell's line to Cornea (only the Halo that the kernel starts) |
+| `v` and three bytes | is there sound, how loud, how many voices |
+| `sound` and more | the state of Chorus in its own words, at most every 80 ms |
+| `m` | a moon changed its phase |
+| `n` or `!` and a text | a note for the user, good or bad |
+| `p` | the kernel wrote on the text screen; paint again |
+| `stop` | the user wants the program ended that the shell waits for |
+| `.` and a question | the answer, as one stream to read, or no handle if there is none |
+
+| To the kernel | |
+|---|---|
+| `?` and `about`, `orbit`, `suns`, `memory`, `storage`, `usb`, `log` or `comet`, then a space and a width | a page of text of that width |
+| `?moons` | name, phase and reason of every moon |
+| `wake NAME`, `rest NAME`, `recall`, `hush`, `off`, `restart`, `=` and the loudness (0 to 10) | does it |
+| `desk` | the windows go away and the text screen is shown (only from Halo) |
+| `?halo`, `?sky`, `?helm`, `?alternates`, `stopped` | only on the text screen: back to the windows; the stars; Helm, until it is left; how often a program used the second screen; the answer to `stop` |
+
+Questions are answered in the order they came. Halo passes these words on for the window of the Desk, but no others, and gives it `show` with a place when somebody wants to see something.
 
 A message that makes no sense, a memory object that is too small, or a program that lets its messages pile up ends that window and no other. There are at most 48 windows. The name in the request is what the program says of itself; nothing checks it. A seat is a wish as well: a program can put its window anywhere, also in front of others, but it learns nothing about them.
 

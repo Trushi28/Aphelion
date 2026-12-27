@@ -22,7 +22,8 @@
 #include <cosmos/input.hpp>
 #include <cosmos/power.hpp>
 #include <cosmos/helm.hpp>
-#include <cosmos/desk.hpp>
+#include <cosmos/desk_host.hpp>
+#include <cosmos/halo.hpp>
 #include <cosmos/nebula_realms.hpp>
 #include <cosmos/lens_text.hpp>
 #include <cosmos/console_stream.hpp>
@@ -676,6 +677,7 @@ static void boot_start_shell(const BootState& s) {
     if (!chorus::spawn()) serial::writeln("[chorus] out of memory");
     if (!moons::spawn()) serial::writeln("[moons] out of memory");
     const bool line = bootcfg::get().face == bootcfg::Face::Line;
+    if (bootcfg::get().face == bootcfg::Face::Halo && !halo::spawn()) serial::writeln("[halo] out of memory");
     if (!(line ? helm::spawn() : desk::spawn())) serial::writeln("[boot] FATAL: could not start the shell");
 }
 

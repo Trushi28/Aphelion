@@ -138,7 +138,6 @@ name = "comet"
 version = "0.1.0"
 dependencies = [
  "aphelion",
- "seal",
 ]
 
 [[package]]
@@ -232,6 +231,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "desk"
+version = "0.1.0"
+dependencies = [
+ "aphelion",
+ "canvas",
+ "halo",
+ "picture",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -273,6 +282,15 @@ dependencies = [
  "sec1",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "fetch"
+version = "0.1.0"
+dependencies = [
+ "aphelion",
+ "comet",
+ "seal",
 ]
 
 [[package]]
@@ -338,6 +356,17 @@ dependencies = [
  "ff",
  "rand_core",
  "subtle",
+]
+
+[[package]]
+name = "halo"
+version = "0.1.0"
+dependencies = [
+ "aphelion",
+ "canvas",
+ "comet",
+ "fetch",
+ "seal",
 ]
 
 [[package]]
@@ -475,6 +504,10 @@ dependencies = [
  "primeorder",
  "sha2",
 ]
+
+[[package]]
+name = "picture"
+version = "0.1.0"
 
 [[package]]
 name = "pkcs1"

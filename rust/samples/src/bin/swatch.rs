@@ -8,6 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use aphelion::pane::Pane;
 use aphelion::pane::canvas::paint::solid;
+use aphelion::pane::canvas::shell::Order;
 use aphelion::pane::canvas::talk::{How, Shape, Tell, Touch};
 use aphelion::pane::canvas::{Area, Canvas, Face, Writer};
 use aphelion::{Error, Start, println};
@@ -53,6 +54,10 @@ impl Card {
             }
             Tell::Key(k) if k.how == How::Down && k.letter == 'q' as u32 => return Ok(false),
             Tell::Key(k) if k.how == How::Down && k.letter == 'p' as u32 => panic!("on purpose"),
+            Tell::Key(k) if k.how == How::Down && k.letter == 'o' as u32 => {
+                self.tell("gives an order that only the shell may give");
+                self.pane.order(Order::Space(3))?;
+            }
             Tell::Key(k) => self.tell(&format!("key {:#x} {:?} {}", k.code, k.how, char::from_u32(k.letter).filter(|c| !c.is_control()).unwrap_or('-'))),
             Tell::Point { how: how @ (Touch::Down | Touch::Up), button, clicks, x, y, .. } => {
                 self.tell(&format!("button {button} {how:?} {clicks} at {x} {y}"));
@@ -105,7 +110,8 @@ fn run(start: Start) -> aphelion::Result<()> {
     }
     while !cards.is_empty() {
         let mut watch: Vec<_> = cards.iter().filter_map(|c| c.pane.handle()).map(|h| aphelion::Watch::new(h, aphelion::Ready::READABLE | aphelion::Ready::HANGUP)).collect();
-        let _ = aphelion::wait_any(&mut watch, Some(Duration::from_secs(1)));
+        let limit = if cards.iter().any(|c| c.pane.has_news()) { Duration::ZERO } else { Duration::from_secs(1) };
+        let _ = aphelion::wait_any(&mut watch, Some(limit));
         drop(watch);
         let mut i = 0;
         while i < cards.len() {

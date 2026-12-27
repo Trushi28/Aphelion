@@ -60,7 +60,7 @@ for u in $UNITS; do
 done
 
 FS_ONLY='^(kernel/src/fs/|kernel/include/cosmos/(stellar|nebula|nebula_path|nebula_realms|lens|lens_channel|lens_text|lens_types)\.hpp$|tools/stellarfs\.cpp$)'
-BOOT_RELEVANT='^(kernel/|limine/|userland/|rust/|tools/(ci-boot|ci-shell|ci-desk|ci-rust|load-tools|ci-linux|ci-macos|ci-usb|ci-usbkeys|ci-sound|ci-net|ci-panes|crash-fuzz)\.sh$|tools/(linux-samples|elf-samples|macho-samples|pe-samples)/|tools/(bakefont\.py|glass\.py|touchtable\.py|linux-compare\.py|stellarfs\.cpp)$)'
+BOOT_RELEVANT='^(kernel/|limine/|userland/|rust/|tools/(ci-boot|ci-shell|ci-desk|ci-rust|load-tools|ci-linux|ci-macos|ci-usb|ci-usbkeys|ci-sound|ci-net|ci-panes|ci-halo|ci-explorer|crash-fuzz)\.sh$|tools/(linux-samples|elf-samples|macho-samples|pe-samples)/|tools/(bakefont\.py|glass\.py|touchtable\.py|linux-compare\.py|stellarfs\.cpp)$)'
 
 boot=false
 if $full; then

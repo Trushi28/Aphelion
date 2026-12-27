@@ -75,5 +75,12 @@ fn run(start: Start) -> aphelion::Result<i64> {
     drop(tell);
     let said = answer.read_to_end()?;
     println!("child {} {:?}", core::str::from_utf8(&said).map_err(|_| Error::NotText)?, child.wait()? == Ending::Status(7));
+    let (hear, tell) = io::pipe(4096)?;
+    let (answer, out) = io::pipe(4096)?;
+    drop(Launch::new(&program, "tour").arg("child").arg("x").arg("silent").input(hear).out(Out::Stream(out)).on_its_own().start()?);
+    time::sleep(Duration::from_millis(50));
+    let heard = tell.write_all(b"12345");
+    drop(tell);
+    println!("orphan {} {}", heard.is_ok(), core::str::from_utf8(&answer.read_to_end()?).map_err(|_| Error::NotText)?);
     Ok(0)
 }

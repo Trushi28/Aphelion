@@ -565,6 +565,24 @@ void shape(u64 nr, u64* a) {
             a[3] = below(1300);
         }
         break;
+    case SYS_FILE_LINK:
+        if (g_scratch_dir && below(10) < 8) {
+            a[0] = pool_dir_pick();
+            a[1] = name_ptr();
+            a[2] = below(8) ? slen(reinterpret_cast<const char*>(a[1])) : below(300);
+            a[3] = name_ptr();
+            a[4] = below(8) ? slen(reinterpret_cast<const char*>(a[3])) : below(300);
+        }
+        break;
+    case SYS_MOMENT:
+        if (g_scratch_dir && below(10) < 8) {
+            a[0] = pool_dir_pick();
+            a[1] = below(4);
+            a[2] = below(3) ? 0 : below(100);
+            a[3] = scratch_at(1024 + 8 * below(16));
+        }
+        break;
+    case SYS_FILE_IDENTITY:
     case SYS_FILE_STAT:
         if (below(10) < 8) {
             a[0] = pool_file_pick();
@@ -751,6 +769,8 @@ void atomic_copy() {
     straddle("cord_create", SYS_CORD_CREATE, 16, 16, 0, OUT, 0, 0, 0);
     straddle("clock", SYS_CLOCK, 32, OUT, 0, 0, 0, 0, 0);
     straddle("file_stat", SYS_FILE_STAT, 32, ch[0], OUT, 0, 0, 0, 0);
+    straddle("file_identity", SYS_FILE_IDENTITY, 16, ch[0], OUT, 0, 0, 0, 0);
+    straddle("moment", SYS_MOMENT, 8, ch[0], 0, 0, OUT, 0, 0);
     straddle("dir_entry", SYS_DIR_ENTRY, 280, ch[0], 0, OUT, 0, 0, 0);
     straddle("dir_list", SYS_DIR_LIST, 8, ch[0], OUT, 0, 0, 0, 0);
     straddle("process_status", SYS_PROCESS_STATUS, 8, ch[0], OUT, 0, 0, 0, 0);
@@ -938,6 +958,8 @@ i64 f_read(u64 h, u64 offset, void* data, u64 n) { return call6(SYS_FILE_READ, h
 i64 f_stat(u64 h, fileabi::Stat* st) { return call6(SYS_FILE_STAT, h, reinterpret_cast<u64>(st)); }
 
 i64 f_time(u64 h, u64 ms) { return call6(SYS_FILE_SET_TIME, h, ms); }
+i64 f_link(u64 dir, const char* from, const char* to) { return call6(SYS_FILE_LINK, dir, reinterpret_cast<u64>(from), slen(from), reinterpret_cast<u64>(to), slen(to)); }
+i64 f_identity(u64 h, fileabi::Identity* id) { return call6(SYS_FILE_IDENTITY, h, reinterpret_cast<u64>(id)); }
 i64 f_resize(u64 h, u64 size) { return call6(SYS_FILE_RESIZE, h, size); }
 
 i64 d_entry(u64 dir, u64 index, fileabi::DirEntry* e) { return call6(SYS_DIR_ENTRY, dir, index, reinterpret_cast<u64>(e)); }
@@ -1028,6 +1050,20 @@ void files_model() {
     check(f_open(narrowed, "f1", R_READ, &junk) == 0, "a narrowed directory still opens files for reading");
     sys::handle_close(junk);
     sys::handle_close(narrowed);
+
+    fileabi::Identity one{}, two{};
+    check(f_open(D, "f1", R_READ, &junk) == 0 && f_identity(junk, &one) == 0 && f_identity(D, &two) == 0 && one.star != two.star, "different things have different identities");
+    u64 again = 0;
+    check(f_open(D, "f1", R_READ, &again) == 0 && f_identity(again, &two) == 0 && one.star == two.star && one.scope == two.scope, "two handles to one file have one identity");
+    sys::handle_close(again);
+    sys::handle_close(junk);
+    check(d_entry(D, 0, &entry) == 0 && entry.star == one.star, "a listing tells the same identity as the handle");
+    check(f_link(D, "f1", "f2") == ERR_INVAL && f_open(D, "f2", R_READ, &junk) == fileabi::ERR_NOTFOUND, "memory gives a file one name only");
+    check(f_link(D, "nothing", "f2") == fileabi::ERR_NOTFOUND && f_link(D, "f1", "f1") == handleabi::ERR_EXISTS && f_link(0, "f1", "f2") == handleabi::ERR_BADHANDLE, "a second name needs a file, a free name and a folder");
+    check(f_identity(0, &one) == handleabi::ERR_BADHANDLE, "nothing has no identity");
+    u64 moment = 0;
+    check(sys::moment(D, fileabi::MOMENT_KEEP, 0, &moment) == handleabi::ERR_DENIED && sys::moment(D, fileabi::MOMENT_LOOK, 0, &moment) == handleabi::ERR_DENIED && sys::moment(D, fileabi::MOMENT_FORGET, 1, nullptr) == handleabi::ERR_DENIED && moment == 0, "a folder without the right to freeze keeps, shows and forgets no moment");
+    check(sys::moment(0, fileabi::MOMENT_KEEP, 0, &moment) == handleabi::ERR_BADHANDLE && sys::moment(D, 3, 0, &moment) == ERR_INVAL && sys::moment(D, fileabi::MOMENT_KEEP, 5, &moment) == ERR_INVAL, "a moment needs a disk, a known wish and no number to keep one");
 
     u64 log = 0, twin = 0, adder = 0;
     char joined[8] = {};

@@ -1,0 +1,370 @@
+#!/bin/sh
+set -eu
+
+CORES="${1:-2}"
+ACCEL="${ACCEL:-tcg}"
+LOG_DIR="${LOG_DIR:-build/ci-logs}"
+HALO_ISO="${HALO_ISO:-build/aphelion-halo.iso}"
+DESK_ISO="${DESK_ISO:-build/aphelion-desk.iso}"
+STELLARFS="${STELLARFS:-build/stellarfs}"
+PROGRAMS="${PROGRAMS:-build/rust}"
+SESSIONS="${SESSIONS:-drawn plain}"
+case "$ACCEL" in tcg|kvm) ;; *) echo "unknown ACCEL: $ACCEL (tcg or kvm)" >&2; exit 2 ;; esac
+export CORES ACCEL LOG_DIR HALO_ISO DESK_ISO
+DIR="$(mktemp -d)"
+trap 'rm -rf "$DIR"' EXIT
+mkdir -p "$LOG_DIR" "$DIR/web"
+
+cat > "$DIR/web/index.html" <<'H'
+<!doctype html><title>First page</title><nav><a href=/no>menu</a></nav><main><h1>First page</h1><p><a href="second.html">The first link on this page leads to the second page, and it is long enough to click on</a></p><p>Some <b>words</b> to read, so that the menu is left away: Aphelion shows pages as text, with links that work and nothing that runs behind your back.</p></main>
+H
+echo '<!doctype html><title>Second page</title><h1>Second page</h1><p>You are here.' > "$DIR/web/second.html"
+printf 'milk\nbread\n' > "$DIR/shopping.txt"
+
+fs() { "$STELLARFS" "$@" >"$DIR/fs.log" 2>&1 || { cat "$DIR/fs.log"; exit 1; }; }
+truncate -s 64M "$DIR/disk.img"
+fs mkfs "$DIR/disk.img"
+fs mkdir "$DIR/disk.img" /r
+fs put "$DIR/disk.img" /r/swatch.apx "$PROGRAMS/swatch.apx"
+fs put "$DIR/disk.img" /r/shopping.txt "$DIR/shopping.txt"
+
+cat > "$DIR/drive.py" <<'PY'
+import functools, http.server, json, os, re, shutil, socket, subprocess, sys, threading, time
+
+session, directory, web = sys.argv[1], sys.argv[2], sys.argv[3]
+accel, cores, logs = os.environ["ACCEL"], os.environ["CORES"], os.environ["LOG_DIR"]
+slow = accel == "tcg"
+deadline = time.time() + (420 if slow else 100)
+transcript = bytearray()
+W, H = 1280, 800
+proc = None
+
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=web))
+threading.Thread(target=server.serve_forever, daemon=True).start()
+SITE = "10.0.2.2:%d" % server.server_port
+
+
+def finish(reason=None):
+    with open(os.path.join(logs, "halo-%s-%s-%s.log" % (session, accel, cores)), "wb") as f:
+        f.write(transcript)
+    if reason:
+        try:
+            shoot("wrong")
+        except (OSError, ValueError, NameError):
+            pass
+    if proc:
+        proc.kill()
+        proc.wait()
+    if reason:
+        print("FAIL (halo %s): %s\n%s" % (session, reason, plain(0)[-2500:]))
+        sys.exit(1)
+
+
+def connect(path):
+    while time.time() < deadline:
+        s = socket.socket(socket.AF_UNIX)
+        try:
+            s.connect(path)
+            return s
+        except OSError:
+            s.close()
+            time.sleep(0.1)
+    sys.exit("QEMU never opened " + path)
+
+
+cpu = ["-enable-kvm", "-cpu", "host,+invtsc"] if accel == "kvm" else ["-cpu", "max"]
+serial_path, qmp_path, disk = (os.path.join(directory, n) for n in ("serial", "qmp", "disk.img"))
+proc = subprocess.Popen(["qemu-system-x86_64", "-M", "q35", *cpu, "-m", "768M", "-smp", cores, "-display", "none", "-no-reboot", "-vga", "none",
+                         "-device", "VGA,edid=on,xres=%d,yres=%d" % (W, H), "-serial", "unix:%s,server=on,wait=off" % serial_path, "-qmp", "unix:%s,server=on,wait=off" % qmp_path,
+                         "-cdrom", os.environ["HALO_ISO" if session == "drawn" else "DESK_ISO"], "-boot", "d", "-drive", "file=%s,if=none,id=d0,format=raw" % disk, "-device", "virtio-blk-pci,drive=d0",
+                         "-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0", "-device", "usb-kbd,bus=xhci.0",
+                         "-audiodev", "none,id=a", "-device", "ich9-intel-hda", "-device", "hda-duplex,audiodev=a", "-netdev", "user,id=n", "-device", "virtio-net-pci,netdev=n,id=net0"],
+                        stdout=subprocess.DEVNULL, stderr=open(os.path.join(directory, "err"), "wb"))
+serial = connect(serial_path)
+serial.setblocking(False)
+qmp = connect(qmp_path).makefile("rw")
+qmp.readline()
+
+
+def tell(command, **arguments):
+    qmp.write(json.dumps({"execute": command, "arguments": arguments}) + "\n")
+    qmp.flush()
+    while True:
+        answer = json.loads(qmp.readline())
+        if "return" in answer:
+            return answer["return"]
+        if "error" in answer:
+            raise SystemExit("QEMU refused %s: %s" % (command, answer["error"]["desc"]))
+
+
+tell("qmp_capabilities")
+
+
+def pump(seconds):
+    end = time.time() + seconds
+    while True:
+        try:
+            data = serial.recv(65536)
+            if not data:
+                return False
+            transcript.extend(data)
+            if b"UNHANDLED INTERRUPT" in transcript[-len(data) - 40:]:
+                time.sleep(0.5)
+                finish("the kernel fell")
+        except BlockingIOError:
+            if time.time() >= end:
+                return True
+            time.sleep(0.005)
+
+
+def plain(since):
+    return re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b" ", bytes(transcript[since:])).decode("utf-8", "replace").replace("\r", "")
+
+
+def expect(pattern, what, since, wait=12):
+    end = min(time.time() + wait * (4 if slow else 1), deadline)
+    while time.time() < end:
+        m = re.search(pattern, plain(since))
+        if m:
+            return m
+        pump(0.05)
+    finish("expected " + what)
+
+
+class Shot:
+    def __init__(self, path):
+        with open(path, "rb") as f:
+            data = f.read()
+        head = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+        self.w, self.h, self.data = int(head[1]), int(head[2]), data[head.end():]
+
+    def at(self, x, y):
+        i = (y * self.w + x) * 3
+        return self.data[i] << 16 | self.data[i + 1] << 8 | self.data[i + 2]
+
+
+def shoot(name="now"):
+    path = os.path.join(logs if name == "wrong" or os.environ.get("KEEP") else directory, "halo-%s-%s.ppm" % (session, name))
+    tell("screendump", filename=os.path.abspath(path))
+    return Shot(path)
+
+
+def until(test, what, wait=8):
+    end = min(time.time() + wait * (4 if slow else 1), deadline)
+    while True:
+        shot = shoot()
+        if test(shot):
+            return shot
+        if time.time() > end:
+            finish("expected on the screen: " + what)
+        pump(0.05)
+
+
+def event(*events):
+    tell("input-send-event", events=list(events))
+
+
+def click(x, y):
+    since = len(transcript)
+    event({"type": "abs", "data": {"axis": "x", "value": (x * 32768 + 16384) // W}}, {"type": "abs", "data": {"axis": "y", "value": (y * 32768 + 16384) // H}})
+    pump(0.08)
+    for down in (True, False):
+        event({"type": "btn", "data": {"down": down, "button": "left"}})
+        pump(0.05)
+    return since
+
+
+def keys(*names):
+    since = len(transcript)
+    for down, order in ((True, names), (False, names[::-1])):
+        for n in order:
+            event({"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": n}}})
+            pump(0.02)
+    return since
+
+
+NAMES = {" ": "spc", ".": "dot", "/": "slash", "-": "minus", "=": "equal"}
+
+
+def say(text):
+    keys("meta_l")
+    pump(0.4)
+    for c in text:
+        keys("shift", "semicolon") if c == ":" else keys(NAMES.get(c, c))
+    pump(0.2)
+    return keys("ret")
+
+
+def line(text):
+    since = len(transcript)
+    serial.setblocking(True)
+    serial.sendall(text.encode())
+    serial.setblocking(False)
+    return since
+
+
+exec(compile(open(os.path.join(directory, "..", session + ".py")).read(), session + ".py", "exec"))
+finish()
+print("ok (halo %s, %s, %s core(s))" % (session, accel, cores))
+PY
+
+cat > "$DIR/drawn.py" <<'PY'
+STRIP = H - 23
+GREEN = 0x2F6F4F
+
+
+def window(title, since):
+    return int(expect(r'\[halo\] window (\d+) is "%s"' % title, "a window called " + title, since)[1])
+
+
+def is_text(shot):
+    return all(shot.at(3, y) == 0x0A0A14 for y in range(0, H, 5))
+
+
+expect(r"\[halo\] is here", "Halo", 0, 25)
+expect(r"\[halo\] \d+ things can be opened", "the things on the disk", 0)
+expect(r"\[halo\] online", "the network", 0)
+expect(r"\[usb\] ready: 1 keyboard\(s\), 1 pointer\(s\)", "a keyboard and a pointer", 0)
+pump(0.5)
+
+since = click(640, 363)
+card = window("swatch 1", since)
+until(lambda s: s.at(640, 400) == GREEN, "the window of the program that was clicked")
+since = keys("o")
+expect(r"swatch 1: gives an order that only the shell may give", "the program trying to be the shell", since)
+expect(r"\[halo\] window %d is gone" % card, "Cornea throwing it out" , since)
+if re.search(r"\[halo\] space", plain(since)):
+    finish("a program that is not the shell changed the space")
+until(lambda s: s.at(640, 400) == GREEN, "the program with a new window")
+
+since = click(134, STRIP)
+expect(r"\[halo\] space 2", "the second space by mouse", since)
+until(lambda s: s.at(640, 400) != GREEN, "the second space without that window")
+since = keys("meta_l", "1")
+expect(r"\[halo\] space 1", "the first space by keys", since)
+until(lambda s: s.at(640, 400) == GREEN, "the window in the first space")
+
+since = say("close")
+expect(r"swatch 1: closing", "the window closes when it is told so", since)
+expect(r"\[halo\] window \d+ is gone", "it is gone", since)
+
+took = []
+for _ in range(3):
+    since = say("swatch")
+    begun = time.time()
+    window("swatch 1", since)
+    took.append(time.time() - begun)
+    pump(0.3)
+    since = keys("alt", "f4")
+    expect(r"\[halo\] window \d+ is gone", "Alt+F4 closes it", since)
+if min(took) > (4 if slow else 0.7):
+    finish("a program needs %.2f s to show its window" % min(took))
+
+since = say("hello")
+window("hello", since)
+since = keys("ret")
+expect(r"\[halo\] window \d+ is gone", "Enter closes the window of a program that is finished", since)
+
+since = say(SITE)
+expect(r"visit: http://%s is here, 3 blocks and 1 links" % re.escape(SITE), "the first page without its menu", since)
+window("Visit", since)
+pump(0.4)
+since = click(400, 200)
+expect(r"visit: http://%s/second.html is here" % re.escape(SITE), "the page behind the link", since)
+pump(0.3)
+since = keys("alt", "left")
+expect(r"visit: http://%s is here" % re.escape(SITE), "the way back", since)
+
+since = say("sound 3")
+expect(r"\[halo\] sound 3", "a softer sound", since)
+since = keys("volumeup")
+expect(r"\[halo\] sound 4", "a louder sound by its key", since)
+since = keys("audiomute")
+expect(r"\[halo\] sound 0", "silence", since)
+
+tell("set_link", name="net0", up=False)
+expect(r"\[halo\] note: the network cable is out", "a word about the cable", since)
+tell("set_link", name="net0", up=True)
+expect(r"\[halo\] note: the cable is in again", "a word when it is back", since)
+
+since = say("files")
+expect(r"\[desk\] is here with \d+ things", "the Desk in a window", since)
+window("Desk .* Everything", since)
+since = say("files")
+pump(1)
+if re.search(r"started desk|\[desk\] is here", plain(since)):
+    finish("a second Desk instead of the first one")
+since = keys("ctrl", "alt", "esc")
+until(is_text, "the Desk as text")
+expect(r"goes back to the windows", "how to come back", since)
+since = line("halo\r")
+expect(r"\[cornea\] drawing on", "Cornea again", since)
+window("First page", since)
+until(lambda s: not is_text(s), "the windows again")
+pump(0.5)
+
+click(27, STRIP)
+pump(0.4)
+for c in "turn off":
+    keys(NAMES.get(c, c))
+pump(0.2)
+since = keys("ret")
+expect(r"\[power\] poweroff", "the computer switching off", since)
+PY
+
+cat > "$DIR/plain.py" <<'PY'
+expect(r"name what you want", "the Desk", 0, 25)
+expect(r"\[usb\] ready", "the start to be over", 0)
+pump(0.5)
+since = line("halo\r")
+expect(r"Say what you want, or an address", "Halo as text", since)
+expect(r"online", "the network", since)
+since = line("12*(3+4)")
+expect(r"84", "a sum", since)
+since = line("\x1b")
+pump(0.3)
+since = line("hello")
+expect(r"Enter starts hello, a program that comes with Aphelion", "what Enter will do", since)
+since = line("\r")
+expect(r"Any key goes back to Halo", "the end of the program", since)
+since = line(" ")
+expect(r"Say what you want", "Halo again", since)
+since = line("louder\r")
+expect(r"sound 8", "a louder sound", since)
+since = line(SITE + "\r")
+expect(r"link on this page leads.*\s.*\[1\]", "the page with a number behind its link", since)
+expect(r"a number opens that link", "what to do next", since)
+since = line("1\r")
+expect(r"You are here", "the second page", since)
+expect(r"a number opens that link", "the question again", since)
+since = line("back\r")
+expect(r"leads.*\s.*\[1\]", "the first page again", since)
+expect(r"a number opens that link", "the question again", since)
+since = line("\r")
+expect(r"Say what you want", "Halo again", since)
+since = line("overview")
+expect(r"nothing is open", "an honest answer", since)
+since = line("\x1b")
+pump(0.3)
+since = line("\x1b")
+expect(r"back on the desk", "the Desk again", since)
+since = line("halo\r")
+expect(r"Say what you want", "Halo once more", since)
+since = line("turn off\r")
+expect(r"\[power\] poweroff", "the computer switching off", since)
+PY
+
+for s in $SESSIONS; do
+    mkdir "$DIR/$s"
+    cp "$DIR/disk.img" "$DIR/$s/disk.img"
+    ( python3 -I "$DIR/drive.py" "$s" "$DIR/$s" "$DIR/web" > "$DIR/$s.out" 2>&1 || echo "$s" >> "$DIR/failed" ) &
+done
+wait
+for s in $SESSIONS; do cat "$DIR/$s.out"; done
+[ ! -e "$DIR/failed" ]

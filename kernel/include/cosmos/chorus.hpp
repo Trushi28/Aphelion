@@ -30,10 +30,12 @@ struct State {
 
 bool spawn();
 bool running();
+u32 words(char* out, u32 cap);
 u64 news();
 void look(State* out);
 bool hush();
 bool turn(bool up, u8* loudness);
+bool set(u8 loudness);
 lens::Lens give(lens::Table& to);
 
 }

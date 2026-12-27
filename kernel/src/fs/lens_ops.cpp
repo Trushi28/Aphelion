@@ -467,6 +467,31 @@ Done rename(Domain& d, Lens from_dir, const char* from, Lens to_dir, const char*
     return st == Status::Ok ? Done::success() : Done::fail(st);
 }
 
+Done link(Domain& d, Lens dir, const char* from, const char* to) {
+    Slot* s;
+    Status st = folder_slot(d, dir, &s);
+    if (st == Status::Ok) st = check_rights(s, Right::Create);
+    if (st == Status::Ok) st = check_mutable(s);
+    RelPath ra, rb;
+    if (st == Status::Ok) st = parse_relative(from, &ra);
+    if (st == Status::Ok) st = parse_relative(to, &rb);
+    Node pa, pb;
+    Leaf la, lb;
+    if (st == Status::Ok) st = locate(s, ra, &pa, &la);
+    if (st == Status::Ok) st = locate(s, rb, &pb, &lb);
+    Node target, taken;
+    if (st == Status::Ok) st = from_nebula(s->realm->find(pa, la.name, &target));
+    if (st != Status::Ok) return Done::fail(st);
+    const nebula::Status there = s->realm->find(pb, lb.name, &taken);
+    if (there == nebula::Status::Ok) return Done::fail(Status::Exists);
+    if (there != nebula::Status::NotFound) return Done::fail(from_nebula(there));
+    Info info;
+    st = from_nebula(s->realm->info(target, &info));
+    if (st == Status::Ok && info.kind == Kind::Dir) st = Status::IsADirectory;
+    if (st == Status::Ok) st = from_nebula(s->realm->link(pb, lb.name, target));
+    return st == Status::Ok ? Done::success() : Done::fail(st);
+}
+
 Done copy(Domain& d, Lens src, Lens dst_dir, const char* dst_rel) {
     Slot* a;
     Status st = data_slot(d, src, &a, true);

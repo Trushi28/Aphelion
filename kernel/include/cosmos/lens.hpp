@@ -80,6 +80,7 @@ Result<u32> fate_of(Domain& d, Lens l);
 Result<bool> read_only_of(Domain& d, Lens l);
 Result<u32> depth_of(Domain& d, Lens l);
 Result<nebula::Info> stat(Domain& d, Lens l);
+Result<nebula::Node> node_of(Domain& d, Lens l);
 
 Result<u32> label_of(Domain& d, Lens l, char* out, u32 cap);
 bool is_live(Domain& d, Lens l);
@@ -111,6 +112,7 @@ Done mkdir(Domain& d, Lens dir, const char* rel, bool parents = false);
 Done unlink(Domain& d, Lens dir, const char* rel);
 Done remove_tree(Domain& d, Lens dir, const char* rel, u32* removed = nullptr);
 Done rename(Domain& d, Lens from_dir, const char* from, Lens to_dir, const char* to, bool replace = false, bool only_unwritten = false);
+Done link(Domain& d, Lens dir, const char* from, const char* to);
 Done copy(Domain& d, Lens src, Lens dst_dir, const char* dst_rel);
 Done copy_tree(Domain& d, Lens src, Lens dst_dir, const char* dst_rel, u32* copied = nullptr);
 
@@ -123,6 +125,10 @@ Result<u32> restore(Domain& d, Lens past, Lens live_dir, const char* live_rel);
 Done release_epoch(Domain& d, Epoch e);
 Result<Epoch> epoch_of(Domain& d, Lens l);
 u32 epoch_count(const Domain& d);
+
+Result<u64> keep_moment(Domain& d, Lens disk);
+Done forget_moment(Domain& d, Lens disk, u64 id);
+Result<Lens> look_at_moments(Domain& d, Lens disk);
 
 class Stream {
 public:

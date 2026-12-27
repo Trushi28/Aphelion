@@ -1,0 +1,13 @@
+[package]
+name = "fetch"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "Asks places in the web for what they have"
+
+[dependencies]
+aphelion = { path = "../aphelion" }
+comet = { path = "../comet" }
+seal = { path = "../seal" }

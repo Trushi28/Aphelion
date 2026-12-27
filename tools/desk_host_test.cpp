@@ -13,7 +13,7 @@
 #include <cosmos/lens_text.hpp>
 #include <cosmos/helm_parse.hpp>
 #include <cosmos/helm_rows.hpp>
-#include <cosmos/desk.hpp>
+#include "../userland/desk/desk.hpp"
 #include <cosmos/cornea_font.hpp>
 
 extern "C" {
@@ -28,6 +28,18 @@ unsigned long fread(void*, unsigned long, unsigned long, void*);
 int fclose(void*);
 int snprintf(char*, unsigned long, const char*, ...);
 }
+
+#ifdef FAR_HOST
+#include "../userland/desk/far.hpp"
+bool far_host_begin(u64 sectors, u64 (*now)(), u64* disk, u64* apps);
+bool far_host_moment(u64* id);
+bool far_host_clean();
+u64 far_host_calls();
+namespace nebula {
+Status disk_snapshot(u64* id) { return far_host_moment(id) ? Status::Ok : Status::Io; }
+}
+static u64 g_far_disk;
+#endif
 
 static u8* g_disk;
 static u64 g_sectors;
@@ -149,6 +161,7 @@ struct Ran {
     bool replaces;
     bool alone;
     int status;
+    bool going;
 };
 static Ran g_ran;
 static u32 g_helm, g_power, g_reports;
@@ -171,6 +184,7 @@ static desk::Finish run_hook(void*, const char* folder, const char* program, u32
     }
     desk::Finish f{};
     f.status = g_ran.status;
+    f.going = g_ran.going;
     return f;
 }
 
@@ -195,6 +209,9 @@ static bool g_player = true;
 static desk::Sent g_sent;
 static char g_errand[4096];
 static bool g_errands = true;
+
+static bool g_leaves = false, g_pictures = false;
+static char g_pictured[256];
 
 static desk::Hooks hooks() {
     desk::Hooks h{};
@@ -233,10 +250,16 @@ static desk::Hooks hooks() {
     h.run = &run_hook;
     h.report = &report_hook;
     h.helm = [](void*) { ++g_helm; };
-    h.power = [](void*, bool) { ++g_power; };
+    h.power = [](void*, bool) { ++g_power; return g_leaves; };
+    h.picture = [](void*, const char* path, const char*) { desk::copy_text(g_pictured, sizeof(g_pictured), path); return g_pictures; };
     h.now = [](void*) { return g_clock; };
+#ifdef FAR_HOST
+    h.moment = [](void*, u64* id) { return far::status_of(sys::moment(g_far_disk, fileabi::MOMENT_KEEP, 0, id)); };
+    h.forget_moment = [](void*, u64 id) { return far::status_of(sys::moment(g_far_disk, fileabi::MOMENT_FORGET, id, nullptr)); };
+#else
     h.moment = [](void*, u64* id) { return nebula::disk_snapshot(id); };
     h.forget_moment = [](void*, u64 id) { return nebula::disk_snapshot_delete(id); };
+#endif
     return h;
 }
 
@@ -355,8 +378,10 @@ static void fill() {
     elf[16] = 3;
     CHECK(nebula::write_file(g_side, "disk:/work/tally", elf, sizeof(elf)) == nebula::Status::Ok, "tally");
     CHECK(nebula::write_file(g_side, "disk:/work/helper.so", elf, sizeof(elf)) == nebula::Status::Ok, "helper");
+#ifndef FAR_HOST
     CHECK(nebula::make_path(g_side, "ram:/apps") == nebula::Status::Ok, "apps");
     CHECK(nebula::write_file(g_side, "ram:/apps/snake.exe", "MZ......", 8) == nebula::Status::Ok, "snake");
+#endif
     CHECK(nebula::make_path(g_side, "disk:/work/atlas/maps") == nebula::Status::Ok, "a bundle");
     put("disk:/work/atlas/index.txt", "maps\n");
 }
@@ -378,6 +403,10 @@ static void test_words() {
     MEANS("biggest", "biggest first");
     MEANS("lisb", "named \xE2\x80\x9Clisb\xE2\x80\x9D (1)");
     MEANS("loose pages", "show loose pages (2)");
+    MEANS("play lisb", "open lisb");
+    MEANS("watch the lisb", "open lisb");
+    MEANS("read pages", "one at a time");
+    MEANS("play zzz", "nothing is called");
     MEANS("12*30 + 4", "= 364");
     MEANS("= 7 - 2", "= 5");
     MEANS("undo", "take back the last change");
@@ -839,6 +868,105 @@ static void test_routine() {
     SAID("stopped at");
 }
 
+static void test_here() {
+    const u64 clock = g_clock;
+    const u64 noon = clock - clock % desk::DAY_MS + 12 * desk::HOUR_MS;
+    struct Case { const char* said; i32 zone; bool good; };
+    constexpr Case CASES[] = {{"12:00", 0, true}, {"17:30", 330, true}, {"5:30pm", 330, true}, {"17:33", 330, true}, {"7:00", -300, true}, {"7:00am", -300, true}, {"0:00", 720, true}, {"1:45", 825, true}, {"2:00", -600, true}, {"12:30am", 750, true},
+                              {"24:00", 0, false}, {"12:60", 0, false}, {"12", 0, false}, {"12:5", 0, false}, {"13:00pm", 0, false}, {"0:10am", 0, false}, {"1:2:3", 0, false}, {":30", 0, false}, {"noon", 0, false}, {"", 0, false}, {"123:00", 0, false}};
+    for (const Case& c : CASES) {
+        i32 zone = 7777;
+        const bool good = desk::zone_of(c.said, noon, &zone);
+        CHECK(good == c.good && (!good || zone == c.zone), c.said);
+    }
+    i32 unset = 0;
+    CHECK(!desk::zone_of("12:00", 5000, &unset), "no zone without a clock");
+    g_clock = noon + 9 * desk::HOUR_MS;
+    home();
+    MEANS("it is 2:30", "5 h 30 min ahead of the world clock");
+    line("it is 2:30");
+    SAID("every clock");
+    CHECK(g_desk->zone == 330 && holds("disk:/.desk/zone", "+330"), "the zone is kept");
+    SEES("02:30");
+    desk::Text<64> t;
+    desk::time_text(*g_desk, t, g_clock - 3 * desk::HOUR_MS);
+    CHECK(desk::same(t.s, "yesterday 23:30"), "the day changes at midnight here");
+    desk::close(*g_desk);
+    CHECK(desk::open(*g_desk, hooks(), COLS, ROWS) && g_desk->zone == 330, "and it is known after a restart");
+    desk::paint(*g_desk);
+    line("it is 19:00");
+    CHECK(g_desk->zone == -120 && holds("disk:/.desk/zone", "-120"), "west of the world clock");
+    line("it is 21:00");
+    CHECK(g_desk->zone == 0, "back");
+    constexpr const char* BAD[] = {"99999", "x", "", "-", "+100000000000", "-800"};
+    for (const char* bad : BAD) {
+        put("disk:/.desk/zone", bad);
+        desk::load_zone(*g_desk);
+        CHECK(g_desk->zone == 0, "a damaged zone is none");
+    }
+    CHECK(nebula::remove(g_side, "disk:/.desk/zone") == nebula::Status::Ok, "and away with it");
+    g_clock = clock;
+
+    desk::Desk& second = *new desk::Desk();
+    desk::Hooks h = hooks();
+    h.den = "/.desk/window";
+    h.write = [](void*, const char*, u32) {};
+    put("disk:/two desks.txt", "one\n");
+    home();
+    line("two desks.txt edit");
+    type("A");
+    esc();
+    CHECK(desk::open(second, h, 90, 30), "a second desk at the same time");
+    desk::submit(second, "two desks.txt twice");
+    desk::submit(second, "two desks.txt edit");
+    desk::press(second, input::text_key('B'));
+    desk::press(second, input::sym_key(input::Sym::Escape));
+    CHECK(there("disk:/.desk/old") && there("disk:/.desk/window"), "each keeps its own undo");
+    desk::submit(second, "undo");
+    CHECK(holds("disk:/two desks.txt", "Aone\n"), "the second takes back its own change");
+    desk::close(second);
+    delete &second;
+    CHECK(there("disk:/.desk/old") && !there("disk:/.desk/window"), "and only its own goes when it closes");
+    line("undo");
+    CHECK(holds("disk:/two desks.txt", "one\n"), "the first can still undo");
+    home();
+    line("everything");
+
+    constexpr const char* TAKEN[] = {"call that new pages", "call that undo", "call that pages", "call that 3", "call that everything", "call that call that x"};
+    MEANS("call that spree", "does what you did last: everything");
+    line("pages newest");
+    line("call that latest words");
+    SAID("say `latest words` to do that again");
+    CHECK(holds("disk:/latest words.routine", "pages newest\n"), "the last line has a name");
+    home();
+    line("latest words");
+    CHECK(g_desk->view.query.sorts == 1u << static_cast<u32>(desk::Sort::Page) && g_desk->view.query.order == desk::Order::Newest, "and saying the name does it");
+    line("call that a/b");
+    SAID("1 to 43 letters");
+    for (const char* taken : TAKEN) { line(taken); SAID("mean something already"); }
+    line("learn pages");
+    SAID("mean something already");
+    home();
+    line("everything");
+    g_ran.going = true;
+    line("snake");
+    CHECK(!g_desk->waiting, "a program with its own window needs no key to come back");
+    SAID("is running in its own window");
+    g_ran.going = false;
+    line("sea.png");
+    CHECK(g_desk->page.open && cstr::find(g_pictured, "sea.png"), "a picture nobody shows is shown as bytes");
+    esc();
+    g_pictures = true;
+    line("sea.png");
+    CHECK(!g_desk->page.open, "and one that is shown is not");
+    g_pictures = false;
+    g_leaves = true;
+    line("goodnight");
+    SAID("good night");
+    g_leaves = false;
+    home();
+}
+
 static bool chorus_says(const char* s) { return g_sound.now.hear(s, static_cast<u32>(cstr::length(s))); }
 
 static void test_sounds() {
@@ -1240,6 +1368,7 @@ static void test_rubbish() {
     CHECK(stellar::check(&report), "the volume is sound after all of it");
 }
 
+#ifndef FAR_HOST
 static void test_ram() {
     nebula::disk_set_mounted(false);
     desk::close(*g_desk);
@@ -1259,15 +1388,25 @@ static void test_ram() {
     SAID("need a disk");
     desk::close(*g_desk);
 }
+#endif
 
 int main() {
     g_sectors = 262144;
     g_disk = static_cast<u8*>(calloc(g_sectors, 512));
+#ifdef FAR_HOST
+    u64 apps = 0;
+    CHECK(far_host_begin(g_sectors, [] { return g_clock; }, &g_far_disk, &apps), "the kernel side");
+    far::disk.begin(g_far_disk, 0);
+    far::past.begin(0, g_far_disk);
+    far::programs.begin(apps, 0);
+    CHECK(nebula::register_realm(&far::disk) && nebula::register_realm(&far::past) && nebula::register_realm(&far::programs), "realms");
+#else
     stellar::init(0);
     CHECK(stellar::format(g_sectors), "format");
     nebula::disk_set_mounted(true);
     CHECK(nebula::register_realm(nebula::ram_realm()) && nebula::register_realm(nebula::disk_realm()) && nebula::register_realm(nebula::snap_realm()), "realms");
     stellar::set_clock([] { return g_clock; });
+#endif
     nebula::init_session(g_side, "disk");
     fill();
     static u8 blob[8 << 20];
@@ -1288,6 +1427,7 @@ int main() {
     test_programs();
     test_past();
     test_routine();
+    test_here();
     test_sounds();
     test_comet_report();
     test_moons();
@@ -1296,7 +1436,13 @@ int main() {
     test_wrapping();
     test_map();
     test_rubbish();
+#ifdef FAR_HOST
+    desk::close(d);
+    CHECK(far_host_clean(), "every listing was closed");
+    printf("%llu system calls\n", static_cast<unsigned long long>(far_host_calls()));
+#else
     test_ram();
+#endif
     printf("%d checks and %u key presses, %d failed\n", g_checks, g_keys, g_fail);
     return g_fail ? 1 : 0;
 }

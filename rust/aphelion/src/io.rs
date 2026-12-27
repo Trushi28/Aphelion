@@ -84,6 +84,14 @@ pub fn write_out(bytes: &[u8]) -> Result<()> {
     OUT.lock().write(bytes)
 }
 
+/// The place this program writes to, for handing it to another program.
+pub fn share_out() -> Result<Stream> {
+    match &*OUT.lock() {
+        Sink::Stream(s) => s.0.narrow(s.0.rights()?).map(Stream),
+        _ => Err(Error::NotFound),
+    }
+}
+
 pub fn write_error(bytes: &[u8]) -> Result<()> {
     let errors = ERRORS.lock();
     if matches!(*errors, Sink::SameAsOut) { write_out(bytes) } else { errors.write(bytes) }

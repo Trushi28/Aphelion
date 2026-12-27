@@ -115,7 +115,7 @@ static void copy_tests() {
 }
 
 static void abi_tests() {
-    static_assert(userabi::SYS_COUNT == 48, "the native table has forty-eight entries in this series");
+    static_assert(userabi::SYS_COUNT == 51, "the native table has fifty-one entries in this series");
     static_assert(userabi::SYS_THREAD_CREATE == 8 && userabi::SYS_THREAD_EXIT == 9 && userabi::SYS_THREAD_JOIN == 10, "the thread calls follow the FS ones");
     static_assert(!userabi::is_fault_status(userabi::STATUS_KILLED), "a kill is not mistaken for a fault");
     static_assert(userabi::MAX_LIVE_THREADS <= userabi::MAX_THREAD_SLOTS && userabi::MAX_THREAD_SLOTS < procgroup::LIVE_MAX, "the thread limits fit the group word");
@@ -1096,7 +1096,7 @@ static void handle_abi_tests() {
 static void vm_abi_tests() {
     using vmregion::Status;
     expect(userabi::SYS_VMO_CREATE == 18 && userabi::SYS_VM_MAP == 19 && userabi::SYS_VM_UNMAP == 20 && userabi::SYS_VM_PROTECT == 21 &&
-           userabi::SYS_VMO_SIZE == 22 && userabi::SYS_COUNT == 48, "vm abi: syscall numbers 18 to 22");
+           userabi::SYS_VMO_SIZE == 22 && userabi::SYS_COUNT == 51, "vm abi: syscall numbers 18 to 22");
     expect(handleabi::ERR_EXISTS == -12 && handleabi::ERR_NOTMAPPED == -13, "vm abi: new error codes continue the series");
     expect(handleabi::vm_error(Status::Ok) == 0 && handleabi::vm_error(Status::Invalid) == userabi::ERR_INVAL &&
            handleabi::vm_error(Status::Denied) == handleabi::ERR_DENIED && handleabi::vm_error(Status::Exists) == handleabi::ERR_EXISTS &&
@@ -1422,7 +1422,7 @@ struct FakeFrame {
 
 static void trap_abi_tests() {
     using namespace trapabi;
-    static_assert(userabi::SYS_TRAP_HOST == 41 && userabi::SYS_TRAP_THREAD == 42 && userabi::SYS_TRAP_RETURN == 43 && userabi::SYS_FILE_SET_TIME == 44 && userabi::SYS_PROCESS_USAGE == 45 && userabi::SYS_CORD_CREATE == 46 && userabi::SYS_CORD_FINISH == 47 && userabi::SYS_COUNT == 48 && fileabi::time_ok(0) && fileabi::time_ok(fileabi::MAX_TIME_MS) && !fileabi::time_ok(fileabi::MAX_TIME_MS + 1) && fileabi::time_ok(~0ull) && !fileabi::time_ok(~0ull - 1), "the trap calls are numbers 41 to 43");
+    static_assert(userabi::SYS_TRAP_HOST == 41 && userabi::SYS_TRAP_THREAD == 42 && userabi::SYS_TRAP_RETURN == 43 && userabi::SYS_FILE_SET_TIME == 44 && userabi::SYS_PROCESS_USAGE == 45 && userabi::SYS_CORD_CREATE == 46 && userabi::SYS_CORD_FINISH == 47 && userabi::SYS_FILE_LINK == 48 && userabi::SYS_FILE_IDENTITY == 49 && userabi::SYS_MOMENT == 50 && userabi::SYS_COUNT == 51 && fileabi::time_ok(0) && fileabi::time_ok(fileabi::MAX_TIME_MS) && !fileabi::time_ok(fileabi::MAX_TIME_MS + 1) && fileabi::time_ok(~0ull) && !fileabi::time_ok(~0ull - 1), "the trap calls are numbers 41 to 43");
     const Host good{ 0x401000, 0x400000, 0x200000, WANT_ALL };
     expect(host_ok(good) && host_ok({ 0x400000, 0x400000, 1, WANT_FAULTS }), "trap abi: a host entry anywhere in its range is accepted");
     expect(!host_ok({ 0x3FFFFF, 0x400000, 0x1000, 1 }) && !host_ok({ 0x401000, 0x400000, 0x1000, 1 }) && !host_ok({ 0x400000, 0x400000, 0, 1 }) && !host_ok({ 0, 0, 0x1000, 1 }) &&
@@ -1466,7 +1466,7 @@ static void trap_abi_tests() {
 }
 
 static void clock_abi_tests() {
-    static_assert(userabi::SYS_CLOCK == 33 && userabi::SYS_COUNT == 48, "the clock call is number 33");
+    static_assert(userabi::SYS_CLOCK == 33 && userabi::SYS_COUNT == 51, "the clock call is number 33");
     static_assert(sizeof(userabi::ClockRecord) == 32, "the clock record is four words");
     expect(__builtin_offsetof(userabi::ClockRecord, uptime_ms) == 0 && __builtin_offsetof(userabi::ClockRecord, wall_ms) == 8 &&
                __builtin_offsetof(userabi::ClockRecord, tsc_khz) == 16 && __builtin_offsetof(userabi::ClockRecord, flags) == 24,
@@ -1717,7 +1717,7 @@ static void startup_tests() {
 }
 
 static void futex_abi_tests() {
-    static_assert(userabi::SYS_FUTEX_WAIT == 34 && userabi::SYS_FUTEX_WAKE == 35 && userabi::SYS_COUNT == 48, "the futex calls are numbers 34 and 35");
+    static_assert(userabi::SYS_FUTEX_WAIT == 34 && userabi::SYS_FUTEX_WAKE == 35 && userabi::SYS_COUNT == 51, "the futex calls are numbers 34 and 35");
     expect(userabi::futex_address_ok(0x800000) && userabi::futex_address_ok(4) && userabi::futex_address_ok(userabi::USER_LIMIT - 4), "futex: aligned user addresses, including the last word below the limit, are accepted");
     expect(!userabi::futex_address_ok(0) && !userabi::futex_address_ok(1) && !userabi::futex_address_ok(2) && !userabi::futex_address_ok(3) && !userabi::futex_address_ok(0x800002),
            "futex: null and every misalignment are refused");

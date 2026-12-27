@@ -1,0 +1,8 @@
+[package]
+name = "picture"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "Reads PNG, JPEG and BMP pictures"

@@ -29,6 +29,7 @@ void acpi_reset() {
     if (!a.reset_supported) return;
     serial::printf("[power] reboot: ACPI reset register (space %u, address %lx, value %x)\n",
                    static_cast<unsigned>(a.reset_space), a.reset_address, static_cast<unsigned>(a.reset_value));
+    serial::finish();
     if (a.reset_space == 1) {
         cpu::out8(static_cast<u16>(a.reset_address), a.reset_value);
     } else {
@@ -40,6 +41,7 @@ void acpi_reset() {
 
 void keyboard_controller_reset() {
     serial::writeln("[power] reboot: keyboard controller pulse");
+    serial::finish();
     for (u32 i = 0; i < SPINS; ++i) {
         if (!(cpu::in8(KBC_STATUS_CMD) & 0x02)) break;
         cpu::io_wait();
@@ -50,6 +52,7 @@ void keyboard_controller_reset() {
 
 void pci_reset() {
     serial::writeln("[power] reboot: PCI reset control (0xCF9)");
+    serial::finish();
     cpu::out8(PCI_RESET, 0x02);
     settle();
     cpu::out8(PCI_RESET, 0x06);
@@ -58,6 +61,7 @@ void pci_reset() {
 
 [[noreturn]] void triple_fault() {
     serial::writeln("[power] reboot: triple fault");
+    serial::finish();
     Idtr empty{0, 0};
     asm volatile("cli; lidt %0; int3" :: "m"(empty));
     cpu::hang();
@@ -83,6 +87,7 @@ bool acpi_poweroff() {
             cpu::io_wait();
         }
     }
+    serial::finish();
     write_sleep(a.pm1a_cnt, a.slp_typ_a);
     if (a.pm1b_cnt != 0) write_sleep(a.pm1b_cnt, a.slp_typ_b);
     settle();
@@ -91,6 +96,7 @@ bool acpi_poweroff() {
 
 void hypervisor_poweroff() {
     serial::writeln("[power] poweroff: hypervisor ports");
+    serial::finish();
     cpu::out16(0x604, 0x2000);
     cpu::out16(0xB004, 0x2000);
     cpu::out16(0x4004, 0x3400);

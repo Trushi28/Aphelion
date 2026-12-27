@@ -17,6 +17,7 @@ void feed_scancode(u8 byte);
 void feed_change(const hid::Change& change, u8 source);
 void press(usbkeys::Board& board, u8 usage, bool down, u8 source);
 void press_again(usbkeys::Board& board, u8 source);
+u16 take_media();
 void feed_serial(u8 byte, u64 arrived_ns);
 
 bool try_read(Key& out);

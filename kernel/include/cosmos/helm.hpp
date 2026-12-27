@@ -40,6 +40,7 @@ const Facts& facts();
 bool spawn();
 struct Shell;
 Shell* open_shell();
+Shell* quiet_shell(u32 cols);
 void talk(Shell& sh);
 
 struct Sink {
@@ -259,7 +260,7 @@ struct Visit {
     bool drew;
     char note[160];
 };
-Visit visit(Shell& sh, const char* folder, const char* program, u32 argc, char** argv, bool alone);
+Visit visit(Shell& sh, const char* folder, const char* program, u32 argc, char** argv, bool (*show)(const char* what));
 int run_block(Shell& sh, Io& io, const char* body, bool pass_input, bool pass_rows);
 const Command* resolve(Shell& sh, const char* name);
 bool nearest_command(Shell& sh, const char* typed, char* out, u32 cap);

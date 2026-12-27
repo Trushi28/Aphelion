@@ -30,6 +30,7 @@ aphelion::main!(run);
 
 struct Guest {
     id: Id,
+    trusted: bool,
     talk: Channel,
     memory: Option<Shared>,
     post: VecDeque<Tell>,
@@ -81,6 +82,7 @@ struct Cornea<'a> {
     stage: Stage<'a>,
     guests: Vec<Guest>,
     line: Channel,
+    shell: Channel,
     glass: Stream,
     senses: Stream,
     sheet: Shared,
@@ -100,9 +102,10 @@ fn now() -> u64 {
 }
 
 impl Cornea<'_> {
-    fn welcome(&mut self) -> Result<()> {
+    fn welcome(&mut self, trusted: bool) -> Result<()> {
         for _ in 0..PATIENCE {
-            let message = match self.line.try_receive() {
+            let line = if trusted { &self.shell } else { &self.line };
+            let message = match line.try_receive() {
                 Ok(m) => m,
                 Err(Error::NotReady) => return Ok(()),
                 Err(e) => return Err(e),
@@ -110,7 +113,7 @@ impl Cornea<'_> {
             let mut handles = message.handles.into_iter();
             let (Some(ask), Some(talk), None) = (Ask::read(&message.bytes), handles.next().and_then(Channel::from_handle), handles.next()) else { continue };
             match self.stage.open(&ask) {
-                Some(id) => self.guests.push(Guest { id, talk, memory: None, post: VecDeque::new(), letters: self.letters.share_to_read().ok() }),
+                Some(id) => self.guests.push(Guest { id, trusted, talk, memory: None, post: VecDeque::new(), letters: self.letters.share_to_read().ok() }),
                 None => drop(talk.send(&Tell::Ended(String::from("there are too many windows")).write(), Vec::new())),
             }
         }
@@ -208,7 +211,7 @@ impl Cornea<'_> {
 
     fn wait(&mut self, at: u64) {
         let want = Ready::READABLE | Ready::HANGUP;
-        let mut watch = vec![Watch::new(&self.line.0, want), Watch::new(&self.senses.0, want)];
+        let mut watch = vec![Watch::new(&self.line.0, want), Watch::new(&self.shell.0, want), Watch::new(&self.senses.0, want)];
         watch.extend(self.guests.iter().map(|g| Watch::new(&g.talk.0, if g.post.is_empty() { want } else { want | Ready::WRITABLE })));
         let frame = (self.stage.is_dirty() || self.stage.moving()).then_some(self.due);
         let quiet = self.guests.is_empty().then_some(self.quiet_from + QUIET);
@@ -223,7 +226,8 @@ impl Cornea<'_> {
     fn keep(&mut self) -> Result<()> {
         loop {
             self.stage.step(now());
-            self.welcome()?;
+            self.welcome(true)?;
+            self.welcome(false)?;
             self.feel()?;
             self.hear();
             self.post();
@@ -246,6 +250,9 @@ impl Cornea<'_> {
 
 fn obey(stage: &mut Stage<'_>, g: &mut Guest, m: Message, most: usize) -> bool {
     let Some(say) = Say::read(&m.bytes) else { return false };
+    if matches!(say, Say::Order(_)) && !g.trusted {
+        return false;
+    }
     if let Say::Sheet { w, h } = say {
         let pixels = w as usize * h as usize;
         let memory = m.handles.into_iter().next().filter(|_| pixels <= most).and_then(|o| Shared::open(o).ok()).filter(|s| s.len() / 4 >= pixels);
@@ -267,7 +274,7 @@ fn run(start: Start) -> Result<()> {
     let parent = start.parent.ok_or(Error::Invalid)?;
     let mut handles = parent.receive()?.handles.into_iter();
     let mut next = || handles.next().ok_or(Error::Invalid);
-    let (line, glass, sheet, senses) = (Channel(next()?), Stream(next()?), Shared::open(next()?)?, Stream(next()?));
+    let (line, glass, sheet, senses, shell) = (Channel(next()?), Stream(next()?), Shared::open(next()?)?, Stream(next()?), Channel(next()?));
     let mut facts = [0u8; FACTS];
     glass.try_read(&mut facts)?;
     let side = |at: usize| i32::from_le_bytes([facts[at], facts[at + 1], facts[at + 2], facts[at + 3]]);
@@ -289,6 +296,7 @@ fn run(start: Start) -> Result<()> {
         stage,
         guests: Vec::new(),
         line,
+        shell,
         glass,
         senses,
         sheet,

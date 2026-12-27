@@ -11,6 +11,14 @@ ISO_ROOT  := iso_root
 LIMINE    := limine
 DISK_IMG  := disk.img
 DISK_SIZE := 64M
+QEMU_FAST ?= $(if $(wildcard /dev/kvm),-accel kvm -accel tcg)
+QEMU_SOUNDS = $(shell qemu-system-x86_64 -audiodev help 2>/dev/null)
+SOUND_HOME  = $(or $(XDG_RUNTIME_DIR),/run/user/$(shell id -u))
+sound_if    = $(if $(wildcard $(1)),$(filter $(2),$(QEMU_SOUNDS)))
+AUDIO ?= $(firstword $(call sound_if,$(SOUND_HOME)/pipewire-0,pipewire) $(call sound_if,$(SOUND_HOME)/pulse/native,pa) $(call sound_if,/dev/snd/controlC*,alsa) $(filter coreaudio,$(QEMU_SOUNDS)) none)
+MIC ?= 0
+QEMU_AUDIO ?= -audiodev $(AUDIO),id=sound -device ich9-intel-hda -device $(if $(filter 1,$(MIC)),hda-duplex,hda-output),audiodev=sound
+QEMU_ROOM ?= -m 512M $(QEMU_FAST) -device qemu-xhci -device usb-tablet $(QEMU_AUDIO)
 OVMF      ?= $(firstword $(wildcard /usr/share/edk2/x64/OVMF.4m.fd /usr/share/edk2/x64/OVMF.fd /usr/share/edk2/ovmf/OVMF.fd /usr/share/OVMF/OVMF.fd /usr/share/ovmf/OVMF.fd /usr/share/edk2-ovmf/x64/OVMF.fd /usr/share/qemu/OVMF.fd))
 
 LIMINE_REPO   := https://github.com/limine-bootloader/limine.git
@@ -33,15 +41,15 @@ endif
 ifeq ($(filter $(BOOT_DEFAULT),shell test),)
 $(error BOOT_DEFAULT must be shell or test)
 endif
-ifneq ($(filter-out desk line,$(FACE)),)
-$(error FACE must be desk or line)
+ifneq ($(filter-out halo desk line,$(FACE)),)
+$(error FACE must be halo, desk or line)
 endif
 
 LIMINE_CONF := $(BUILD)/limine.conf
 DEFAULT_INDEX := $(if $(filter shell,$(BOOT_DEFAULT)),1,2)
 SHELL_STORAGE_WORD := $(if $(filter usb,$(PROFILE)),usb,auto)
 TEST_STORAGE_WORD := $(if $(filter usb,$(PROFILE)),off,auto)
-FACE ?= desk
+FACE ?= halo
 SHELL_CMDLINE := mode=shell storage=$(SHELL_STORAGE_WORD) face=$(FACE)
 TEST_SEED ?=
 TEST_CMDLINE := mode=test storage=$(TEST_STORAGE_WORD)$(if $(TEST_SEED), sysfuzz_seed=$(TEST_SEED))
@@ -146,10 +154,20 @@ CARGO ?= cargo
 RUST_TARGET := x86_64-unknown-linux-gnu
 RUST_SOURCES := $(wildcard rust/Cargo.* rust/.cargo/config.toml rust/*/Cargo.toml rust/*/build.rs rust/aphelion/program.ld rust/*/src/*.rs rust/*/src/bin/*.rs rust/canvas/data/letters.bin)
 RUST_OUT := $(BUILD)/rust/$(RUST_TARGET)/release
-$(RUST_OUT)/moons: $(RUST_SOURCES)
+DESK_CORE := $(KDIR)/src/fs/nebula.cpp userland/desk/desk_sky.cpp userland/desk/desk_deeds.cpp userland/desk/desk_mind.cpp userland/desk/desk_page.cpp userland/desk/desk_face.cpp userland/desk/desk.cpp $(KDIR)/src/shell/helm_calc.cpp $(KDIR)/src/shell/helm_value.cpp $(KDIR)/src/userland/moon_table.cpp $(KDIR)/src/userland/chorus_table.cpp $(KDIR)/src/userland/comet_table.cpp userland/desk/far.cpp userland/desk/alone.cpp
+DESK_PARTS := $(patsubst %.cpp,$(USER_DIR)/desk/%.o,$(notdir $(DESK_CORE)) api.cpp)
+vpath %.cpp $(sort $(dir $(DESK_CORE)))
+$(DESK_PARTS): $(USER_DIR)/desk/%.o: %.cpp $(wildcard $(KDIR)/include/cosmos/*.hpp) $(wildcard userland/include/*.hpp) $(wildcard userland/desk/*.hpp)
+	@mkdir -p $(dir $@)
+	$(USER_CXX) $(filter-out -nostdlib -static -no-pie -Wl%,$(USER_FLAGS)) $(USER_TABLES) -c $< -o $@
+$(USER_DIR)/libdesk.a: $(DESK_PARTS)
+	@sh tools/baseline.sh $(DESK_PARTS)
+	@rm -f $@
+	ar rcs $@ $(DESK_PARTS)
+$(RUST_OUT)/moons: $(RUST_SOURCES) $(USER_DIR)/libdesk.a
 	cd rust && RUSTFLAGS="-C relocation-model=static" CARGO_TARGET_DIR=$(abspath $(BUILD)/rust) $(CARGO) build --offline --locked --release --target $(RUST_TARGET)
 	@touch $@
-RUST_APX := $(addprefix $(USER_DIR)/,moons.apx chorus.apx cornea.apx sextant.apx hear.apx record.apx comet.apx bring.apx knock.apx offer.apx)
+RUST_APX := $(addprefix $(USER_DIR)/,moons.apx chorus.apx cornea.apx halo.apx scroll.apx visit.apx sextant.apx hear.apx record.apx comet.apx bring.apx knock.apx offer.apx desk.apx)
 $(RUST_APX): $(USER_DIR)/%.apx: $(RUST_OUT)/moons $(APXPACK)
 	@mkdir -p $(dir $@)
 	$(APXPACK) $(RUST_OUT)/$* $@
@@ -159,7 +177,9 @@ $(BUILD)/rust/%.apx: $(RUST_OUT)/moons $(APXPACK)
 .PHONY: rust test-rust
 rust: $(RUST_APX) $(BUILD)/rust/tour.apx $(BUILD)/rust/helper.apx $(BUILD)/rust/heckler.apx $(BUILD)/rust/pest.apx $(BUILD)/rust/swatch.apx $(BUILD)/rust/moth.apx
 test-rust:
-	cd rust && CARGO_TARGET_DIR=$(abspath $(BUILD)/rust-test) $(CARGO) test --offline --locked --lib
+	cd rust && CARGO_TARGET_DIR=$(abspath $(BUILD)/rust-test) $(CARGO) test --offline --locked --lib --workspace --exclude desk --exclude fetch --exclude halo
+	cd rust && CARGO_TARGET_DIR=$(abspath $(BUILD)/rust-test) $(CARGO) test --offline --locked --lib -p halo
+	cd rust && CARGO_TARGET_DIR=$(abspath $(BUILD)/rust-test) $(CARGO) test --offline --locked --lib -p desk --features aphelion/hosted
 
 USER_APX := $(USER_PROGRAMS:%=$(USER_DIR)/%.apx) $(RUST_APX)
 $(BUILD)/$(KDIR)/src/userland/apps.o: $(USER_APX) $(ELF_SAMPLES) $(wildcard tools/pe-samples/bin/*.exe) $(wildcard tools/pe-samples/bin/*.dll) $(wildcard tools/macho-samples/bin/*)
@@ -167,7 +187,7 @@ $(BUILD)/$(KDIR)/src/userland/apps.o: $(USER_APX) $(ELF_SAMPLES) $(wildcard tool
 .PHONY: run-pehost-host run-pehost-lib build-peinfo userland
 userland: $(USER_APX)
 
-.PHONY: test-iso run-test usb-image run-usb run-uefi-usb test-acpi test-mm test-sched test-hda test-hid test-touch test-console test-ttyline test-input test-lens-types test-userland test-pe test-pehost test-apxpack test-elf test-elfhost test-macho test-machhost test-names test-lens test-nebula test-helm test-desk test-usb test-usbstor test-usbtree all iso run run-smp run-headless run-uefi run-uefi-smp run-uefi-headless run-ahci run-uefi-ahci run-nvme run-uefi-nvme run-nodisk test-stellar bench-stellar crash-fuzz stellarfs peinfo clean distclean
+.PHONY: test-iso run-test usb-image run-usb run-uefi-usb test-acpi test-mm test-sched test-hda test-hid test-touch test-console test-ttyline test-input test-lens-types test-userland test-pe test-pehost test-apxpack test-elf test-elfhost test-macho test-machhost test-names test-lens test-nebula test-helm test-desk test-deskfar test-usb test-usbstor test-usbtree all iso run run-smp run-headless run-uefi run-uefi-smp run-uefi-headless run-ahci run-uefi-ahci run-nvme run-uefi-nvme run-nodisk test-stellar bench-stellar crash-fuzz stellarfs peinfo clean distclean
 
 all: $(KERNEL_ELF)
 
@@ -241,7 +261,7 @@ reset-disk:
 	rm -f $(DISK_IMG)
 
 run: iso $(DISK_IMG)
-	qemu-system-x86_64 -M q35 -cpu max -m 256M -cdrom $(ISO) \
+	qemu-system-x86_64 -M q35 -cpu max $(QEMU_ROOM) -cdrom $(ISO) \
 		-drive file=$(DISK_IMG),if=none,id=hd0,format=raw -device virtio-blk-pci,drive=hd0 \
 		-serial stdio $(QEMU_EXIT)
 
@@ -251,7 +271,7 @@ run-test: test-iso $(DISK_IMG)
 		-serial stdio -display none $(QEMU_EXIT)
 
 run-smp: iso $(DISK_IMG)
-	qemu-system-x86_64 -M q35 -cpu max -m 256M -smp 4 -cdrom $(ISO) \
+	qemu-system-x86_64 -M q35 -cpu max $(QEMU_ROOM) -smp 4 -cdrom $(ISO) \
 		-drive file=$(DISK_IMG),if=none,id=hd0,format=raw -device virtio-blk-pci,drive=hd0 \
 		-serial stdio $(QEMU_EXIT)
 
@@ -262,13 +282,13 @@ run-headless: iso $(DISK_IMG)
 
 run-uefi: iso $(DISK_IMG)
 	@test -n "$(OVMF)" || { echo "OVMF firmware not found; pass OVMF=/path/to/OVMF.fd"; exit 1; }
-	qemu-system-x86_64 -M q35 -cpu max -m 256M -bios $(OVMF) -cdrom $(ISO) \
+	qemu-system-x86_64 -M q35 -cpu max $(QEMU_ROOM) -bios $(OVMF) -cdrom $(ISO) \
 		-drive file=$(DISK_IMG),if=none,id=hd0,format=raw -device virtio-blk-pci,drive=hd0 \
 		-serial stdio $(QEMU_EXIT)
 
 run-uefi-smp: iso $(DISK_IMG)
 	@test -n "$(OVMF)" || { echo "OVMF firmware not found; pass OVMF=/path/to/OVMF.fd"; exit 1; }
-	qemu-system-x86_64 -M q35 -cpu max -m 256M -smp 4 -bios $(OVMF) -cdrom $(ISO) \
+	qemu-system-x86_64 -M q35 -cpu max $(QEMU_ROOM) -smp 4 -bios $(OVMF) -cdrom $(ISO) \
 		-drive file=$(DISK_IMG),if=none,id=hd0,format=raw -device virtio-blk-pci,drive=hd0 \
 		-serial stdio $(QEMU_EXIT)
 
@@ -279,7 +299,7 @@ run-uefi-headless: iso $(DISK_IMG)
 		-serial stdio -display none $(QEMU_EXIT)
 
 SMP        ?= 4
-QEMU_Q35    = qemu-system-x86_64 -M q35 -cpu max -m 256M -smp $(SMP)
+QEMU_Q35    = qemu-system-x86_64 -M q35 -cpu max $(QEMU_ROOM) -smp $(SMP)
 DRIVE_AHCI  = -drive file=$(DISK_IMG),if=none,id=ahd0,format=raw -device ide-hd,drive=ahd0,bus=ide.0
 DRIVE_NVME  = -drive file=$(DISK_IMG),if=none,id=nvm0,format=raw -device nvme,drive=nvm0,serial=aphelion0
 QEMU_TAIL   = -serial stdio $(QEMU_EXIT)
@@ -308,17 +328,17 @@ usb-image: iso
 
 run-usb:
 	$(MAKE) PROFILE=usb usb-image
-	qemu-system-x86_64 -M q35 -cpu max -m 256M -smp 2 $(DRIVE_USB) $(QEMU_TAIL)
+	qemu-system-x86_64 -M q35 -cpu max -m 512M $(QEMU_FAST) -smp 2 $(DRIVE_USB) -device usb-tablet,bus=xhci.0 $(QEMU_AUDIO) $(QEMU_TAIL)
 
 run-uefi-usb:
 	$(MAKE) PROFILE=usb usb-image
 	@test -n "$(OVMF)" || { echo "OVMF firmware not found; pass OVMF=/path/to/OVMF.fd"; exit 1; }
-	qemu-system-x86_64 -M q35 -cpu max -m 256M -smp 2 -bios $(OVMF) $(DRIVE_USB) $(QEMU_TAIL)
+	qemu-system-x86_64 -M q35 -cpu max -m 512M $(QEMU_FAST) -smp 2 -bios $(OVMF) $(DRIVE_USB) -device usb-tablet,bus=xhci.0 $(QEMU_AUDIO) $(QEMU_TAIL)
 
 run-nodisk: iso
-	qemu-system-x86_64 -M q35 -cpu max -m 256M -cdrom $(ISO) -serial stdio $(QEMU_EXIT)
+	qemu-system-x86_64 -M q35 -cpu max $(QEMU_ROOM) -cdrom $(ISO) -serial stdio $(QEMU_EXIT)
 
-TEST_UNITS := stellar mm sched console input hda hid touch usb usbstor usbtree ttyline lens-types lens nebula helm desk acpi userland pe pehost apxpack elf elfhost macho machhost names
+TEST_UNITS := stellar mm sched console input hda hid touch usb usbstor usbtree ttyline lens-types lens nebula helm desk deskfar acpi userland pe pehost apxpack elf elfhost macho machhost names
 
 unit_inc_stellar  := -I$(KDIR)/include
 unit_src_stellar  := $(KDIR)/src/fs/stellar.cpp tools/stellar_host_test.cpp
@@ -376,9 +396,12 @@ unit_src_nebula   := $(FS_CORE_SRC) $(KDIR)/src/fs/nebula_selftest.cpp tools/neb
 unit_inc_lens     := -I$(KDIR)/include
 unit_src_lens     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_epoch.cpp $(KDIR)/src/fs/lens_batch.cpp $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/fs/lens_channel.cpp $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/fs/realm_sys.cpp tools/lens_host_test.cpp
 unit_inc_helm     := -I$(KDIR)/include
-unit_src_helm     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/shell/helm_core.cpp $(KDIR)/src/shell/helm_builtin.cpp $(KDIR)/src/shell/helm_fs.cpp $(KDIR)/src/shell/helm_text.cpp $(KDIR)/src/shell/helm_rows.cpp $(KDIR)/src/shell/helm_words.cpp $(KDIR)/src/shell/helm_undo.cpp $(KDIR)/src/shell/helm_calc.cpp $(KDIR)/src/shell/helm_tour.cpp $(KDIR)/src/fs/lens_stream.cpp tools/helm_host_test.cpp
+unit_src_helm     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/shell/helm_core.cpp $(KDIR)/src/shell/helm_builtin.cpp $(KDIR)/src/shell/helm_fs.cpp $(KDIR)/src/shell/helm_text.cpp $(KDIR)/src/shell/helm_rows.cpp $(KDIR)/src/shell/helm_value.cpp $(KDIR)/src/shell/helm_words.cpp $(KDIR)/src/shell/helm_undo.cpp $(KDIR)/src/shell/helm_calc.cpp $(KDIR)/src/shell/helm_tour.cpp $(KDIR)/src/fs/lens_stream.cpp tools/helm_host_test.cpp
 unit_inc_desk     := -I$(KDIR)/include
-unit_src_desk     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/shell/helm_core.cpp $(KDIR)/src/shell/helm_builtin.cpp $(KDIR)/src/shell/helm_fs.cpp $(KDIR)/src/shell/helm_text.cpp $(KDIR)/src/shell/helm_rows.cpp $(KDIR)/src/shell/helm_words.cpp $(KDIR)/src/shell/helm_undo.cpp $(KDIR)/src/shell/helm_calc.cpp $(KDIR)/src/shell/helm_tour.cpp $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/console/cornea_font.cpp $(KDIR)/src/shell/desk_sky.cpp $(KDIR)/src/shell/desk_deeds.cpp $(KDIR)/src/shell/desk_mind.cpp $(KDIR)/src/shell/desk_page.cpp $(KDIR)/src/shell/desk_face.cpp $(KDIR)/src/shell/desk.cpp $(KDIR)/src/userland/moon_table.cpp $(KDIR)/src/userland/chorus_table.cpp $(KDIR)/src/userland/comet_table.cpp tools/desk_host_test.cpp
+unit_src_desk     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/shell/helm_core.cpp $(KDIR)/src/shell/helm_builtin.cpp $(KDIR)/src/shell/helm_fs.cpp $(KDIR)/src/shell/helm_text.cpp $(KDIR)/src/shell/helm_rows.cpp $(KDIR)/src/shell/helm_value.cpp $(KDIR)/src/shell/helm_words.cpp $(KDIR)/src/shell/helm_undo.cpp $(KDIR)/src/shell/helm_calc.cpp $(KDIR)/src/shell/helm_tour.cpp $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/console/cornea_font.cpp userland/desk/desk_sky.cpp userland/desk/desk_deeds.cpp userland/desk/desk_mind.cpp userland/desk/desk_page.cpp userland/desk/desk_face.cpp userland/desk/desk.cpp $(KDIR)/src/userland/moon_table.cpp $(KDIR)/src/userland/chorus_table.cpp $(KDIR)/src/userland/comet_table.cpp tools/desk_host_test.cpp
+unit_inc_deskfar  := -DFAR_HOST -I$(KDIR)/include -Iuserland/include
+unit_src_deskfar  := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_epoch.cpp $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/console/cornea_font.cpp tools/far_host.cpp
+unit_far_deskfar  := $(DESK_CORE) tools/desk_host_test.cpp
 
 .PHONY: unit-deps print-units
 print-units:
@@ -386,7 +409,7 @@ print-units:
 
 unit-deps:
 	@test -n "$(UNIT)" || { echo "usage: make unit-deps UNIT=<$(TEST_UNITS)>" >&2; exit 2; }
-	@g++ -std=c++20 -MM $(unit_inc_$(UNIT)) $(unit_src_$(UNIT)) | sed -e 's/^[^:]*: *//' -e 's/ \\$$//' | tr ' ' '\n' | sed -e '/^$$/d' -e 's,[^ /]*/\.\./,,g' | sort -u
+	@g++ -std=c++20 -MM $(unit_inc_$(UNIT)) $(unit_src_$(UNIT)) $(unit_far_$(UNIT)) | sed -e 's/^[^:]*: *//' -e 's/ \\$$//' | tr ' ' '\n' | sed -e '/^$$/d' -e 's,[^ /]*/\.\./,,g' | sort -u
 
 test-stellar:
 	@mkdir -p $(BUILD)
@@ -580,6 +603,12 @@ test-desk:
 	@mkdir -p $(BUILD)
 	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize=alignment $(unit_inc_desk) $(unit_src_desk) -o $(BUILD)/desk_host_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/desk_host_test
+
+test-deskfar:
+	@mkdir -p $(BUILD)
+	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize=alignment -r -nostdlib -Dnebula=ring3 $(unit_inc_deskfar) $(unit_far_deskfar) -o $(BUILD)/desk_far.o
+	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize=alignment $(unit_inc_deskfar) $(unit_src_deskfar) $(BUILD)/desk_far.o -o $(BUILD)/desk_far_test
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/desk_far_test
 
 test-stellar-thread:
 	@mkdir -p $(BUILD)

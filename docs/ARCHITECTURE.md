@@ -239,7 +239,7 @@ self-test reports it (`[selftest] locks`).
 ### Boot words and the timer
 
 Limine passes the kernel command line; `bootcfg` reads six space-separated words from it, `mode=shell|test`,
-`face=desk|line` (what shell mode starts with; the desk if nothing is said), `storage=auto|off|usb`, `timer=auto|hpet|pm|pit`, `usb=on|off` (on if nothing is said) and `sysfuzz_seed=<decimal number>` (the seed of the ring-3 syscall fuzzer
+`face=halo|desk|line` (what shell mode starts with; Halo if nothing is said, and the Desk where there is no screen for windows), `storage=auto|off|usb`, `timer=auto|hpet|pm|pit`, `usb=on|off` (on if nothing is said) and `sysfuzz_seed=<decimal number>` (the seed of the ring-3 syscall fuzzer
 in the test self-test; zero or absent means the built-in sequence; `make iso TEST_SEED=<n>` writes it into the test entry and
 `tools/ci-seeds.sh` runs several seeds). An unknown word, or a seed that is not a decimal number that fits 64 bits, is reported and ignored. `storage` defaults to
 `off` in shell mode and `auto` in test mode. With `storage=off` no virtio, AHCI or NVMe driver is started and no
@@ -358,7 +358,20 @@ gets one channel for that window, so it cannot name, see or reach anybody else's
 a half-drawn frame is never shown. `rust/canvas` holds what both sides draw with: areas, paths with smooth edges, letters (Inter and JetBrains Mono, as outlines), shadows and
 rounded corners. All drawing is done by the processor.
 
-The keeper of the moons also looks after Cornea. When it falls, it is started again, and the programs ask for their windows again with their "seat", a
+Halo (`rust/halo`) is the desktop. It is a program in ring 3 like any other, with one thing nobody else has: a second line to Cornea, over which the kernel lets it ask for
+windows (`halo.cpp`, the handle comes with the word `crown`). Only windows from that line may give orders, for example to lie under everything, to be the strip at the bottom, or to
+bring, hide and close other windows. Cornea ends the window of anybody else who tries, and tells Halo which windows there are, with title, space and state.
+
+Halo is made of parts that know nothing of each other's work. `mind.rs` turns what somebody says into a list of offers, each with a sentence that says what it does; `face.rs` draws
+them and `plain.rs` writes them, so both faces mean the same. `scroll` gives a program that writes text a window, with a terminal emulator of its own (`term.rs`); it passes requests for windows on and
+stays out of sight when a program opens one itself. `visit` fetches a page (`rust/fetch`, which `bring` uses too), makes blocks of text of it (`html.rs`) and lays them out (`flow.rs`).
+What Halo starts holds a handle to itself, so it goes on when Halo falls. The kernel tells Halo about sound and devices, and Halo asks it to switch off or to change the sound. It passes
+on what the window of the Desk asks the kernel. There is one such window: asked again, Halo brings it to the front and tells it what to show. With `face=halo` the Desk also starts on the
+text screen and the serial line as soon as somebody looks there (Ctrl+Alt+Escape) or types.
+
+The volume keys go to Chorus in the kernel, so they work in every face, with or without windows.
+
+The keeper of the moons also looks after Cornea and Halo. When Cornea falls, it is started again, and the programs ask for their windows again with their "seat", a
 note with place, size and order that Cornea gave them earlier. The pointer returns to its place, too. Ctrl+Alt+Escape sends Cornea away and brings it back,
 whatever it is doing, because the kernel looks for these keys itself.
 
@@ -418,11 +431,12 @@ against the real Stellar code on an in-memory disk under ASan and UBSan.
 
 ### The Desk
 
-The Desk is a Satellite named `desk` that owns the console in shell mode. All its state is one heap object with a table of
-hooks (write to the screen, run a program, ask Helm for a report, take a moment, tell the time), so everything except
-`desk_loop.cpp` runs unchanged in a host test.
+The Desk is a program in ring 3 (`rust/desk`) with three faces: an explorer for the mouse, the keyboard face in a window, and the same on a
+text screen without Cornea. All three stand on one mind, in C++, which was the kernel's Desk before and is now linked into the program
+(`userland/desk`, `libdesk.a`). Its state is one object with a table of hooks (write to the screen, run a program, ask for a report, take a
+moment, tell the time), so it runs unchanged in host tests.
 
-| File | Job |
+| File in `userland/desk` | Job |
 |---|---|
 | `desk_sky.cpp` | gathers things and constellations from a Nebula realm, tells kinds apart, filters and sorts |
 | `desk_mind.cpp` | turns a line into one `Intent` and into the sentence that explains it |
@@ -430,7 +444,26 @@ hooks (write to the screen, run a program, ask Helm for a report, take a moment,
 | `desk_page.cpp` | the page viewer and editor |
 | `desk_face.cpp` | draws a grid of cells and sends only the cells that changed |
 | `desk.cpp` | keys, the trail of views, routines, programs |
-| `desk_loop.cpp` | the hooks on the real machine, and the word `desk` in Helm |
+| `far.cpp` | the disk, its past and the programs as Nebula realms made of system calls |
+| `api.cpp`, `alone.cpp` | the way in from Rust, and the few things of the kernel that the mind expects |
+
+| File in `rust/desk` | Job |
+|---|---|
+| `mind.rs` | the C++ side as one safe object |
+| `outside.rs` | programs, errands, sound, moons and the line to whoever started the Desk |
+| `window.rs` | mouse, keys, selection, dragging, menus, the time slider |
+| `plan.rs`, `face.rs` | where everything is, and how it looks; both are plain calculations and tested on the build machine |
+| `say.rs` | turns what the mouse did into words |
+| `pics.rs` | reads pictures (`rust/picture`) in a second thread and keeps small ones |
+| `plain.rs` | the text face |
+
+**The mouse speaks.** The explorer changes nothing by itself. Dragging two things onto a constellation makes the line `1 3 into trip`, which goes
+through the same mind as a typed one and is shown at the bottom. So there is one place where a deed is done and undone.
+`tools/ci-explorer.sh` does the same job once by keyboard and once by mouse and compares the disks and the answers.
+
+**On the text screen** `desk_loop.cpp` in the kernel starts the program with the disk and a line, and starts it again if it ends. After three quick ends
+it opens Helm. What the program asks on its line is done before what it wrote afterwards is shown. Ctrl+\ asks the Desk to stop the program that it waits
+for; if the Desk does not answer, the next one ends the Desk itself.
 
 **Storage.** A constellation is a directory in the root of the disk, and a thing is a file. Being in several constellations
 is several names for one star (`Realm::link`, `stellar::link`), and the Desk lists a star once. Loose things are files in the
@@ -453,7 +486,8 @@ constellations with the old content. After a program ends, the Desk compares the
 the names became a new star, the others are linked to it.
 
 `tools/desk_host_test.cpp` presses keys on a real Stellar volume in memory and checks, after every key, that the bytes sent to the
-terminal draw exactly the intended screen and that the font has every sign. `tools/ci-desk.sh` does the same on a booted system: without a
+terminal draw exactly the intended screen and that the font has every sign. It is built twice: against the kernel's file system directly, and through
+`far.cpp` and a copy of the system calls (`tools/far_host.cpp`), as the program sees it. `tools/ci-desk.sh` does the same on a booted system: without a
 disk, with one, after a restart, and with `vim`, `bash`, `less` and `sqlite3`.
 
 ### Moons
@@ -488,7 +522,7 @@ is cut in two. When the kernel stops for good, `cpu::hang` first sends what is s
 
 ### Helm
 
-Helm is the line shell. It runs in the Satellite of the Desk when it is opened from there, or in one named `helm` with `face=line`. It is deliberately not a POSIX shell. The code is
+Helm is the line shell for repairs and tests. It runs in the Satellite that keeps the Desk when it is opened from there, or in one named `helm` with `face=line`. It is deliberately not a POSIX shell. The code is
 split by topic: `helm_parse.hpp` (the grammar), `helm_core.cpp` (running a line, values, completion, colours),
 `helm_fs.cpp`, `helm_text.cpp`, `helm_rows.cpp`, `helm_builtin.cpp`, `helm_sys.cpp` (the words), `helm_words.cpp` (taught
 words), `helm_undo.cpp`, `helm_calc.cpp`, `helm_tour.cpp` and `helm.cpp` (the line editor and the prompt).

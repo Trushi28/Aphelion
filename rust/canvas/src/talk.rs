@@ -1,4 +1,5 @@
 use crate::area::Area;
+use crate::shell::{News, Order};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -47,6 +48,7 @@ pub enum Say {
     Limits { least: (u16, u16), most: (u16, u16) },
     Shape(Shape),
     Soon,
+    Order(Order),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +107,7 @@ pub enum Tell {
     Close,
     Missed,
     Ended(String),
+    News(News),
 }
 
 pub fn plain(text: &str, most: usize) -> String {
@@ -118,49 +121,49 @@ pub fn plain(text: &str, most: usize) -> String {
     out
 }
 
-struct Out(Vec<u8>);
+pub(crate) struct Out(pub(crate) Vec<u8>);
 
 impl Out {
-    fn new(tag: u8) -> Out {
+    pub(crate) fn new(tag: u8) -> Out {
         let mut b = Vec::with_capacity(32);
         b.push(tag);
         Out(b)
     }
 
-    fn half(mut self, v: u16) -> Out {
+    pub(crate) fn half(mut self, v: u16) -> Out {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
     }
 
-    fn byte(mut self, v: u8) -> Out {
+    pub(crate) fn byte(mut self, v: u8) -> Out {
         self.0.push(v);
         self
     }
 
-    fn bytes(mut self, v: &[u8]) -> Out {
+    pub(crate) fn bytes(mut self, v: &[u8]) -> Out {
         self.0.extend_from_slice(v);
         self
     }
 }
 
-struct In<'a>(&'a [u8]);
+pub(crate) struct In<'a>(pub(crate) &'a [u8]);
 
 impl<'a> In<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let (part, rest) = self.0.split_at_checked(n)?;
         self.0 = rest;
         Some(part)
     }
 
-    fn byte(&mut self) -> Option<u8> {
+    pub(crate) fn byte(&mut self) -> Option<u8> {
         self.take(1).map(|b| b[0])
     }
 
-    fn half(&mut self) -> Option<u16> {
+    pub(crate) fn half(&mut self) -> Option<u16> {
         self.take(2).map(|b| u16::from_le_bytes([b[0], b[1]]))
     }
 
-    fn word(&mut self) -> Option<u32> {
+    pub(crate) fn word(&mut self) -> Option<u32> {
         self.take(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
@@ -172,12 +175,12 @@ impl<'a> In<'a> {
         self.take(16)?.try_into().ok()
     }
 
-    fn text(&mut self, most: usize) -> Option<String> {
+    pub(crate) fn text(&mut self, most: usize) -> Option<String> {
         let text = core::str::from_utf8(core::mem::take(&mut self.0)).ok()?;
         (text.len() <= most).then(|| plain(text, most))
     }
 
-    fn end<T>(self, v: T) -> Option<T> {
+    pub(crate) fn end<T>(self, v: T) -> Option<T> {
         self.0.is_empty().then_some(v)
     }
 }
@@ -226,6 +229,7 @@ impl Say {
             Say::Limits { least, most } => Out::new(b'L').half(least.0).half(least.1).half(most.0).half(most.1).0,
             Say::Shape(s) => Out::new(b'P').byte(*s as u8).0,
             Say::Soon => Out::new(b'W').0,
+            Say::Order(o) => o.write(),
         }
     }
 
@@ -258,7 +262,7 @@ impl Say {
                 r.end(Say::Shape(s))
             }
             b'W' => r.end(Say::Soon),
-            _ => None,
+            _ => Order::read(b).map(Say::Order),
         }
     }
 }
@@ -279,6 +283,7 @@ impl Tell {
             Tell::Close => Out::new(b'c').0,
             Tell::Missed => Out::new(b'l').0,
             Tell::Ended(why) => Out::new(b'e').bytes(plain(why, MOST_TITLE).as_bytes()).0,
+            Tell::News(n) => n.write(),
         }
     }
 
@@ -306,7 +311,7 @@ impl Tell {
             b'c' => Tell::Close,
             b'l' => Tell::Missed,
             b'e' => return r.text(MOST_TITLE).map(Tell::Ended),
-            _ => return None,
+            _ => return News::read(b).map(Tell::News),
         };
         r.end(told)
     }

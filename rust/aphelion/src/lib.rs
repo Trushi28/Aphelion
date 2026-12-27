@@ -8,10 +8,11 @@ pub mod cord;
 pub mod error;
 pub mod file;
 pub mod handle;
+#[cfg_attr(feature = "hosted", allow(dead_code))]
 mod heap;
 pub mod io;
 pub mod pane;
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "hosted")))]
 mod memory;
 pub mod process;
 pub mod raw;
@@ -26,7 +27,7 @@ pub use error::{Error, Result};
 pub use handle::{Handle, Ready, Rights, Watch, wait_any};
 pub use start::Start;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "hosted")))]
 #[global_allocator]
 static HEAP: heap::Heap = heap::Heap::new();
 
@@ -47,7 +48,7 @@ pub fn exit(status: i64) -> ! {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "hosted")))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     static AGAIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -57,7 +58,7 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     exit(start::PANICKED)
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "hosted")))]
 core::arch::global_asm!(
     ".section .text.start,\"ax\",@progbits",
     ".globl _start",

@@ -495,9 +495,11 @@ fn another_scale_keeps_every_window_reachable() {
 
 #[test]
 fn whatever_happens_the_screen_equals_one_drawn_afresh() {
-    let hands: Vec<_> = (1..=6).map(|seed| std::thread::spawn(move || random_use(0x5EED_1234_5678_9ABDu64.wrapping_mul(seed)))).collect();
+    let hands: Vec<_> = (1..=SEEDS).map(|seed| std::thread::spawn(move || random_use(0x5EED_1234_5678_9ABDu64.wrapping_mul(seed)))).collect();
     hands.into_iter().for_each(|h| h.join().unwrap());
 }
+
+const SEEDS: u64 = 6;
 
 fn random_use(seed: u64) {
     let mut s = seed;
@@ -512,7 +514,7 @@ fn random_use(seed: u64) {
         for step in 0..200 {
             let ids: Vec<Id> = r.programs.keys().copied().collect();
             let some = ids.get(roll(ids.len().max(1) as i32) as usize).copied();
-            match roll(26) {
+            match roll(if round % 2 == 0 { 26 } else { 32 }) {
                 0..=1 if ids.len() < 7 => drop(r.open_at(roll(700) as u16 + 1, roll(500) as u16 + 1, "Any window", [roll(3) as u8; 16], roll(4) == 0)),
                 2 if roll(3) == 0 => some.into_iter().for_each(|id| r.quit(id)),
                 3..=9 => r.to(roll(W), roll(H)),
@@ -543,6 +545,22 @@ fn random_use(seed: u64) {
                     }
                 }
                 23 => r.sense(Kind::Lost, 0, 0, 0),
+                26.. => {
+                    if let Some(id) = some {
+                        let other = ids[roll(ids.len() as i32) as usize];
+                        let role = [Role::Home, Role::Strip, Role::Note, Role::Card][roll(4) as usize];
+                        let o = match roll(8) {
+                            0 => Order::Role(role),
+                            1 | 2 => Order::Bring(other),
+                            3 => Order::Hide(other),
+                            4 => Order::Fill { id: other, how: roll(5) as u8 },
+                            5 => Order::Space(roll(5) as u8),
+                            6 => Order::Send { id: other, space: roll(5) as u8 },
+                            _ => Order::Overview,
+                        };
+                        r.stage.say(id, Say::Order(o), &mut |_, _| unreachable!());
+                    }
+                }
                 _ => r.wait(roll(120) as u64),
             }
             r.hear();
@@ -581,4 +599,129 @@ fn a_new_window_comes_to_the_front_even_when_its_program_is_slow() {
     r.wait(50);
     assert_eq!(r.stage.front, Some(b));
     assert_eq!(r.stage.windows.last().map(|w| w.id), Some(b));
+}
+
+struct Shelled {
+    r: Room,
+    home: Id,
+    strip: Id,
+}
+
+const STRIP: i32 = 40;
+
+fn shelled() -> Shelled {
+    let mut r = Room::new();
+    let (home, strip) = (r.open(300, 200, "home"), r.open(300, STRIP as u16, "strip"));
+    order(&mut r, home, Order::Role(Role::Home));
+    order(&mut r, strip, Order::Role(Role::Strip));
+    r.wait(300);
+    Shelled { r, home, strip }
+}
+
+fn order(r: &mut Room, from: Id, o: Order) {
+    r.stage.say(from, Say::Order(o), &mut |_, _| unreachable!());
+    r.hear();
+}
+
+fn news(r: &mut Room, id: Id) -> Vec<News> {
+    r.told(id).into_iter().filter_map(|t| if let Tell::News(n) = t { Some(n) } else { None }).collect()
+}
+
+#[test]
+fn a_shell_lies_under_the_windows_and_its_strip_keeps_its_place() {
+    let Shelled { mut r, home, strip } = shelled();
+    assert_eq!((r.body(home), r.body(strip)), (Area::new(0, 0, W, H), Area::new(0, H - STRIP, W, STRIP)));
+    let a = r.open(400, 2000, "tall");
+    r.wait(300);
+    assert!(r.body(a).bottom() <= H - STRIP, "{:?}", r.body(a));
+    order(&mut r, home, Order::Fill { id: a, how: 1 });
+    r.wait(300);
+    assert_eq!(r.body(a).bottom(), H - STRIP);
+    r.to(W / 2, H / 2);
+    r.click();
+    assert_eq!(r.stage.front, Some(a));
+    r.to(W / 2, H - 5);
+    r.told(strip);
+    r.click();
+    assert!(r.told(strip).iter().any(|t| matches!(t, Tell::Point { how: Point::Down, .. })));
+    for i in 0..20 {
+        let b = r.open(400, 300, "more");
+        r.wait(20);
+        let at = r.body(b);
+        assert!(at.x >= 0 && at.right() <= W && at.bottom() <= H - STRIP, "window {i} at {at:?}");
+    }
+    r.check_whole("many windows over a strip");
+}
+
+#[test]
+fn windows_hide_come_back_and_live_in_spaces() {
+    let Shelled { mut r, home, strip: _ } = shelled();
+    let (a, b) = (r.open(300, 200, "A"), r.open(300, 200, "B"));
+    r.wait(300);
+    news(&mut r, home);
+    order(&mut r, home, Order::Hide(b));
+    r.wait(300);
+    assert_eq!(r.stage.front, Some(a));
+    assert!(news(&mut r, home).iter().any(|n| matches!(n, News::Window { id, state, .. } if *id == b && state & HIDDEN != 0)));
+    order(&mut r, home, Order::Bring(b));
+    r.wait(300);
+    assert_eq!(r.stage.front, Some(b));
+    order(&mut r, home, Order::Send { id: b, space: 2 });
+    r.wait(300);
+    assert_eq!((r.stage.here, r.stage.front), (0, Some(a)));
+    order(&mut r, home, Order::Space(2));
+    r.wait(300);
+    assert_eq!((r.stage.here, r.stage.front), (2, Some(b)));
+    order(&mut r, home, Order::Bring(a));
+    r.wait(300);
+    assert_eq!((r.stage.here, r.stage.front), (0, Some(a)));
+    order(&mut r, home, Order::Space(9));
+    assert_eq!(r.stage.here, 0);
+    r.quit(b);
+    assert!(news(&mut r, home).contains(&News::Gone(b)));
+    r.check_whole("spaces");
+}
+
+#[test]
+fn the_star_key_calls_the_shell_only_when_it_is_pressed_alone() {
+    let Shelled { mut r, home, .. } = shelled();
+    let a = r.open(300, 200, "A");
+    r.wait(300);
+    news(&mut r, home);
+    r.key(code::LEFT_STAR, true, 0);
+    r.key(code::LEFT_STAR, false, 0);
+    assert_eq!(news(&mut r, home), [News::Star]);
+    r.key(code::LEFT_STAR, true, 0);
+    r.key(code::ONE + 1, true, 0);
+    r.key(code::ONE + 1, false, 0);
+    r.key(code::LEFT_STAR, false, 0);
+    assert_eq!((news(&mut r, home).contains(&News::Star), r.stage.here), (false, 1));
+    r.key(code::SPACE, true, HELD_ALT);
+    assert!(news(&mut r, home).contains(&News::Star));
+    assert!(!r.told(a).iter().any(|t| matches!(t, Tell::Key(k) if k.code == code::SPACE)));
+}
+
+#[test]
+fn the_overview_stays_until_something_is_chosen() {
+    let Shelled { mut r, home, .. } = shelled();
+    let (a, b) = (r.open(300, 200, "A"), r.open(300, 200, "B"));
+    r.wait(300);
+    order(&mut r, home, Order::Overview);
+    r.wait(500);
+    assert!(r.stage.switch.is_some());
+    r.key(code::RIGHT, true, 0);
+    r.key(code::RIGHT, false, 0);
+    r.key(code::ENTER, true, 0);
+    r.key(code::ENTER, false, 0);
+    r.wait(300);
+    assert_eq!((r.stage.switch.is_none(), r.stage.front), (true, Some(a)));
+    order(&mut r, home, Order::Overview);
+    r.key(code::ESCAPE, true, 0);
+    r.key(code::ESCAPE, false, 0);
+    assert_eq!((r.stage.switch.is_none(), r.stage.front), (true, Some(a)));
+    order(&mut r, home, Order::Close(b));
+    assert!(r.told(b).contains(&Tell::Close));
+    order(&mut r, home, Order::Close(home));
+    assert!(!r.told(home).contains(&Tell::Close));
+    r.check_whole("overview");
 }

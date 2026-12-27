@@ -51,7 +51,10 @@ constexpr u64 SYS_FILE_SET_TIME = 44;
 constexpr u64 SYS_PROCESS_USAGE = 45;
 constexpr u64 SYS_CORD_CREATE = 46;
 constexpr u64 SYS_CORD_FINISH = 47;
-constexpr u64 SYS_COUNT = 48;
+constexpr u64 SYS_FILE_LINK = 48;
+constexpr u64 SYS_FILE_IDENTITY = 49;
+constexpr u64 SYS_MOMENT = 50;
+constexpr u64 SYS_COUNT = 51;
 
 constexpr i64 ERR_NOSYS = -1;
 constexpr i64 ERR_FAULT = -2;

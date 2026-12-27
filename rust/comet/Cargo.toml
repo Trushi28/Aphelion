@@ -9,4 +9,3 @@ description = "Carries what programs say to other computers"
 
 [dependencies]
 aphelion = { path = "../aphelion" }
-seal = { path = "../seal" }

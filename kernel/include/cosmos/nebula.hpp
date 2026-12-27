@@ -126,6 +126,7 @@ struct Session {
 struct Entry {
     char name[NAME_BYTES + 1];
     Kind kind;
+    u64 star;
     u64 size;
     u64 mtime_ms;
 };

@@ -1052,7 +1052,7 @@ struct Folder {
     }
 };
 
-int run_program(Shell& sh, Io& io, const char* name, u32 argc, char** argv, Report how) {
+int run_program(Shell& sh, Io& io, const char* name, u32 argc, char** argv, Report how, bool (*show)(const char* what) = nullptr) {
     RunOut ctx{ &sh, &io, nullptr, 0 };
     const char* env[] = { "SHELL=helm", "HOME=/tmp", "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8" };
     static const char empty[] = "";
@@ -1089,6 +1089,7 @@ int run_program(Shell& sh, Io& io, const char* name, u32 argc, char** argv, Repo
         request.work = sh.cursor.stack[sh.cursor.depth];
     }
     request.alone = sh.alone;
+    request.show = show;
     request.emit = &run_emit;
     request.interrupted = &run_interrupted;
     request.ctx = &ctx;
@@ -1198,7 +1199,7 @@ void register_sys_commands() {
     set_program_resolver(&resolve_program);
 }
 
-Visit visit(Shell& sh, const char* folder, const char* program, u32 argc, char** argv, bool alone) {
+Visit visit(Shell& sh, const char* folder, const char* program, u32 argc, char** argv, bool (*show)(const char* what)) {
     Visit v{};
     const nebula::Status st = lens::text::change_location(sh.cursor, folder);
     if (st != nebula::Status::Ok) {
@@ -1208,14 +1209,12 @@ Visit visit(Shell& sh, const char* folder, const char* program, u32 argc, char**
     }
     const u32 before = cornea::terminal().alternates();
     sh.aborted = false;
-    sh.alone = alone;
     {
         Writer out(sh.terminal, true, true);
         Writer err(Sink{&note_down, &v}, false, false);
         Io io{ out, err, nullptr, 0, false, nullptr, nullptr, nullptr, 0 };
-        v.status = run_program(sh, io, program, argc, argv, Report::Quiet);
+        v.status = run_program(sh, io, program, argc, argv, Report::Quiet, show);
     }
-    sh.alone = false;
     v.drew = cornea::terminal().alternates() != before;
     if (cstr::find(v.note, "exit status")) v.note[0] = 0;
     return v;

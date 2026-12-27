@@ -268,6 +268,13 @@ void enter_panic() {
     g_writing = g_only_noted = false;
 }
 
+void finish() {
+    enter_panic();
+    if (!g_present) return;
+    const u32 limit = g_tx_stuck ? TX_STUCK_SPINS : TX_SPINS;
+    for (u32 spins = 0; spins < limit && (cpu::in8(COM1 + 5) & 0x60) != 0x60; ++spins) cpu::io_wait();
+}
+
 void write(const char* s) {
     TxGuard guard;
     write_raw(s);

@@ -1,0 +1,14 @@
+[package]
+name = "desk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "The Desk: your things, by keyboard or by mouse"
+
+[dependencies]
+aphelion = { path = "../aphelion" }
+canvas = { path = "../canvas" }
+halo = { path = "../halo" }
+picture = { path = "../picture" }

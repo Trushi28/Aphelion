@@ -2,6 +2,7 @@
 #include <cosmos/cornea.hpp>
 #include <cosmos/glass.hpp>
 #include <cosmos/input.hpp>
+#include <cosmos/halo.hpp>
 #include <cosmos/panes.hpp>
 #include <cosmos/serial.hpp>
 
@@ -15,6 +16,8 @@ constexpr lens::Rights MAY_OPEN = lens::Right::Write | lens::Right::Delegate;
 lens::Table* g_home = nullptr;
 lens::Lens g_ask;
 lens::Lens g_hear;
+lens::Lens g_crown;
+lens::Lens g_hear_crown;
 u32 g_away = 0;
 char g_place[2][8];
 const char* g_argv[] = { "cornea", g_place[0], g_place[1] };
@@ -30,8 +33,8 @@ lens::Lens put(lens::Table& to, lens::Stream* stream, lens::Rights rights) {
     return r.ok() ? r.value() : lens::Lens();
 }
 
-bool asked() {
-    lens::Wait wait{ g_hear, lens::Ready::Readable, lens::Readiness() };
+bool asked_at(lens::Lens line) {
+    lens::Wait wait{ line, lens::Ready::Readable, lens::Readiness() };
     lens::Stream* stream = nullptr;
     {
         userland::Hold home(g_home->lock);
@@ -42,21 +45,24 @@ bool asked() {
     return any;
 }
 
+bool asked() { return asked_at(g_hear_crown) || asked_at(g_hear); }
+
 bool hand_over(userland::Keeper& k) {
     using lens::Right;
     memobj::Object* sheet = glass::hang();
     if (!sheet) return false;
-    lens::Lens handles[4];
+    lens::Lens handles[5];
     {
         userland::Hold table(k.handles->lock);
         handles[0] = lend(g_hear, *k.handles, Right::Read | Right::Delegate);
         handles[1] = put(*k.handles, glass::pane(), Right::Read | Right::Write | Right::Delegate);
         handles[2] = put(*k.handles, sheet, Right::Read | Right::Write | Right::Delegate);
         handles[3] = put(*k.handles, glass::senses(), Right::Read | Right::Delegate);
+        handles[4] = lend(g_hear_crown, *k.handles, Right::Read | Right::Delegate);
     }
     for (const lens::Lens& h : handles)
         if (h.is_null()) return false;
-    return input::take_senses(false) && lens::channel::send(*k.handles, k.line, lens::ConstBytes(reinterpret_cast<const u8*>("glass"), 5), handles, 4).ok();
+    return input::take_senses(false) && lens::channel::send(*k.handles, k.line, lens::ConstBytes(reinterpret_cast<const u8*>("glass"), 5), handles, 5).ok();
 }
 
 bool hear_place(const char* text, u32 bytes) {
@@ -107,14 +113,15 @@ userland::Keeper g_keeper{
 }
 
 bool spawn() {
-    if (!glass::present() || !cornea::metrics().backbuffer) {
+    if (!possible()) {
         serial::writeln("[cornea] not started: there is no screen it can draw on");
         return true;
     }
     lens::Table* home = static_cast<lens::Table*>(kheap::alloc_zeroed(sizeof(lens::Table)));
     if (!home) return false;
     new (home) lens::Table();
-    if (!lens::channel::create(*home, &g_ask, &g_hear).ok()) {
+    if (!lens::channel::create(*home, &g_ask, &g_hear).ok() || !lens::channel::create(*home, &g_crown, &g_hear_crown).ok()) {
+        lens::close_all(home->domain);
         kheap::free(home);
         return false;
     }
@@ -127,15 +134,20 @@ bool spawn() {
     return g_keeper.spawn();
 }
 
+bool possible() { return glass::present() && cornea::metrics().backbuffer; }
+
 bool away() { return __atomic_load_n(&g_away, __ATOMIC_ACQUIRE) != 0; }
+void go_away() { __atomic_store_n(&g_away, 1, __ATOMIC_RELEASE); }
 void come_back() { __atomic_store_n(&g_away, 0, __ATOMIC_RELEASE); }
 bool running() { return g_keeper.alive(); }
 u64 news() { return g_keeper.news(); }
 
 lens::Lens give(lens::Table& to) {
     if (!g_home) return lens::Lens();
-    come_back();
+    if (!halo::here()) come_back();
     return lend(g_ask, to, MAY_OPEN);
 }
+
+lens::Lens give_crown(lens::Table& to) { return g_home ? lend(g_crown, to, MAY_OPEN) : lens::Lens(); }
 
 }

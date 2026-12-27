@@ -14,8 +14,14 @@ impl Rights {
     pub const CREATE: Rights = Rights(1 << 4);
     pub const UNLINK: Rights = Rights(1 << 5);
     pub const RENAME: Rights = Rights(1 << 6);
+    /// To keep and forget moments of a whole disk.
+    pub const FREEZE: Rights = Rights(1 << 7);
     pub const DELEGATE: Rights = Rights(1 << 8);
     pub const EXECUTE: Rights = Rights(1 << 9);
+
+    pub const fn without(self, other: Rights) -> Rights {
+        Rights(self.0 & !other.0)
+    }
 
     pub const fn has(self, other: Rights) -> bool {
         self.0 & other.0 == other.0

@@ -7,6 +7,7 @@ pub mod letters;
 pub mod paint;
 pub mod path;
 pub mod shapes;
+pub mod shell;
 pub mod talk;
 pub mod write;
 
