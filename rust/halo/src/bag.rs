@@ -1,8 +1,9 @@
-use crate::mind::{Sort, Thing};
+use crate::mind::{LOUDEST, Net, Sort, Thing};
 use crate::places::{HELPERS, Make, called, sort_of};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use aphelion::channel::Channel;
 use aphelion::comet::Comet;
 use aphelion::file::{File, Folder, Kind};
 use aphelion::pane::Panes;
@@ -43,7 +44,8 @@ fn walk(folder: &Folder, inside: &str, root: &str, group: &str, deep: usize, all
         if root == "apps" && sort != Sort::Program {
             continue;
         }
-        let name = if sort == Sort::Program { called(&e.name) } else { &e.name };
+        let taken = |name: &str| root == "apps" && all.iter().any(|t| t.name == name && t.place.starts_with("apps:"));
+        let name = Some(called(&e.name)).filter(|n| sort == Sort::Program && !taken(n)).unwrap_or(&e.name);
         let about = match (root, group) {
             ("apps", _) => format!("{what} that comes with Aphelion"),
             (_, "") => format!("{what} on the desk"),
@@ -133,6 +135,16 @@ impl Bag<'_> {
         more(self.give(l)).start()
     }
 
+    /// Starts one that talks back: a line to it comes along.
+    pub fn talker(&self, name: &str, more: impl for<'b> FnOnce(Launch<'b>) -> Launch<'b>) -> Result<(Process, Channel)> {
+        let file = self.apps.program(name)?;
+        let mut l = Launch::new(&file, name).home(self.apps);
+        if let Some(d) = self.disk {
+            l = l.work(d).with_the_past();
+        }
+        more(self.give(l)).start_with_line()
+    }
+
     /// Starts a program that somebody chose. It sees its own folder.
     pub fn start(&self, found: &Found, args: &[&str], out: Out, more: impl for<'b> FnOnce(Launch<'b>) -> Launch<'b>) -> Result<Process> {
         let host = found.make.host().map(|h| self.apps.program(h)).transpose()?;
@@ -148,5 +160,31 @@ impl Bag<'_> {
             l = l.through(h);
         }
         more(self.give(l)).start()
+    }
+}
+
+/// Whether Halo hands this word of one of its own programs to the kernel.
+pub fn passes_on(word: &[u8]) -> bool {
+    let starts = [&b"?"[..], b"wake ", b"rest ", b"hold ", b"go ", b"end "];
+    starts.iter().any(|s| word.starts_with(s)) || matches!(word, b"recall" | b"hush" | b"hold" | b"go" | b"off" | b"restart" | [b'=', 0..=LOUDEST])
+}
+
+/// Writes a small file of the Desk's own, whole or not at all.
+pub fn keep(disk: &Folder, path: &str, text: &str) -> Result<()> {
+    let _ = disk.create_folder(".desk");
+    let next = format!("{path}.new");
+    let _ = disk.remove(&next);
+    disk.create(&next)?.append(text.as_bytes())?;
+    disk.rename(&next, path, true)
+}
+
+/// How this computer is connected, asked anew each time.
+pub fn network(comet: Option<&Comet>) -> Net {
+    let Some(comet) = comet else { return Net::NoCard };
+    match comet.state() {
+        Err(_) => Net::Unknown,
+        Ok(s) if !s.card => Net::NoCard,
+        Ok(s) if !s.cable => Net::CableOut,
+        Ok(s) => s.address.map_or(Net::Asking, |([a, b, c, d], _)| Net::Online(alloc::format!("{a}.{b}.{c}.{d}"))),
     }
 }

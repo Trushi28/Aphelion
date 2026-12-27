@@ -52,6 +52,10 @@ impl Area {
         Area::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
     }
 
+    pub fn shifted(self, x: i32, y: i32) -> Area {
+        Area::new(self.x + x, self.y + y, self.w, self.h)
+    }
+
     pub fn holds(self, x: i32, y: i32) -> bool {
         x >= self.x && y >= self.y && x < self.right() && y < self.bottom()
     }

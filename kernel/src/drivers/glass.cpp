@@ -54,6 +54,7 @@ public:
         lock_.lock();
         const u32 width = sheet_ ? width_ : static_cast<u32>(g_info.width), height = sheet_ ? height_ : static_cast<u32>(g_info.height);
         const Facts f{width, height, width * PIXEL, sheet_ && card_ ? KIND_CARD : KIND_PLAIN, shown_, areas_};
+        told_ = true;
         lock_.unlock();
         memcpy(dst.data(), &f, sizeof(f));
         return lens::Result<usize>::success(sizeof(f));
@@ -66,6 +67,10 @@ public:
         memcpy(areas, src.data(), bytes);
         lock_.lock();
         bool on = sheet_ && !__atomic_load_n(&g_panicked, __ATOMIC_ACQUIRE);
+        if (on && !told_) {
+            lock_.unlock();
+            return lens::Result<usize>::success(bytes);
+        }
         u32 n = 0;
         for (u32 i = 0; on && i < bytes / sizeof(Area); ++i) {
             Area a = areas[i];
@@ -76,6 +81,7 @@ public:
         }
         if (on && n && card_) {
             on = screencard::draw(areas, n);
+            forget_old();
         } else if (on) {
             for (u32 i = 0; i < n; ++i)
                 for (u32 y = 0; y < areas[i].height; ++y) put_row(*sheet_, areas[i].x, areas[i].y + y, areas[i].width);
@@ -108,6 +114,7 @@ public:
             width_ = width;
             height_ = height;
             card_ = card;
+            told_ = true;
         } else if (card) {
             screencard::stop();
         }
@@ -120,15 +127,43 @@ public:
         memobj::Object* old = sheet_;
         sheet_ = nullptr;
         if (old && card_) screencard::stop();
+        forget_old();
         lock_.unlock();
         if (old) old->release();
     }
 
+    memobj::Object* follow() {
+        lock_.lock();
+        u32 width = 0, height = 0;
+        memobj::Object* o = sheet_ && card_ && !old_ && told_ && screencard::wants(&width, &height) ? memobj::create(pages(width, height)) : nullptr;
+        if (o && !screencard::swap(*o, width, height)) {
+            memobj::discard(o);
+            o = nullptr;
+        }
+        if (o) {
+            o->retain();
+            old_ = sheet_;
+            sheet_ = o;
+            width_ = width;
+            height_ = height;
+            told_ = false;
+        }
+        lock_.unlock();
+        return o;
+    }
+
 private:
+    void forget_old() {
+        if (old_) old_->release();
+        old_ = nullptr;
+    }
+
     static u32 pages(u32 width, u32 height) { return static_cast<u32>((static_cast<u64>(width) * height * PIXEL + PAGE - 1) / PAGE); }
 
     orbital::Mutex lock_;
     memobj::Object* sheet_ = nullptr;
+    memobj::Object* old_ = nullptr;
+    bool told_ = true;
     u32 width_ = 0;
     u32 height_ = 0;
     bool card_ = false;
@@ -179,6 +214,8 @@ lens::Stream* senses() { return &g_senses; }
 memobj::Object* hang() { return g_pane.hang(true); }
 
 void take_down() { g_pane.take_down(); }
+
+memobj::Object* follow() { return g_pane.follow(); }
 
 void enter_panic() {
     __atomic_store_n(&g_panicked, true, __ATOMIC_RELEASE);

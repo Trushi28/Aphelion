@@ -1885,6 +1885,7 @@ $CC -O1 -s -Wall -D__USE_MINGW_ANSI_STDIO=0 procs.c -o "$OUT/procs.exe"
 $CC -O1 -s -Wall -D__USE_MINGW_ANSI_STDIO=0 join.c -o "$OUT/join.exe"
 $CC -O1 -s -Wall -D__USE_MINGW_ANSI_STDIO=0 typing.c -o "$OUT/typing.exe"
 $CC -O1 -s -Wall -D__USE_MINGW_ANSI_STDIO=0 song.c -o "$OUT/song.exe" -lwinmm
+for game in snake pacman; do $CC -Os -s -Wall -Wextra -D__USE_MINGW_ANSI_STDIO=0 -I../../userland/games $game.c -o "$OUT/$game.exe" -lwinmm; done
 $CC -O1 -s -Wall -D__USE_MINGW_ANSI_STDIO=0 net.c -o "$OUT/net.exe" -lws2_32
 $CC -O2 -Wl,--disable-dynamicbase -Wl,--disable-reloc-section "$OUT/stdio.c" -o "$OUT/stdio-fixed.exe"
 $CC -O2 -s "$OUT/stdio.c" -o "$OUT/stdio-stripped.exe"

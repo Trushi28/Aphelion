@@ -89,6 +89,8 @@ userland::Keeper g_keeper{
     [](userland::Keeper&) {
         while (const u16 key = input::take_media()) press(key);
     },
+    1000,
+    true,
 };
 
 }
@@ -126,6 +128,7 @@ u32 words(char* out, u32 cap) {
 }
 
 bool hush() { return g_keeper.tell("hush", 4); }
+bool tell(const char* text, u32 bytes) { return g_keeper.tell(text, bytes); }
 
 bool set(u8 loudness) {
     const char word[2] = { '=', static_cast<char>(loudness) };

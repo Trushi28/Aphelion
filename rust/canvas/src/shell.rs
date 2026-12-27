@@ -11,9 +11,32 @@ pub enum Role {
     Strip = 1,
     Note = 2,
     Card = 3,
+    /// Opens over the end of the strip.
+    Panel = 4,
 }
 
-const ROLES: [Role; 4] = [Role::Home, Role::Strip, Role::Note, Role::Card];
+const ROLES: [Role; 5] = [Role::Home, Role::Strip, Role::Note, Role::Card, Role::Panel];
+
+pub const SKIES: [&str; 5] = ["Dusk", "Aurora", "Dawn", "Deep", "Quiet"];
+pub const SPEEDS: u8 = 9;
+
+/// How somebody likes the screen and the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Taste {
+    /// In percent; 0 is what suits the screen.
+    pub scale: u16,
+    pub sky: u8,
+    /// Of the pointer, from 1 to `SPEEDS`; the middle is ordinary.
+    pub speed: u8,
+    /// Whether the wheel moves the page instead of the view.
+    pub turned: bool,
+}
+
+impl Default for Taste {
+    fn default() -> Taste {
+        Taste { scale: 0, sky: 0, speed: 5, turned: false }
+    }
+}
 
 /// What the shell may ask for, and nobody else.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +49,7 @@ pub enum Order {
     Space(u8),
     Send { id: u32, space: u8 },
     Overview,
+    Taste(Taste),
 }
 
 pub const IN_FRONT: u8 = 1;
@@ -51,6 +75,7 @@ impl Order {
             Order::Space(n) => Out::new(b'N').byte(n).0,
             Order::Send { id, space } => one(b'M', id).byte(space).0,
             Order::Overview => Out::new(b'O').0,
+            Order::Taste(t) => Out::new(b'Y').bytes(&t.scale.to_le_bytes()).bytes(&[t.sky, t.speed, t.turned as u8]).0,
         }
     }
 
@@ -66,6 +91,14 @@ impl Order {
             b'N' => Order::Space(space(r.byte()?)?),
             b'M' => Order::Send { id: r.word()?, space: space(r.byte()?)? },
             b'O' => Order::Overview,
+            b'Y' => {
+                let scale = u16::from_le_bytes([r.byte()?, r.byte()?]);
+                let (sky, speed, turned) = (r.byte()?, r.byte()?, r.byte()?);
+                if scale != 0 && !(100..=250).contains(&scale) || sky as usize >= SKIES.len() || !(1..=SPEEDS).contains(&speed) || turned > 1 {
+                    return None;
+                }
+                Order::Taste(Taste { scale, sky, speed, turned: turned == 1 })
+            }
             _ => return None,
         };
         r.end(order)
@@ -109,7 +142,7 @@ mod tests {
 
     #[test]
     fn orders_and_news_survive_the_way() {
-        for o in [Order::Role(Role::Card), Order::Bring(7), Order::Close(8), Order::Hide(9), Order::Fill { id: 1, how: 3 }, Order::Space(3), Order::Send { id: 70000, space: 1 }, Order::Overview] {
+        for o in [Order::Role(Role::Card), Order::Bring(7), Order::Close(8), Order::Hide(9), Order::Fill { id: 1, how: 3 }, Order::Space(3), Order::Send { id: 70000, space: 1 }, Order::Overview, Order::Role(Role::Panel), Order::Taste(Taste { scale: 150, sky: 4, speed: 9, turned: true }), Order::Taste(Taste::default())] {
             assert_eq!(Order::read(&o.write()), Some(o));
             assert_eq!(Say::read(&Say::Order(o).write()), Some(Say::Order(o)));
         }
@@ -122,7 +155,7 @@ mod tests {
 
     #[test]
     fn nonsense_is_no_order() {
-        for b in [&b"R\x04"[..], b"R", b"N\x04", b"B\0\0\0", b"B\0\0\0\0\0", b"F\0\0\0\0\x04", b"M\0\0\0\0\x09", b"OO", b""] {
+        for b in [&b"R\x05"[..], b"Y\0\0\x05\x05\0", b"Y\0\0\0\0\0", b"Y\0\0\0\x0A\0", b"Y\0\0\0\x05\x02", b"Y\x01\0\0\x05\0", b"Y\0\0\0\x05", b"R", b"N\x04", b"B\0\0\0", b"B\0\0\0\0\0", b"F\0\0\0\0\x04", b"M\0\0\0\0\x09", b"OO", b""] {
             assert_eq!(Order::read(b), None);
         }
         assert_eq!(News::read(b"w\0\0\0\0\0\0\x09abc"), None);

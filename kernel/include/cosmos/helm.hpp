@@ -1,6 +1,10 @@
 #pragma once
 #include <cosmos/types.hpp>
 
+#ifndef HELM_PROGRAMS
+#define HELM_PROGRAMS "ram:/apps"
+#endif
+
 namespace input { struct Key; }
 #include <cosmos/nebula.hpp>
 #include <cosmos/lens_text.hpp>
@@ -39,7 +43,7 @@ void set_facts(const Facts& f);
 const Facts& facts();
 bool spawn();
 struct Shell;
-Shell* open_shell();
+Shell* open_shell(bool only_one = true);
 Shell* quiet_shell(u32 cols);
 void talk(Shell& sh);
 
@@ -249,9 +253,13 @@ void register_word_commands();
 void register_calc_commands();
 void register_undo_commands();
 void register_tour_commands();
+void register_show_commands();
+void register_disk_commands();
 void register_sys_commands();
+void print_logo(Writer& w);
+void end_of_keys(Shell& sh, Writer& w);
 void print_splash(Writer& w);
-void print_about(Writer& w);
+void print_about(Writer& w, u32 cols);
 
 int run_line(Shell& sh, const char* line);
 
@@ -286,6 +294,7 @@ void moved(Shell& sh, const char* from, const char* to);
 void match_times(Shell& sh, const char* from, const char* to);
 void forget(Shell& sh, const char* realm);
 void sweep(Shell& sh);
+void begin_names(u64 from);
 void release(Shell& sh);
 }
 

@@ -1,9 +1,13 @@
+use crate::form::{Field, Form, Sort};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 pub const MOST_LINKS: usize = 4000;
+const MOST_FIELDS: usize = 1000;
+const MOST_CHOICES: usize = 500;
+const SOON: u32 = 10;
 const MOST_BLOCKS: usize = 20_000;
 const MOST_DEEP: usize = 8;
 const MANY_LINKS: usize = 20;
@@ -15,6 +19,7 @@ pub struct Style {
     pub mono: bool,
     pub soft: bool,
     pub link: Option<u16>,
+    pub field: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +54,10 @@ pub struct Page {
     pub title: String,
     pub blocks: Vec<Block>,
     pub links: Vec<String>,
+    pub forms: Vec<Form>,
+    pub fields: Vec<Field>,
+    /// The address that the page sends everybody on to.
+    pub onward: Option<String>,
 }
 
 const NAMES: [(&str, &str); 46] = [
@@ -133,6 +142,7 @@ struct Reader {
     known: BTreeMap<String, u16>,
     space: bool,
     raised: Option<bool>,
+    form: Option<u16>,
 }
 
 const SILENT: [&str; 11] = ["script", "style", "template", "svg", "math", "iframe", "object", "video", "audio", "select", "textarea"];
@@ -162,6 +172,38 @@ fn shifted(text: &str, up: bool) -> String {
         None if up && (t.chars().count() == 1 || t.contains(|c: char| c.is_ascii_digit())) && !t.starts_with(['[', '*', '†', '‡', '®', '™']) => format!("^{t}"),
         None => text.into(),
     }
+}
+
+/// The text between tags.
+fn bare(inside: &str) -> String {
+    let mut out = String::new();
+    let mut rest = inside;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        out.push(' ');
+        rest = rest[at..].find('>').map_or("", |i| &rest[at + i + 1..]);
+    }
+    out.push_str(rest);
+    plain(&out).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn choices(inside: &str) -> (Vec<(String, String)>, String) {
+    let (mut all, mut chosen) = (Vec::new(), None);
+    let mut rest = inside;
+    while let Some(at) = find_loosely(rest, "<option").filter(|_| all.len() < MOST_CHOICES) {
+        rest = &rest[at + 7..];
+        let (parts, after) = rest.split_once('>').unwrap_or((rest, ""));
+        let tag = Tag { name: String::new(), ends: false, parts };
+        let words = bare(&after[..find_loosely(after, "<option").unwrap_or(after.len())]);
+        let value = tag.part("value").unwrap_or_else(|| words.clone());
+        if tag.part("selected").is_some() {
+            chosen = Some(value.clone());
+        }
+        all.push((words, value));
+        rest = after;
+    }
+    let value = chosen.or_else(|| all.first().map(|c| c.1.clone())).unwrap_or_default();
+    (all, value)
 }
 
 fn empty(kind: Kind) -> Block {
@@ -221,9 +263,53 @@ impl Reader {
         if out.is_empty() {
             return;
         }
+        if let (Some(_), Some(c)) = (style.link, out.chars().next()) {
+            if self.now.runs.last().is_some_and(|r| r.style.link != style.link) {
+                self.keep_apart(c);
+            }
+        }
         match self.now.runs.last_mut().filter(|r| r.style == style) {
             Some(r) => r.text.push_str(&out),
             None => self.now.runs.push(Run { text: out, style }),
+        }
+    }
+
+    /// Two links side by side are two things, even where only the looks of the page kept them apart.
+    fn keep_apart(&mut self, next: char) {
+        let last = self.now.runs.last().filter(|r| r.style.link.is_some() || r.style.field.is_some());
+        if last.and_then(|r| r.text.chars().next_back()).is_some_and(|c| c.is_alphanumeric()) && next.is_alphanumeric() && !self.space {
+            self.now.runs.push(Run { text: " ".into(), style: Style::default() });
+            self.space = true;
+        }
+    }
+
+    fn field(&mut self, sort: Sort, t: &Tag<'_>, value: String, hint: String) {
+        let Some(form) = self.form.filter(|_| self.page.fields.len() < MOST_FIELDS && t.part("disabled").is_none()) else { return };
+        let hint = Some(hint).filter(|h| !h.is_empty()).or_else(|| ["placeholder", "aria-label", "title", "alt"].iter().find_map(|p| t.part(p).filter(|v| !v.trim().is_empty())));
+        let hint = hint.unwrap_or_else(|| if sort == Sort::Button { "Send".into() } else { String::new() });
+        let seen = sort != Sort::Hidden;
+        self.page.fields.push(Field { form, sort, name: t.part("name").unwrap_or_default(), value, hint, on: t.part("checked").is_some() });
+        if seen && self.in_code == 0 {
+            if !self.space && !self.now.runs.is_empty() {
+                self.put(" ");
+            }
+            self.now.runs.push(Run { text: "□".into(), style: Style { field: Some(self.page.fields.len() as u16 - 1), ..Style::default() } });
+            self.space = false;
+            self.put(" ");
+        }
+    }
+
+    fn input(&mut self, t: &Tag<'_>) {
+        let value = t.part("value").unwrap_or_default();
+        let or_on = |v: String| if t.part("value").is_none() { "on".into() } else { v };
+        match t.part("type").unwrap_or_default().to_ascii_lowercase().as_str() {
+            "hidden" => self.field(Sort::Hidden, t, value, String::new()),
+            "submit" | "image" => self.field(Sort::Button, t, value.clone(), value),
+            "checkbox" => self.field(Sort::Tick, t, or_on(value), String::new()),
+            "radio" => self.field(Sort::Pick, t, or_on(value), String::new()),
+            "password" => self.field(Sort::Secret, t, value, String::new()),
+            "button" | "reset" | "file" | "range" | "color" => {}
+            _ => self.field(Sort::Text, t, value, String::new()),
         }
     }
 
@@ -335,6 +421,25 @@ impl Reader {
                 self.enter("a", |s| s.link = link);
             }
             ("b" | "strong" | "dt" | "summary" | "code" | "tt" | "kbd" | "samp" | "i" | "em" | "cite" | "figcaption" | "small" | "a", true) => self.leave(name),
+            ("form", false) => {
+                let posts = t.part("method").is_some_and(|m| m.trim().eq_ignore_ascii_case("post"));
+                self.form = (self.page.forms.len() < MOST_FIELDS).then(|| self.page.forms.len() as u16);
+                if self.form.is_some() {
+                    self.page.forms.push(Form { to: t.part("action").unwrap_or_default().trim().into(), posts });
+                }
+            }
+            ("form", true) => self.form = None,
+            ("input", false) => self.input(t),
+            ("meta", false) if t.part("http-equiv").is_some_and(|e| e.eq_ignore_ascii_case("refresh")) => {
+                let to = t.part("content").and_then(|c| {
+                    let (wait, to) = c.split_once([';', ','])?;
+                    let to = to.trim();
+                    let to = if find_loosely(to, "url") == Some(0) { to[3..].trim_start().strip_prefix('=')?.trim() } else { to };
+                    wait.trim().split('.').next()?.parse::<u32>().ok().filter(|w| *w <= SOON)?;
+                    Some(to.trim_matches(['\'', '"']).to_string()).filter(|to| !to.is_empty())
+                });
+                self.page.onward = self.page.onward.take().or(to);
+            }
             ("img", false) => {
                 if let Some(alt) = t.part("alt").filter(|a| a.trim().len() > 2) {
                     self.enter("img", |s| s.soft = true);
@@ -385,6 +490,15 @@ impl Reader {
         } else {
             alloc::vec![true; all]
         };
+        let searches = |b: &Block| b.runs.iter().filter_map(|r| r.style.field).any(|n| {
+            let f = &self.page.fields[n as usize];
+            f.sort == Sort::Text && !f.name.is_empty() && !self.page.forms[f.form as usize].posts
+        });
+        if !self.page.blocks.iter().zip(&keep).any(|b| *b.1 && searches(b.0)) {
+            if let Some(i) = self.page.blocks.iter().position(searches) {
+                keep[i] = true;
+            }
+        }
         let told = |b: &Block, linked: bool| b.runs.iter().filter(|r| r.style.link.is_some() == linked).map(|r| r.text.trim().len()).sum::<usize>();
         let blocks = &self.page.blocks;
         if blocks.iter().zip(&keep).filter(|b| *b.1 && b.0.kind == Kind::Text).map(|b| told(b.0, false)).filter(|n| *n > 80).sum::<usize>() > MUCH_TO_READ {
@@ -447,7 +561,7 @@ pub fn from_text(name: &str, text: &str) -> Page {
         let clean: String = line.chars().map(|c| if c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()).collect();
         blocks.push(Block { runs: Vec::from([Run { text: if clean.is_empty() { " ".into() } else { clean }, style: Style::default() }]), ..empty(Kind::Code) });
     }
-    Page { title: name.into(), blocks, links: Vec::new() }
+    Page { title: name.into(), blocks, ..Page::default() }
 }
 
 pub fn read(text: &str) -> Page {
@@ -465,6 +579,7 @@ pub fn read(text: &str) -> Page {
         known: BTreeMap::new(),
         space: true,
         raised: None,
+        form: None,
     };
     let mut rest = text;
     while let Some(at) = rest.find('<') {
@@ -506,11 +621,20 @@ pub fn read(text: &str) -> Page {
         rest = body.get(end + 1..).unwrap_or("");
         let cut = whole.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(whole.len());
         let tag = Tag { name: whole[..cut].to_ascii_lowercase(), ends, parts: &whole[cut..] };
-        if !ends && (SILENT.contains(&tag.name.as_str()) || tag.name == "title") {
+        if !ends && (SILENT.contains(&tag.name.as_str()) || tag.name == "title" || tag.name == "button") {
             let close = find_loosely(rest, &format!("</{}", tag.name));
             let (inside, after) = rest.split_at(close.unwrap_or(rest.len()));
             if tag.name == "title" && r.page.title.is_empty() {
                 r.page.title = plain(inside).split_whitespace().collect::<Vec<_>>().join(" ");
+            }
+            match tag.name.as_str() {
+                "select" => {
+                    let (all, value) = choices(inside);
+                    r.field(Sort::Choice(all), &tag, value, String::new());
+                }
+                "textarea" => r.field(Sort::Text, &tag, plain(inside).trim().into(), String::new()),
+                "button" if tag.part("type").is_none_or(|t| t.eq_ignore_ascii_case("submit")) => r.field(Sort::Button, &tag, tag.part("value").unwrap_or_default(), bare(inside)),
+                _ => {}
             }
             rest = after;
             continue;
@@ -563,12 +687,36 @@ mod tests {
     #[test]
     fn odd_pages_are_still_pages() {
         assert_eq!(told(&read("a < b and <3 <> </> <a href='q>\">z")).len(), 1);
-        assert_eq!(told(&read("<a href=x>1<a href=y>2</a>3")), ["Text|<1:0><2:1>3"]);
+        assert_eq!(told(&read("<a href=x>1<a href=y>2</a>3")), ["Text|<1:0> <2:1>3"]);
         assert_eq!(read("<title>only").title, "only");
         assert_eq!(told(&read("x<br>y<table><tr><td>1</td><td>2</td></tr></table>")), ["Text|x", "Text|y", "Text|1  2"]);
         assert!(read("<a href=\"javascript:x()\">n</a>").links.is_empty());
         let p = read("<table><tr><th>head</th><td>cell</td></tr></table>");
         assert_eq!(p.blocks[0].runs.iter().map(|r| (r.text.trim(), r.style.strong)).collect::<Vec<_>>(), [("head", true), ("cell", false)]);
+    }
+
+    #[test]
+    fn links_side_by_side_stay_apart() {
+        assert_eq!(told(&read("<a href=x>News</a><a href=y>Sport</a><span><a href=z><b>TV</b></a></span>")), ["Text|<News:0> <Sport:1> <TV:2>"]);
+        assert_eq!(told(&read("so<sup><a href=x>[1]</a></sup><sup><a href=y>[2]</a></sup> it<a href=z>s</a>")), ["Text|so<[1]:0><[2]:1> it<s:2>"]);
+        assert_eq!(told(&read("<a href=x>one <b>big</b>gest</a>")), ["Text|<one :0><big:0><gest:0>"]);
+    }
+
+    #[test]
+    fn a_search_box_stays_even_when_menus_go() {
+        let long = "word ".repeat(80);
+        let p = read(&format!("<nav><form action=/s><input name=q></form></nav><nav><form action=/s2><input name=q></form></nav><main><p>{long}</main>"));
+        assert_eq!((p.blocks.len(), p.blocks[0].runs[0].style.field), (2, Some(0)));
+        assert_eq!(read("<input name=lost><button>lost</button><p>x").fields.len(), 0);
+        assert_eq!(read("<form><button type=submit aria-label='Find it'><svg></svg></button>").fields[0].hint, "Find it");
+    }
+
+    #[test]
+    fn a_page_can_send_people_on() {
+        let on = |c: &str| read(&format!("<meta http-equiv=Refresh content=\"{c}\">x")).onward;
+        assert_eq!(on("0; URL='https://a.org/?b=1&amp;c'").as_deref(), Some("https://a.org/?b=1&c"));
+        assert_eq!(on("0;/next").as_deref(), Some("/next"));
+        assert_eq!((on("300; url=/later"), on("5"), on("0;url=")), (None, None, None));
     }
 
     #[test]
@@ -591,7 +739,7 @@ mod tests {
 
     #[test]
     fn random_pages_never_break_it() {
-        let words = ["<", ">", "</", "<p", "<a href=", "\"", "'", "<li>", "<ul>", "</ul>", "<pre>", "</pre>", "&", "&#", ";", "x41", "é", "₹", "<!--", "-->", "<title>", "<script>", "</script", " ", "\n", "=", "/", "<h2>", "<br/>", "<main>", "</main>", "<nav>", "</nav>", "id", "<td>", "</td>", "<sup>", "</sup>", "<sub>", "12", "<blockquote>", "\u{0}"];
+        let words = ["<", ">", "</", "<p", "<a href=", "\"", "'", "<li>", "<ul>", "</ul>", "<pre>", "</pre>", "&", "&#", ";", "x41", "é", "₹", "<!--", "-->", "<title>", "<script>", "</script", " ", "\n", "=", "/", "<h2>", "<br/>", "<main>", "</main>", "<nav>", "</nav>", "id", "<td>", "</td>", "<sup>", "</sup>", "<sub>", "12", "<blockquote>", "\u{0}", "<form action=", "<form>", "</form>", "<input name=q>", "<input type=radio", "<select name=s>", "<option value=", "<option>", "</select>", "<button>", "</button", "<textarea>", "<meta http-equiv=refresh content=", "0;url"];
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut next = |n: usize| {
             state ^= state << 13;
@@ -602,7 +750,9 @@ mod tests {
         for _ in 0..30_000 {
             let text: String = (0..1 + next(40)).map(|_| words[next(words.len())]).collect();
             let p = read(&text);
-            assert!(p.blocks.iter().flat_map(|b| &b.runs).all(|r| !r.text.is_empty() && r.style.link.is_none_or(|n| (n as usize) < p.links.len())), "{text}");
+            assert!(p.blocks.iter().flat_map(|b| &b.runs).all(|r| !r.text.is_empty() && r.style.link.is_none_or(|n| (n as usize) < p.links.len()) && r.style.field.is_none_or(|n| (n as usize) < p.fields.len())), "{text}");
+            assert!(p.fields.iter().all(|f| (f.form as usize) < p.forms.len()), "{text}");
+            (0..p.forms.len() as u16).for_each(|f| assert!(p.send(f, None).is_some()));
             letters(text.as_bytes());
         }
     }

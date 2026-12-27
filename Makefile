@@ -18,7 +18,8 @@ sound_if    = $(if $(wildcard $(1)),$(filter $(2),$(QEMU_SOUNDS)))
 AUDIO ?= $(firstword $(call sound_if,$(SOUND_HOME)/pipewire-0,pipewire) $(call sound_if,$(SOUND_HOME)/pulse/native,pa) $(call sound_if,/dev/snd/controlC*,alsa) $(filter coreaudio,$(QEMU_SOUNDS)) none)
 MIC ?= 0
 QEMU_AUDIO ?= -audiodev $(AUDIO),id=sound -device ich9-intel-hda -device $(if $(filter 1,$(MIC)),hda-duplex,hda-output),audiodev=sound
-QEMU_ROOM ?= -m 512M $(QEMU_FAST) -device qemu-xhci -device usb-tablet $(QEMU_AUDIO)
+QEMU_SCREEN ?= $(if $(findstring "virtio-vga",$(shell qemu-system-x86_64 -device help 2>/dev/null)),-vga none -device virtio-vga)
+QEMU_ROOM ?= -m 512M $(QEMU_FAST) $(QEMU_SCREEN) -device qemu-xhci -device usb-tablet $(QEMU_AUDIO)
 OVMF      ?= $(firstword $(wildcard /usr/share/edk2/x64/OVMF.4m.fd /usr/share/edk2/x64/OVMF.fd /usr/share/edk2/ovmf/OVMF.fd /usr/share/OVMF/OVMF.fd /usr/share/ovmf/OVMF.fd /usr/share/edk2-ovmf/x64/OVMF.fd /usr/share/qemu/OVMF.fd))
 
 LIMINE_REPO   := https://github.com/limine-bootloader/limine.git
@@ -164,10 +165,26 @@ $(USER_DIR)/libdesk.a: $(DESK_PARTS)
 	@sh tools/baseline.sh $(DESK_PARTS)
 	@rm -f $@
 	ar rcs $@ $(DESK_PARTS)
-$(RUST_OUT)/moons: $(RUST_SOURCES) $(USER_DIR)/libdesk.a
+HELM_CORE := $(addprefix $(KDIR)/src/fs/,nebula.cpp realm_ram.cpp lens.cpp lens_ops.cpp lens_stream.cpp lens_text.cpp) $(addprefix $(KDIR)/src/shell/,helm.cpp helm_core.cpp helm_builtin.cpp helm_fs.cpp helm_text.cpp helm_rows.cpp helm_value.cpp helm_words.cpp helm_undo.cpp helm_calc.cpp helm_tour.cpp helm_show.cpp) userland/desk/far.cpp userland/helm/helm_ground.cpp userland/helm/helm_around.cpp
+HELM_PARTS := $(patsubst %.cpp,$(USER_DIR)/helm/%.o,$(notdir $(HELM_CORE)))
+vpath %.cpp $(sort $(dir $(HELM_CORE)))
+$(HELM_PARTS): $(USER_DIR)/helm/%.o: %.cpp $(wildcard $(KDIR)/include/cosmos/*.hpp) $(wildcard userland/include/*.hpp) $(wildcard userland/desk/*.hpp) $(wildcard userland/helm/*.hpp)
+	@mkdir -p $(dir $@)
+	$(USER_CXX) $(filter-out -nostdlib -static -no-pie -Wl%,$(USER_FLAGS)) $(USER_TABLES) -DHELM_PROGRAMS='"apps:/"' -c $< -o $@
+$(USER_DIR)/libhelm.a: $(HELM_PARTS)
+	@sh tools/baseline.sh $(HELM_PARTS)
+	@rm -f $@
+	ar rcs $@ $(HELM_PARTS)
+$(USER_DIR)/libgames.a: userland/games/games.cpp userland/games/snake.h userland/games/pacman.h
+	@mkdir -p $(dir $@)
+	$(USER_CXX) $(filter-out -nostdlib -static -no-pie -Wl%,$(USER_FLAGS)) $(USER_TABLES) -c $< -o $(USER_DIR)/games.o
+	@sh tools/baseline.sh $(USER_DIR)/games.o
+	@rm -f $@
+	ar rcs $@ $(USER_DIR)/games.o
+$(RUST_OUT)/moons: $(RUST_SOURCES) $(USER_DIR)/libdesk.a $(USER_DIR)/libhelm.a $(USER_DIR)/libgames.a
 	cd rust && RUSTFLAGS="-C relocation-model=static" CARGO_TARGET_DIR=$(abspath $(BUILD)/rust) $(CARGO) build --offline --locked --release --target $(RUST_TARGET)
 	@touch $@
-RUST_APX := $(addprefix $(USER_DIR)/,moons.apx chorus.apx cornea.apx halo.apx scroll.apx visit.apx sextant.apx hear.apx record.apx comet.apx bring.apx knock.apx offer.apx desk.apx)
+RUST_APX := $(addprefix $(USER_DIR)/,moons.apx chorus.apx cornea.apx halo.apx scroll.apx visit.apx music.apx settings.apx helm.apx snake.apx pacman.apx sextant.apx hear.apx record.apx comet.apx bring.apx knock.apx offer.apx desk.apx)
 $(RUST_APX): $(USER_DIR)/%.apx: $(RUST_OUT)/moons $(APXPACK)
 	@mkdir -p $(dir $@)
 	$(APXPACK) $(RUST_OUT)/$* $@
@@ -177,7 +194,7 @@ $(BUILD)/rust/%.apx: $(RUST_OUT)/moons $(APXPACK)
 .PHONY: rust test-rust
 rust: $(RUST_APX) $(BUILD)/rust/tour.apx $(BUILD)/rust/helper.apx $(BUILD)/rust/heckler.apx $(BUILD)/rust/pest.apx $(BUILD)/rust/swatch.apx $(BUILD)/rust/moth.apx
 test-rust:
-	cd rust && CARGO_TARGET_DIR=$(abspath $(BUILD)/rust-test) $(CARGO) test --offline --locked --lib --workspace --exclude desk --exclude fetch --exclude halo
+	cd rust && CARGO_TARGET_DIR=$(abspath $(BUILD)/rust-test) $(CARGO) test --offline --locked --lib --workspace --exclude desk --exclude fetch --exclude games --exclude halo --exclude helm
 	cd rust && CARGO_TARGET_DIR=$(abspath $(BUILD)/rust-test) $(CARGO) test --offline --locked --lib -p halo
 	cd rust && CARGO_TARGET_DIR=$(abspath $(BUILD)/rust-test) $(CARGO) test --offline --locked --lib -p desk --features aphelion/hosted
 
@@ -328,17 +345,17 @@ usb-image: iso
 
 run-usb:
 	$(MAKE) PROFILE=usb usb-image
-	qemu-system-x86_64 -M q35 -cpu max -m 512M $(QEMU_FAST) -smp 2 $(DRIVE_USB) -device usb-tablet,bus=xhci.0 $(QEMU_AUDIO) $(QEMU_TAIL)
+	qemu-system-x86_64 -M q35 -cpu max -m 512M $(QEMU_FAST) $(QEMU_SCREEN) -smp 2 $(DRIVE_USB) -device usb-tablet,bus=xhci.0 $(QEMU_AUDIO) $(QEMU_TAIL)
 
 run-uefi-usb:
 	$(MAKE) PROFILE=usb usb-image
 	@test -n "$(OVMF)" || { echo "OVMF firmware not found; pass OVMF=/path/to/OVMF.fd"; exit 1; }
-	qemu-system-x86_64 -M q35 -cpu max -m 512M $(QEMU_FAST) -smp 2 -bios $(OVMF) $(DRIVE_USB) -device usb-tablet,bus=xhci.0 $(QEMU_AUDIO) $(QEMU_TAIL)
+	qemu-system-x86_64 -M q35 -cpu max -m 512M $(QEMU_FAST) $(QEMU_SCREEN) -smp 2 -bios $(OVMF) $(DRIVE_USB) -device usb-tablet,bus=xhci.0 $(QEMU_AUDIO) $(QEMU_TAIL)
 
 run-nodisk: iso
 	qemu-system-x86_64 -M q35 -cpu max $(QEMU_ROOM) -cdrom $(ISO) -serial stdio $(QEMU_EXIT)
 
-TEST_UNITS := stellar mm sched console input hda hid touch usb usbstor usbtree ttyline lens-types lens nebula helm desk deskfar acpi userland pe pehost apxpack elf elfhost macho machhost names
+TEST_UNITS := stellar mm sched console input hda hid touch usb usbstor usbtree ttyline lens-types lens nebula helm desk deskfar games acpi userland pe pehost apxpack elf elfhost macho machhost names
 
 unit_inc_stellar  := -I$(KDIR)/include
 unit_src_stellar  := $(KDIR)/src/fs/stellar.cpp tools/stellar_host_test.cpp
@@ -396,9 +413,11 @@ unit_src_nebula   := $(FS_CORE_SRC) $(KDIR)/src/fs/nebula_selftest.cpp tools/neb
 unit_inc_lens     := -I$(KDIR)/include
 unit_src_lens     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_epoch.cpp $(KDIR)/src/fs/lens_batch.cpp $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/fs/lens_channel.cpp $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/fs/realm_sys.cpp tools/lens_host_test.cpp
 unit_inc_helm     := -I$(KDIR)/include
-unit_src_helm     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/shell/helm_core.cpp $(KDIR)/src/shell/helm_builtin.cpp $(KDIR)/src/shell/helm_fs.cpp $(KDIR)/src/shell/helm_text.cpp $(KDIR)/src/shell/helm_rows.cpp $(KDIR)/src/shell/helm_value.cpp $(KDIR)/src/shell/helm_words.cpp $(KDIR)/src/shell/helm_undo.cpp $(KDIR)/src/shell/helm_calc.cpp $(KDIR)/src/shell/helm_tour.cpp $(KDIR)/src/fs/lens_stream.cpp tools/helm_host_test.cpp
+unit_src_helm     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/shell/helm_core.cpp $(KDIR)/src/shell/helm_builtin.cpp $(KDIR)/src/shell/helm_fs.cpp $(KDIR)/src/shell/helm_disk.cpp $(KDIR)/src/shell/helm_text.cpp $(KDIR)/src/shell/helm_rows.cpp $(KDIR)/src/shell/helm_value.cpp $(KDIR)/src/shell/helm_words.cpp $(KDIR)/src/shell/helm_undo.cpp $(KDIR)/src/shell/helm_calc.cpp $(KDIR)/src/shell/helm_tour.cpp $(KDIR)/src/fs/lens_stream.cpp tools/helm_host_test.cpp
 unit_inc_desk     := -I$(KDIR)/include
-unit_src_desk     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/shell/helm_core.cpp $(KDIR)/src/shell/helm_builtin.cpp $(KDIR)/src/shell/helm_fs.cpp $(KDIR)/src/shell/helm_text.cpp $(KDIR)/src/shell/helm_rows.cpp $(KDIR)/src/shell/helm_value.cpp $(KDIR)/src/shell/helm_words.cpp $(KDIR)/src/shell/helm_undo.cpp $(KDIR)/src/shell/helm_calc.cpp $(KDIR)/src/shell/helm_tour.cpp $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/console/cornea_font.cpp userland/desk/desk_sky.cpp userland/desk/desk_deeds.cpp userland/desk/desk_mind.cpp userland/desk/desk_page.cpp userland/desk/desk_face.cpp userland/desk/desk.cpp $(KDIR)/src/userland/moon_table.cpp $(KDIR)/src/userland/chorus_table.cpp $(KDIR)/src/userland/comet_table.cpp tools/desk_host_test.cpp
+unit_src_desk     := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_text.cpp $(KDIR)/src/shell/helm_core.cpp $(KDIR)/src/shell/helm_builtin.cpp $(KDIR)/src/shell/helm_fs.cpp $(KDIR)/src/shell/helm_disk.cpp $(KDIR)/src/shell/helm_text.cpp $(KDIR)/src/shell/helm_rows.cpp $(KDIR)/src/shell/helm_value.cpp $(KDIR)/src/shell/helm_words.cpp $(KDIR)/src/shell/helm_undo.cpp $(KDIR)/src/shell/helm_calc.cpp $(KDIR)/src/shell/helm_tour.cpp $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/console/cornea_font.cpp userland/desk/desk_sky.cpp userland/desk/desk_deeds.cpp userland/desk/desk_mind.cpp userland/desk/desk_page.cpp userland/desk/desk_face.cpp userland/desk/desk.cpp $(KDIR)/src/userland/moon_table.cpp $(KDIR)/src/userland/chorus_table.cpp $(KDIR)/src/userland/comet_table.cpp tools/desk_host_test.cpp
+unit_inc_games    :=
+unit_src_games    := tools/games_host_test.cpp
 unit_inc_deskfar  := -DFAR_HOST -I$(KDIR)/include -Iuserland/include
 unit_src_deskfar  := $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_epoch.cpp $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/console/cornea_font.cpp tools/far_host.cpp
 unit_far_deskfar  := $(DESK_CORE) tools/desk_host_test.cpp
@@ -603,6 +622,11 @@ test-desk:
 	@mkdir -p $(BUILD)
 	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize=alignment $(unit_inc_desk) $(unit_src_desk) -o $(BUILD)/desk_host_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/desk_host_test
+
+test-games:
+	@mkdir -p $(BUILD)
+	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined $(unit_src_games) -o $(BUILD)/games_host_test
+	$(BUILD)/games_host_test
 
 test-deskfar:
 	@mkdir -p $(BUILD)

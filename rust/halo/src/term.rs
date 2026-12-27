@@ -132,6 +132,32 @@ impl Term {
         }
     }
 
+    /// Gives the screen another size. Rows that no longer fit go into the past.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let (cols, rows) = (cols.max(2), rows.max(2));
+        if self.other.is_some() || (cols, rows) == (self.cols, self.rows) {
+            return;
+        }
+        let gone = (self.y + 1).saturating_sub(rows);
+        let mut grid = vec![PLAIN.cell(' '); cols * rows];
+        for y in 0..self.rows {
+            let row = &self.grid[y * self.cols..(y + 1) * self.cols];
+            if y < gone {
+                self.past.push_back(row.to_vec());
+            } else if y - gone < rows {
+                let n = cols.min(self.cols);
+                grid[(y - gone) * cols..(y - gone) * cols + n].copy_from_slice(&row[..n]);
+            }
+        }
+        while self.past.len() > KEPT {
+            self.past.pop_front();
+        }
+        (self.grid, self.cols, self.rows) = (grid, cols, rows);
+        (self.x, self.y, self.wrap) = (self.x.min(cols - 1), self.y - gone, false);
+        (self.top, self.end, self.kept) = (0, rows, (0, 0, PLAIN));
+        self.changed = vec![true; rows];
+    }
+
     pub fn past(&self) -> usize {
         self.past.len()
     }
@@ -543,6 +569,45 @@ pub fn key_bytes(sym: u16, letter: Option<char>, (shift, alt, ctrl): (bool, bool
     out
 }
 
+/// Takes one key off the front as letter, sign and held keys, or `None` when the rest of it has not come yet.
+pub fn key_of(b: &mut Vec<u8>) -> Option<(u32, u16, u8)> {
+    const CTRL: u8 = 2;
+    let (k, n) = match *b.first()? {
+        b'\r' | b'\n' => ((0, 1, 0), 1),
+        0x7F | 8 => ((0, 2, 0), 1),
+        b'\t' => ((0, 3, 0), 1),
+        c @ 1..=26 => (((c - 1 + b'a') as u32, 0, CTRL), 1),
+        0x1B if b.len() == 1 => ((0, 4, 0), 1),
+        0x1B if matches!(b[1], b'[' | b'O') => {
+            let end = b[2..].iter().position(|c| (0x40..=0x7E).contains(c))? + 2;
+            let held = if b[2..end].ends_with(b";5") { CTRL } else { 0 };
+            let sym = match (b[end], b[2]) {
+                (b'A', _) => 5,
+                (b'B', _) => 6,
+                (b'C', _) => 8,
+                (b'D', _) => 7,
+                (b'H', _) => 9,
+                (b'F', _) => 10,
+                (b'~', b'5') => 11,
+                (b'~', b'6') => 12,
+                (b'~', b'2') => 13,
+                (b'~', b'3') => 14,
+                _ => 0,
+            };
+            ((0, sym, held), end + 1)
+        }
+        0x1B => ((0, 4, 0), 1),
+        c if c < 0x20 => ((0, 0, 0), 1),
+        lead => {
+            let long = match lead { 0xF0.. => 4, 0xE0.. => 3, 0xC0.. => 2, _ => 1 };
+            let c = core::str::from_utf8(b.get(..long)?).ok().and_then(|s| s.chars().next());
+            ((c.map_or(0, |c| c as u32), 0, 0), long)
+        }
+    };
+    b.drain(..n);
+    Some(k)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +669,24 @@ mod tests {
     }
 
     #[test]
+    fn another_size_keeps_what_was_written() {
+        let mut t = Term::new(20, 5);
+        for i in 0..5 {
+            t.write(format!("{}row {i}", if i == 0 { "" } else { "\r\n" }).as_bytes());
+        }
+        t.resize(30, 3);
+        assert_eq!((t.text().trim_end(), t.past(), t.x, t.y), ("row 2\nrow 3\nrow 4", 2, 5, 2));
+        assert_eq!(t.row(0, 2)[..5].iter().map(|c| c.c).collect::<String>(), "row 0");
+        t.resize(4, 6);
+        assert_eq!((t.text().trim_end(), t.x, t.y), ("row\nrow\nrow", 3, 2));
+        t.write(b"\x1b[?1049h");
+        t.resize(80, 24);
+        assert_eq!((t.cols, t.rows), (4, 6));
+        t.write(b"\x1b[?1049l\x1b[6;1Hend\r\n");
+        assert_eq!(t.past(), 3);
+    }
+
+    #[test]
     fn random_bytes_never_break_it() {
         let mut state = 0x1234_5678_9ABC_DEF1u64;
         let mut next = |n: u64| {
@@ -620,6 +703,9 @@ mod tests {
                 t.write(&[b]);
                 assert!(t.x < t.cols && t.y < t.rows && t.top < t.end && t.end <= t.rows && t.past() <= KEPT);
                 t.reply.clear();
+                if next(5000) == 0 {
+                    t.resize(2 + next(100) as usize, 2 + next(50) as usize);
+                }
             }
         }
     }

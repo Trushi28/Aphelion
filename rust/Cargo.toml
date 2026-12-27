@@ -1,5 +1,5 @@
 [workspace]
-members = ["aphelion", "canvas", "chorus", "comet", "cornea", "desk", "fetch", "halo", "moons", "picture", "samples", "seal", "sextant"]
+members = ["aphelion", "canvas", "chorus", "comet", "cornea", "desk", "fetch", "games", "halo", "helm", "moons", "picture", "samples", "seal", "sextant"]
 resolver = "2"
 exclude = ["vendor"]
 

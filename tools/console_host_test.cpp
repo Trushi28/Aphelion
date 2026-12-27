@@ -1,4 +1,5 @@
 #define CORNEA_HOST_TEST 1
+#include <cosmos/whole_text.hpp>
 #include <cosmos/types.hpp>
 #include <cosmos/helm_view.hpp>
 #include "../kernel/src/console/cornea_font.cpp"
@@ -151,6 +152,36 @@ static term::Cell g_grid[40 * 12];
 static term::Terminal g_t;
 
 static term::Palette test_palette() { return cornea::theme(); }
+
+static void whole_text_tests() {
+    static const char* const PARTS[] = {"a", "Desk ", "\r\n", "\xC3\xA9", "\xE2\x82\xB9", "\xF0\x9F\x98\x80", "\x1b[5;49H", "\x1b[0;1;38;2;255;179;71m", "\x1b[?25l", "\x1b" "7", "\x1b(B", "\x1b]0;a name\x07", "\x1b]2;another\x1b\\", "\x1b[2J"};
+    unsigned seed = 5;
+    bool good = true, any = false;
+    for (int round = 0; round < 400; ++round) {
+        char s[1024];
+        u32 ends[64] = {}, count = 1, n = 0;
+        for (int k = 0; k < 40; ++k) {
+            seed = seed * 1103515245u + 12345u;
+            for (const char* p = PARTS[(seed >> 16) % (sizeof(PARTS) / sizeof(PARTS[0]))]; *p; ++p) s[n++] = *p;
+            ends[count++] = n;
+        }
+        u32 at = 0;
+        for (u32 cut = 0; cut <= n; ++cut) {
+            while (at + 1 < count && ends[at + 1] <= cut) ++at;
+            const u32 left = cut - whole_text::cut_off(s, cut);
+            bool letter = false;
+            for (u32 e = ends[at]; e < cut && !letter; ++e) letter = left == e + 1 && static_cast<u8>(s[ends[at]]) < 0x80 && s[ends[at]] != 0x1B;
+            good = good && (left == ends[at] || letter);
+            any = any || left != cut;
+        }
+    }
+    expect(good && any, "text that ends anywhere is cut between letters and sequences only");
+    expect(whole_text::cut_off("\x1b[", 2) == 2 && whole_text::cut_off("x\x1b", 2) == 1 && whole_text::cut_off("\x1b[m", 3) == 0 && whole_text::cut_off("", 0) == 0, "the smallest cases");
+    char longest[200];
+    for (u32 i = 0; i < 200; ++i) longest[i] = i ? '1' : 0x1B;
+    longest[1] = '[';
+    expect(whole_text::cut_off(longest, whole_text::LONGEST) == whole_text::LONGEST && whole_text::cut_off(longest, 200) == 0, "a sequence that never ends is not kept for ever");
+}
 
 static void fresh(u32 cols = 20, u32 rows = 6) {
     g_t.init(g_grid, cols, rows, test_palette());
@@ -853,6 +884,7 @@ int main() {
         return 2;
     }
     utf8_tests();
+    whole_text_tests();
     font_tests();
     term_tests();
     render_tests();

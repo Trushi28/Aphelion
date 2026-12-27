@@ -1,5 +1,6 @@
 #include <cosmos/screencard.hpp>
 #include <cosmos/apic.hpp>
+#include <cosmos/clock.hpp>
 #include <cosmos/dma.hpp>
 #include <cosmos/idt.hpp>
 #include <cosmos/orbital.hpp>
@@ -25,11 +26,14 @@ constexpr u32 LEAST_WIDTH = 800;
 constexpr u32 LEAST_HEIGHT = 600;
 constexpr u32 PATIENCE_MS = 2000;
 constexpr u32 LOOK_MS = 10;
-constexpr u32 PICTURE = 1;
+constexpr u32 FIRST_PICTURE = 1;
+constexpr u32 EITHER_PICTURE = 3;
+constexpr u32 DISPLAY_CHANGED = 1;
+constexpr u32 CALM_MS = 250;
 constexpr u32 COLOURS_BGRX = 2;
 constexpr u32 PANIC_SPINS = 1000000;
 
-enum Ask : u32 { DISPLAYS = 0x100, CREATE = 0x101, SCANOUT = 0x103, FLUSH = 0x104, TRANSFER = 0x105, ATTACH = 0x106 };
+enum Ask : u32 { DISPLAYS = 0x100, CREATE = 0x101, FORGET = 0x102, SCANOUT = 0x103, FLUSH = 0x104, TRANSFER = 0x105, ATTACH = 0x106 };
 enum Answer : u32 { FINE = 0x1100, DISPLAYS_ARE = 0x1101 };
 
 struct PACKED Head { u32 kind, flags; u64 fence; u32 context, ring; };
@@ -41,6 +45,7 @@ struct PACKED Scanout { Head head; Rect rect; u32 display, picture; };
 struct PACKED Flush { Head head; Rect rect; u32 picture, zero; };
 struct PACKED Transfer { Head head; Rect rect; u64 offset; u32 picture, zero; };
 struct PACKED Attach { Head head; u32 picture, runs; };
+struct PACKED Forget { Head head; u32 picture, zero; };
 struct PACKED Run { u64 address; u32 bytes, zero; };
 static_assert(sizeof(Head) == 24 && sizeof(Transfer) == 56 && sizeof(Transfer) <= REQUEST_BYTES);
 static_assert(sizeof(Displays) == 408 && sizeof(Displays) <= SLOT_BYTES - REQUEST_BYTES);
@@ -58,6 +63,9 @@ bool g_messages = false;
 bool g_awake = false;
 bool g_lit = false;
 bool g_panicked = false;
+u32 g_picture = FIRST_PICTURE;
+u32 g_old_picture = 0;
+u64 g_changed_at = 0;
 u32 g_width = 0;
 u32 g_height = 0;
 u16 g_most = 0;
@@ -156,6 +164,19 @@ bool fits(u32 width, u32 height) {
            static_cast<u64>(width) * height * PIXEL <= static_cast<u64>(memobj::MAX_PAGES) * PAGE;
 }
 
+bool measure(u32* width, u32* height) {
+    if (!ask(head(DISPLAYS)) || !finish(DISPLAYS_ARE)) return false;
+    Displays d;
+    memcpy(&d, slot(0) + REQUEST_BYTES, sizeof(d));
+    const Rect& r = d.one[0].rect;
+    if (!d.one[0].on || !fits(r.width, r.height)) return true;
+    *width = r.width;
+    *height = r.height;
+    return true;
+}
+
+volatile u32* events() { return reinterpret_cast<volatile u32*>(g_parts.facts); }
+
 u32 runs_of(const memobj::Object& sheet, Run* out) {
     u32 n = 0;
     u64 end = 0;
@@ -209,13 +230,27 @@ bool start(u32* width, u32* height) {
     g_parts.common->device_status = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK;
     g_awake = true;
     g_lit = false;
-    if (!ask(head(DISPLAYS)) || !finish(DISPLAYS_ARE)) return false;
-    Displays d;
-    memcpy(&d, slot(0) + REQUEST_BYTES, sizeof(d));
-    if (d.one[0].on && fits(d.one[0].rect.width, d.one[0].rect.height)) {
-        *width = d.one[0].rect.width;
-        *height = d.one[0].rect.height;
+    g_picture = FIRST_PICTURE;
+    g_old_picture = 0;
+    g_changed_at = 0;
+    events()[1] = DISPLAY_CHANGED;
+    return measure(width, height);
+}
+
+bool wants(u32* width, u32* height) {
+    if (!g_awake || panicked() || g_old_picture) return false;
+    const u64 now = clock::uptime_ms();
+    if (events()[0] & DISPLAY_CHANGED) {
+        events()[1] = DISPLAY_CHANGED;
+        g_changed_at = now ? now : 1;
+        return false;
     }
+    if (!g_changed_at || now - g_changed_at < CALM_MS) return false;
+    g_changed_at = 0;
+    u32 w = g_width, h = g_height;
+    if (!measure(&w, &h) || (w == g_width && h == g_height)) return false;
+    *width = w;
+    *height = h;
     return true;
 }
 
@@ -226,14 +261,23 @@ bool hold(const memobj::Object& sheet, u32 width, u32 height) {
     const u32 bytes = static_cast<u32>(sizeof(Attach) + runs * sizeof(Run));
     dma::Buffer list = dma::alloc(bytes);
     if (!list.ok()) return give_up("out of memory");
-    const Attach attach{ head(ATTACH), PICTURE, runs };
+    const Attach attach{ head(ATTACH), g_picture, runs };
     memcpy(list.virt, &attach, sizeof(attach));
     (void)runs_of(sheet, reinterpret_cast<Run*>(static_cast<u8*>(list.virt) + sizeof(attach)));
-    const bool ok = ask(Create{ head(CREATE), PICTURE, COLOURS_BGRX, width, height }) && finish() && offer(list.phys, bytes) && finish();
+    const bool ok = ask(Create{ head(CREATE), g_picture, COLOURS_BGRX, width, height }) && finish() && offer(list.phys, bytes) && finish();
     if (!panicked()) dma::release(list);
     g_width = width;
     g_height = height;
     return ok;
+}
+
+bool swap(const memobj::Object& sheet, u32 width, u32 height) {
+    if (!g_awake || g_old_picture) return false;
+    if (g_lit) g_old_picture = g_picture;
+    g_picture ^= g_lit ? EITHER_PICTURE : 0;
+    if (!g_lit && !(ask(Forget{ head(FORGET), g_picture, 0 }) && finish())) return false;
+    g_lit = false;
+    return hold(sheet, width, height);
 }
 
 bool draw(const glass::Area* areas, u32 count) {
@@ -246,11 +290,13 @@ bool draw(const glass::Area* areas, u32 count) {
     }
     const auto rect = [](const glass::Area& a) { return Rect{ a.x, a.y, a.width, a.height }; };
     for (u32 i = 0; i < count; ++i)
-        if (!ask(Transfer{ head(TRANSFER), rect(areas[i]), (static_cast<u64>(areas[i].y) * g_width + areas[i].x) * PIXEL, PICTURE, 0 })) return false;
-    if (first && !ask(Scanout{ head(SCANOUT), rect(whole), 0, PICTURE })) return false;
+        if (!ask(Transfer{ head(TRANSFER), rect(areas[i]), (static_cast<u64>(areas[i].y) * g_width + areas[i].x) * PIXEL, g_picture, 0 })) return false;
+    if (first && !ask(Scanout{ head(SCANOUT), rect(whole), 0, g_picture })) return false;
     for (u32 i = 0; i < count; ++i)
-        if (!ask(Flush{ head(FLUSH), rect(areas[i]), PICTURE, 0 })) return false;
+        if (!ask(Flush{ head(FLUSH), rect(areas[i]), g_picture, 0 })) return false;
     g_lit = true;
+    if (g_old_picture && !(finish() && ask(Forget{ head(FORGET), g_old_picture, 0 }))) return false;
+    g_old_picture = 0;
     return finish();
 }
 

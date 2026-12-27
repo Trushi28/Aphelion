@@ -1,0 +1,12 @@
+[package]
+name = "helm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "The shell where you type and the answers stay, in a window or on a terminal"
+
+[dependencies]
+aphelion = { path = "../aphelion" }
+halo = { path = "../halo" }

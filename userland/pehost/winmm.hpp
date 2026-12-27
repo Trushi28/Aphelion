@@ -278,7 +278,7 @@ inline const char* program_name() {
     return name;
 }
 
-inline Device* begin(const Shape& shape, bool brief) {
+inline Device* begin(const Shape& shape, bool brief, const char* name) {
     sync::Guard guard(g_winmm.lock);
     for (Device& d : g_winmm.devices) {
         if (d.used) continue;
@@ -288,7 +288,7 @@ inline Device* begin(const Shape& shape, bool brief) {
         d.ear = {};
         d.brief = brief;
         d.owned = nullptr;
-        d.voice.begin(g_runtime->sound, shape, program_name(), now());
+        d.voice.begin(g_runtime->sound, shape, name, now());
         if (!d.voice.live) return nullptr;
         d.voice.set_loudness(loudness_of(g_winmm.volume));
         __atomic_store_n(&d.used, true, __ATOMIC_RELEASE);
@@ -360,8 +360,12 @@ struct Piece {
 };
 
 inline bool play(const Shape& shape, const Piece (&pieces)[2], u8* owned, bool wait) {
+    constexpr u64 SHORT_MS = 2000;
     silence_player();
-    Device* d = begin(shape, true);
+    u64 bytes = 0;
+    for (const Piece& p : pieces) bytes += static_cast<u64>(p.bytes) * p.loops;
+    const bool is_short = bytes / shape.frame() * 1000 / shape.rate < SHORT_MS;
+    Device* d = begin(shape, true, is_short ? "" : program_name());
     if (!d) {
         if (owned) g_world.heap.free(owned);
         return false;
@@ -514,7 +518,7 @@ PEHOST_WINAPI inline u32 waveOutOpen(u64* out, u32 device, const u8* format, u64
     if (!shape_of(format, half(format) == EXTENDED ? 18u + half(format + 16) : 16u, &shape)) return BADFORMAT;
     if (flags & OPEN_QUERY) return NOERROR;
     if (!out) return INVALPARAM;
-    Device* d = begin(shape, false);
+    Device* d = begin(shape, false, program_name());
     if (!d) return NOMEM;
     d->ear = { kind, callback, instance };
     if (!start(*d)) return NOMEM;

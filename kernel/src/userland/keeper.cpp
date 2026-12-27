@@ -43,6 +43,7 @@ Process* Keeper::start(i64* error) {
     s.line = &line;
     if (!equip(*this, &s)) return nullptr;
     Process* p = launch_started(name, *handles, program.value(), s, error);
+    if (p && prompt) (void)orbital::set_prompt(p->threads[0].task_id);
     if (p && greet && !greet(*this)) serial::printf("[%s] could not be given what it needs\n", watch);
     return p;
 }

@@ -1,5 +1,7 @@
+use crate::habits::{Doing, Habits, Voice};
 use crate::line::Line;
-use crate::mind::{Deed, HELP, Known, LOUDEST, Net, Offer, SPACES, Sort, Thing};
+use crate::panel::Knob;
+use crate::mind::{Deed, HELP, Known, Net, Offer, SPACES, Sort, Thing};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -23,7 +25,7 @@ pub const EDGE: u32 = 0xFFFFFF;
 pub const STRIP: i32 = 46;
 pub const CARD: (i32, i32) = (680, 560);
 pub const NOTE: (i32, i32) = (360, 74);
-pub const MOST_TILES: usize = 10;
+pub const MOST_TILES: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
@@ -40,6 +42,14 @@ pub enum Hit {
     Clock,
     Note(u32),
     Example(usize),
+    /// Holds or goes on with a voice, and ends one.
+    Hold(usize),
+    End(usize),
+    Playing,
+    Music,
+    Settings,
+    Restart,
+    Off,
     Nothing,
 }
 
@@ -59,6 +69,10 @@ pub enum Mark {
     Data,
     Routine,
     Stars,
+    Gear,
+    Shell,
+    Snake,
+    Pac,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +98,11 @@ pub struct Scene {
     pub at: usize,
     pub tiles: Vec<Tile>,
     pub notes: Vec<Note>,
+    pub voices: Vec<Voice>,
+    pub bars: Vec<u8>,
+    pub habits: Habits,
+    /// A button that wants to be pressed twice, and was pressed once.
+    pub sure: Option<Hit>,
     pub words: bool,
     pub over: Option<Hit>,
     /// The window that gets the keys.
@@ -95,6 +114,8 @@ pub fn mark_of(t: &Thing) -> Mark {
         Sort::Song => Mark::Song,
         Sort::Page => Mark::Page,
         Sort::Picture => Mark::Picture,
+        Sort::Program if matches!(t.place.as_str(), "apps:snake" | "apps:snake.exe") => Mark::Snake,
+        Sort::Program if matches!(t.place.as_str(), "apps:pacman" | "apps:pacman.exe") => Mark::Pac,
         _ => Mark::Letter(t.name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().next().unwrap_or('?')),
     }
 }
@@ -166,6 +187,10 @@ impl Hand<'_, '_, '_, '_> {
             Mark::Data => 0x4C5468,
             Mark::Routine => 0x3C8DBC,
             Mark::Stars => colour_of(name),
+            Mark::Gear => 0x5D677F,
+            Mark::Shell => 0x2B3247,
+            Mark::Snake => 0x3F9A5F,
+            Mark::Pac => 0x2F3E9E,
             Mark::Letter(_) => colour_of(name),
         };
         self.mark_on(a, mark, back);
@@ -245,6 +270,35 @@ impl Hand<'_, '_, '_, '_> {
                 }
                 for (i, (x, y)) in dots.into_iter().enumerate() {
                     Path::new().circle(at(x, y), a.w as f32 * if i % 2 == 0 { 0.06 } else { 0.08 }).mask().draw(self.on, 0, 0, white);
+                }
+            }
+            Mark::Gear => {
+                for i in 0..8 {
+                    let turn = [(1.0, 0.0), (0.707, 0.707), (0.0, 1.0), (-0.707, 0.707), (-1.0, 0.0), (-0.707, -0.707), (0.0, -1.0), (0.707, -0.707)][i];
+                    self.stroke(at(0.5 + turn.0 * 0.18, 0.5 + turn.1 * 0.18), at(0.5 + turn.0 * 0.27, 0.5 + turn.1 * 0.27), thin * 1.5, white);
+                }
+                Path::new().circle(at(0.5, 0.5), a.w as f32 * 0.2).mask().draw(self.on, 0, 0, white);
+                Path::new().circle(at(0.5, 0.5), a.w as f32 * 0.085).mask().draw(self.on, 0, 0, solid(back));
+            }
+            Mark::Shell => {
+                let warm = solid(GLOW);
+                self.stroke(at(0.28, 0.34), at(0.44, 0.5), thin, warm);
+                self.stroke(at(0.44, 0.5), at(0.28, 0.66), thin, warm);
+                self.stroke(at(0.5, 0.68), at(0.73, 0.68), thin, white);
+            }
+            Mark::Snake => {
+                for w in [(0.24, 0.66), (0.42, 0.66), (0.42, 0.44), (0.62, 0.44), (0.62, 0.3), (0.74, 0.3)].windows(2) {
+                    self.stroke(at(w[0].0, w[0].1), at(w[1].0, w[1].1), thin * 1.7, white);
+                }
+                Path::new().circle(at(0.74, 0.64), a.w as f32 * 0.07).mask().draw(self.on, 0, 0, solid(STOP));
+            }
+            Mark::Pac => {
+                Path::new().circle(at(0.42, 0.5), a.w as f32 * 0.24).mask().draw(self.on, 0, 0, solid(0xFFD54A));
+                let mut p = Path::new();
+                p.start(at(0.42, 0.5)).line(at(0.72, 0.33)).line(at(0.72, 0.67)).close();
+                p.mask().draw(self.on, 0, 0, solid(back));
+                for x in [0.66, 0.8] {
+                    Path::new().circle(at(x, 0.5), a.w as f32 * 0.045).mask().draw(self.on, 0, 0, white);
                 }
             }
             Mark::Help | Mark::Letter(_) => {
@@ -343,7 +397,7 @@ impl Hand<'_, '_, '_, '_> {
     }
 
     fn tiles(&mut self, a: Area, s: &Scene, hits: &mut Vec<(Area, Hit)>) {
-        let (cell, icon) = ((self.by(128), self.by(116)), self.by(60));
+        let (cell, icon) = ((self.by(128).min(a.w / 5).max(self.by(112)), self.by(116)), self.by(60));
         let across = (a.w / cell.0).clamp(1, 5) as usize;
         for (i, t) in s.tiles.iter().take(MOST_TILES).enumerate() {
             let in_row = (s.tiles.len().min(MOST_TILES) - i / across * across).min(across) as i32;
@@ -361,7 +415,7 @@ impl Hand<'_, '_, '_, '_> {
         }
     }
 
-    fn speaker(&mut self, a: Area, silent: bool) {
+    pub fn speaker(&mut self, a: Area, silent: bool) {
         let at = |x: f32, y: f32| (a.x as f32 + a.w as f32 * x, a.y as f32 + a.h as f32 * y);
         let c = solid(if silent { FAINT } else { INK });
         let mut p = Path::new();
@@ -382,9 +436,12 @@ fn mark_for(o: &Offer) -> Mark {
         Deed::Open(t) => mark_of(t),
         Deed::Visit(_) => Mark::Web,
         Deed::Files => Mark::Files,
+        Deed::Music => Mark::Song,
+        Deed::Settings => Mark::Gear,
+        Deed::Shell => Mark::Shell,
         Deed::Off | Deed::Restart => Mark::Off,
         Deed::Words => Mark::Help,
-        Deed::Loudness(_) | Deed::Hush => Mark::Song,
+        Deed::Loudness(_) | Deed::Hush | Deed::Hold(_) => Mark::Song,
         _ => Mark::Letter(o.title.chars().next().unwrap_or('?').to_uppercase().next().unwrap_or('?')),
     }
 }
@@ -418,7 +475,7 @@ pub fn home(on: &mut Canvas<'_>, writer: &mut Writer<'_>, (w, tall): (i32, i32),
     let top = if tight { h.by(20) } else { room / 7 };
     let whole = Area::new(0, 0, w, room);
     if let Some(c) = s.known.clock {
-        h.middle(whole, top + h.by(62), Face::Strong, 72, &c.time(), solid(INK));
+        h.middle(whole, top + h.by(62), Face::Strong, 72, &s.habits.time(&c), solid(INK));
         h.middle(whole, top + h.by(96), Face::Plain, 18, &c.date(), solid(SOFT));
     } else {
         h.middle(whole, top + h.by(62), Face::Strong, 56, "Aphelion", solid(INK));
@@ -442,7 +499,12 @@ pub fn card(on: &mut Canvas<'_>, writer: &mut Writer<'_>, (w, _): (i32, i32), sc
     let field = Area::new(edge, edge, w - 2 * edge, h.by(56));
     h.field(field, s, &mut hits);
     let rest = Area::new(edge, field.bottom() + h.by(12), field.w, 0);
-    below(&mut h, rest, s, &mut hits);
+    if !below(&mut h, rest, s, &mut hits) && !s.tiles.is_empty() {
+        let rows = s.tiles.len().min(MOST_TILES).div_ceil(5) as i32;
+        let back = Area { h: rows * h.by(116) + h.by(20), ..rest };
+        h.panel(back, 18, 250);
+        h.tiles(back.grown(-h.by(8)), s, &mut hits);
+    }
     hits
 }
 
@@ -483,7 +545,7 @@ pub fn strip(on: &mut Canvas<'_>, writer: &mut Writer<'_>, (w, tall): (i32, i32)
     let from = x + h.by(12);
 
     let mut right = w - h.by(10);
-    let time = s.known.clock.map_or(String::from("--:--"), |c| c.time());
+    let time = s.known.clock.map_or(String::from("--:--"), |c| s.habits.time(&c));
     let wide = h.wide(Face::Strong, 15, &time) + h.by(20);
     let a = cell(right - wide, wide);
     let base = h.base(a, Face::Strong, 15);
@@ -507,18 +569,26 @@ pub fn strip(on: &mut Canvas<'_>, writer: &mut Writer<'_>, (w, tall): (i32, i32)
     right = a.x - h.by(4);
 
     if s.known.sound.there {
-        let step = h.by(6);
-        let a = cell(right - LOUDEST as i32 * step - h.by(6), LOUDEST as i32 * step);
-        for n in 1..=LOUDEST {
-            let high = h.by(5 + n as i32);
-            let bar = Area::new(a.x + (n as i32 - 1) * step, (tall + h.by(16)) / 2 - high, step - h.by(2), high);
-            h.on.round(bar, Corners::all(1.0), solid(if n <= s.known.sound.loudness { LIGHT } else { 0x3A4258 }));
-            hits.push((cell(a.x + (n as i32 - 1) * step, step), Hit::Loud(n)));
+        let icon = cell(right - h.by(34), h.by(34));
+        if lit(Hit::Speaker) {
+            h.on.round(Area::new(icon.x, h.by(7), icon.w, tall - h.by(14)), Corners::all(h.size(8)), paint(EDGE, 26));
         }
-        let icon = cell(a.x - h.by(30), h.by(30));
-        h.speaker(Area::new(icon.x + h.by(6), (tall - h.by(18)) / 2, h.by(18), h.by(18)), s.known.sound.loudness == 0);
+        h.speaker(Area::new(icon.x + h.by(8), (tall - h.by(18)) / 2, h.by(18), h.by(18)), s.known.sound.loudness == 0);
         hits.push((icon, Hit::Speaker));
-        right = icon.x;
+        right = icon.x - h.by(4);
+    }
+
+    if let Some(v) = s.voices.first() {
+        let long = h.wide(Face::Plain, 13, &v.name).min(h.by(150));
+        let r = h.by(26);
+        let a = cell(right - long - r - h.by(18), long + r + h.by(18));
+        let knob = Area::new(a.x + h.by(2), (tall - r) / 2, r, r);
+        h.knob(knob, if v.doing == Doing::Paused { Knob::Play } else if v.doing == Doing::Singing { Knob::Pause } else { Knob::Stop }, lit(Hit::Hold(0)), false);
+        let base = h.base(a, Face::Plain, 13);
+        h.text(knob.right() + h.by(8), base, Face::Plain, 13, &v.name, solid(if lit(Hit::Playing) { INK } else { SOFT }), long + 2);
+        hits.push((a, Hit::Playing));
+        hits.push((Area::new(a.x, 0, r + h.by(4), tall), if v.doing == Doing::Listening { Hit::End(0) } else { Hit::Hold(0) }));
+        right = a.x - h.by(4);
     }
 
     let here: Vec<_> = s.known.windows.iter().filter(|w| w.space == s.known.here).collect();
@@ -578,14 +648,14 @@ pub fn hit(hits: &Hits, x: i32, y: i32) -> Option<Hit> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::clock::Clock;
     use crate::mind::{Sound, Window, understand};
     use canvas::paint::Sheet;
     use canvas::{LETTERS, Letters};
 
-    fn scene() -> Scene {
+    pub fn scene() -> Scene {
         let thing = |name: &str, sort| Thing { name: name.into(), place: format!("disk:/{name}"), sort, about: "a Linux program in games".into() };
         let window = |id, title: &str, front, space| Window { id, title: title.into(), name: "p".into(), front, hidden: id == 5, space };
         let mut s = Scene {
@@ -600,6 +670,7 @@ mod tests {
             },
             notes: vec![Note { id: 1, text: "the cable is out".into(), bad: true }, Note { id: 2, text: "comet-tail.wav is on the desk, 12 MiB in 3.2 s, which is a rather long thing to say".into(), bad: false }],
             lit: Some(6),
+            voices: vec![Voice { name: "rain.wav".into(), doing: Doing::Singing }],
             ..Scene::default()
         };
         let tile = |mark, label: &str| Tile { mark, label: label.into(), deed: Deed::Files };
@@ -617,9 +688,17 @@ mod tests {
         std::fs::write(format!("{folder}/{name}.ppm"), b).unwrap();
     }
 
-    type Draw = fn(&mut Canvas<'_>, &mut Writer<'_>, (i32, i32), u16, &Scene) -> Hits;
+    pub fn picture<R>(name: &str, size: (i32, i32), draw: impl FnOnce(&mut Canvas<'_>, &mut Writer<'_>) -> R) -> R {
+        let mut writer = Writer::new(Letters::open(LETTERS).unwrap());
+        let mut sheet = Sheet::new(size.0, size.1, 0);
+        let result = draw(&mut sheet.canvas(), &mut writer);
+        save(name, &sheet);
+        result
+    }
 
-    fn drawn(name: &str, draw: Draw, size: (i32, i32), scale: u16, s: &Scene) -> (Sheet, Hits) {
+    pub type Draw = fn(&mut Canvas<'_>, &mut Writer<'_>, (i32, i32), u16, &Scene) -> Hits;
+
+    pub fn drawn(name: &str, draw: Draw, size: (i32, i32), scale: u16, s: &Scene) -> (Sheet, Hits) {
         let mut writer = Writer::new(Letters::open(LETTERS).unwrap());
         let mut sheet = Sheet::new(size.0, size.1, 0);
         let hits = draw(&mut sheet.canvas(), &mut writer, size, scale, s);
@@ -641,9 +720,9 @@ mod tests {
             assert_eq!(hits.iter().filter(|h| matches!(h.1, Hit::Offer(_))).count(), s.offers.len());
             let strip_size = (w, STRIP * scale as i32 / 100);
             let (_, hits) = drawn(&format!("strip-{tag}"), strip, strip_size, scale, &s);
-            for want in [Hit::Halo, Hit::Overview, Hit::Space(3), Hit::Loud(10), Hit::Net, Hit::Clock, Hit::Speaker] {
+            for want in [Hit::Halo, Hit::Overview, Hit::Space(3), Hit::Net, Hit::Clock, Hit::Speaker, Hit::Playing, Hit::Hold(0)] {
                 let (a, _) = hits.iter().find(|h| h.1 == want).unwrap();
-                assert_eq!(hit(&hits, a.x + a.w / 2, a.y + a.h / 2), Some(want), "{tag}");
+                assert_eq!(hit(&hits, a.x + if want == Hit::Playing { a.w - 9 } else { a.w / 2 }, a.y + a.h / 2), Some(want), "{tag}");
                 assert!(Area::new(0, 0, w, strip_size.1).covers(*a), "{tag} {want:?} {a:?}");
             }
             if w >= 800 && scale < 250 {
@@ -660,6 +739,13 @@ mod tests {
         assert_eq!(hits.iter().filter(|h| matches!(h.1, Hit::Example(_))).count(), HELP.len());
         assert!(hits.iter().all(|h| h.0.bottom() <= sheet.h));
         s.words = false;
+        (s.offers, s.tiles) = (Vec::new(), (0..MOST_TILES + 3).map(|i| Tile { mark: Mark::Page, label: format!("page {i} with a long name"), deed: Deed::Files }).collect());
+        s.line.set("");
+        for (scale, size) in [(100, CARD), (200, (CARD.0 * 2, CARD.1 * 2))] {
+            let (sheet, hits) = drawn(&format!("menu-{scale}"), card, size, scale, &s);
+            assert_eq!(hits.iter().filter(|h| matches!(h.1, Hit::Tile(_))).count(), MOST_TILES);
+            assert!(hits.iter().all(|h| Area::new(0, 0, sheet.w, sheet.h).covers(h.0)));
+        }
         s.offers = vec![Offer { deed: Deed::Off, title: "Turn off".into(), does: "turns it off".into(), warns: true }; crate::mind::MOST_OFFERS];
         let (sheet, hits) = drawn("offers", card, CARD, 100, &s);
         assert!(hits.iter().all(|h| h.0.bottom() <= sheet.h));

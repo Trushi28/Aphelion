@@ -15,6 +15,9 @@ and compared. **It has never played through a real speaker or listened to a real
 | `hush` | everything stops, a recording is kept |
 | `record idea` | listens until `hush`, then `idea.wav` is on the desk; a name that is taken becomes `idea 2.wav` |
 
+In Halo a song opens in the window called Music, which has all your songs in a list, a line to jump in, and next, before, again and loudness. The panel at the bottom right has a row for everybody who plays
+or listens, with a pause for each.
+
 Wave files (`.wav`) with 8, 16, 24 or 32 bits or 32-bit floating point, 1 to 8 channels and 4,000 to 192,000 samples a
 second can be played. Up to eight can play or record at once from the Desk.
 
@@ -77,8 +80,11 @@ The exact messages are in [RING3.md](RING3.md#sound). Windows programs reach all
   a real laptop may stay silent.
 - The driver does not notice headphones being plugged in; speaker and headphones both play.
 - 24 voices at a time.
+- The mixer runs before other threads of the same rank, so that a busy computer with one processor does not tear holes into
+  the sound. A program that delivers its own sound too late still leaves gaps.
 - What plays is heard about 40 to 130 milliseconds later. That is fine for music and too slow for playing an instrument.
 - Any program that is given the line may use the microphone. The top line always shows who listens.
+- A program can leave its voice without a name, and then the panel does not list it. `hush` ends it all the same. Listening cannot be hidden this way.
 - macOS programs have no sound yet; it needs the frameworks that come with programs with windows.
 
 ## Tests

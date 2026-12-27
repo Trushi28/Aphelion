@@ -53,12 +53,34 @@ fn dots(x: i32, y: i32) -> u32 {
     n ^ n >> 15
 }
 
-pub fn sky(w: i32, h: i32) -> Sheet {
-    let mut s = Sheet::new(w, h, solid(NIGHT));
+struct Mood {
+    night: u32,
+    dusk: u32,
+    glow: u32,
+    veil: u32,
+    /// How strong the glow and the veil are.
+    warm: f32,
+    cool: f32,
+    lines: u8,
+    /// Where the sun is, in parts of the screen.
+    sun: (f32, f32),
+}
+
+const MOODS: [Mood; 5] = [
+    Mood { night: NIGHT, dusk: DUSK, glow: GLOW, veil: VIOLET, warm: 0.62, cool: 0.22, lines: 34, sun: (0.80, 1.06) },
+    Mood { night: 0x07121B, dusk: 0x0C2A2E, glow: 0x5BE0A8, veil: 0x2F7BD9, warm: 0.40, cool: 0.34, lines: 26, sun: (0.22, 1.10) },
+    Mood { night: 0x1C1226, dusk: 0x4A2238, glow: 0xFFC27A, veil: 0xE0607E, warm: 0.70, cool: 0.34, lines: 30, sun: (0.50, 1.12) },
+    Mood { night: 0x050A18, dusk: 0x0B1D3F, glow: 0x6EA8FF, veil: 0x3157C9, warm: 0.34, cool: 0.30, lines: 28, sun: (0.86, -0.08) },
+    Mood { night: 0x10131C, dusk: 0x171B27, glow: 0x171B27, veil: 0x171B27, warm: 0.0, cool: 0.0, lines: 0, sun: (0.80, 1.06) },
+];
+
+pub fn sky(w: i32, h: i32, which: u8) -> Sheet {
+    let m = &MOODS[which as usize % MOODS.len()];
+    let mut s = Sheet::new(w, h, solid(m.night));
     let size = w.max(h) as f32;
-    let sun = (w as f32 * 0.80, h as f32 * 1.06);
+    let sun = (w as f32 * m.sun.0, h as f32 * m.sun.1);
     let parts = |c: u32| [(c >> 16 & 0xFF) as f32, (c >> 8 & 0xFF) as f32, (c & 0xFF) as f32];
-    let (night, dusk, glow, violet) = (parts(NIGHT), parts(DUSK), parts(GLOW), parts(VIOLET));
+    let (night, dusk, glow, violet) = (parts(m.night), parts(m.dusk), parts(m.glow), parts(m.veil));
     for y in 0..h {
         let down = y as f32 / h.max(1) as f32;
         let row = &mut s.pixels[(y * w) as usize..((y + 1) * w) as usize];
@@ -67,7 +89,7 @@ pub fn sky(w: i32, h: i32) -> Sheet {
             let far = root(dx * dx + dy * dy) / size;
             let near = (1.0 - far / 0.34).max(0.0);
             let halo = (1.0 - far / 0.85).max(0.0);
-            let (warm, cool) = (near * near * near * 0.62, halo * halo * 0.22);
+            let (warm, cool) = (near * near * near * m.warm, halo * halo * m.cool);
             let noise = (dots(x as i32, y) & 0xFF) as f32 / 255.0;
             let mut c = 0xFF;
             for k in 0..3 {
@@ -79,10 +101,13 @@ pub fn sky(w: i32, h: i32) -> Sheet {
             *p = c;
         }
     }
+    if m.lines == 0 {
+        return s;
+    }
     let mut on = s.canvas();
     stars(&mut on, w, h);
     for (i, r) in [0.42f32, 0.58, 0.78, 1.02].iter().enumerate() {
-        orbit(&mut on, sun, r * size, paint(0xB9C4FF, 34 - 6 * i as u8));
+        orbit(&mut on, sun, r * size, paint(0xB9C4FF, m.lines - 6 * i as u8));
     }
     s
 }
@@ -227,12 +252,12 @@ mod tests {
 
     #[test]
     fn the_sky_is_opaque_and_dark_enough_for_light_text() {
-        let s = sky(320, 200);
+        let s = sky(320, 200, 0);
         assert!(s.pixels.iter().all(|c| c >> 24 == 255));
         let top: u32 = s.pixels[..3200].iter().map(|c| (c >> 8) & 0xFF).sum::<u32>() / 3200;
         assert!(top < 40, "{top}");
-        assert!(sky(320, 200).pixels == s.pixels);
-        assert_eq!(sky(1, 1).pixels.len(), 1);
+        assert!(sky(320, 200, 0).pixels == s.pixels);
+        assert_eq!(sky(1, 1, 3).pixels.len(), 1);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::channel::Channel;
+use crate::channel::{Channel, Message};
 use crate::error::{Error, Result};
 use crate::handle::{Handle, Ready, Rights};
 use crate::shared::Shared;
@@ -163,6 +163,7 @@ impl Speaker {
         }
     }
 
+    /// A voice without a name is heard but not listed, which suits the short sounds of a game.
     pub fn sing(&self, name: &str, rate: u32, channels: u8, form: u8, frame: usize) -> Result<Voice> {
         self.ask(&Request { kind: Kind::Sing, form, channels, rate, name: String::from(name) }, frame, rate as usize / 4)
     }
@@ -186,7 +187,12 @@ impl Voice {
     }
 
     fn hear(&mut self) -> Result<bool> {
-        match self.talk.receive() {
+        let message = self.talk.receive();
+        self.understand(message)
+    }
+
+    fn understand(&mut self, message: Result<Message>) -> Result<bool> {
+        match message {
             Ok(m) => match m.bytes.first() {
                 Some(&DONE) => Ok(true),
                 Some(&REFUSED) => {
@@ -221,6 +227,33 @@ impl Voice {
             bytes = later;
         }
         Ok(())
+    }
+
+    /// How many frames can be written without waiting.
+    pub fn room(&self) -> usize {
+        self.ring.frames.saturating_sub(self.at.saturating_sub(self.ring.read())) as usize
+    }
+
+    /// How many frames were taken to be played.
+    pub fn taken(&self) -> u64 {
+        self.ring.read()
+    }
+
+    /// Nothing more comes. `is_done` tells when all of it was played.
+    pub fn end(&self) {
+        self.ring.set_over();
+    }
+
+    /// Reads what Chorus said, without waiting for it.
+    pub fn is_done(&mut self) -> Result<bool> {
+        loop {
+            match self.talk.try_receive() {
+                Err(Error::NotReady) => return Ok(false),
+                message => if self.understand(message)? {
+                    return Ok(true);
+                },
+            }
+        }
     }
 
     pub fn finish(&mut self) -> Result<()> {

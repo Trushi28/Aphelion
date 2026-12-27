@@ -23,6 +23,10 @@ Everything here is tested in QEMU, with and without KVM. **It has never run on a
 back at any time. In the line shell (Helm) `recall` already shows what you typed, so there it is
 `comet recall`, and `comet afresh` ends Comet itself and starts a new one.
 
+In Halo, an address or `look up comets` opens a window that shows the page. Fields, lists and buttons of a page work: what you type is sent the way the page asks for it, with the address or
+(POST) after it. A field for a password is refused on a page that is not secret. Anything that is no address is looked for on the web, by Bing, because other search pages turn away a
+reader that does not run scripts. No cookies are kept, so nothing that needs you to sign in will work. The window says that it is `Visit` and nothing else about this computer.
+
 Nothing is kept of a thing that did not arrive whole. A name that is taken becomes `map 2.png`. Only what you offer can be fetched,
 by its name, and nothing beside it.
 

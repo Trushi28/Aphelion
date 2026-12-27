@@ -97,6 +97,18 @@ impl File {
         check(sys!(FILE_READ, self.0.raw(), at, to.as_mut_ptr(), to.len())).map(|n| n as usize)
     }
 
+    /// Fills all of it, or fails.
+    pub fn read_whole(&self, at: u64, to: &mut [u8]) -> Result<()> {
+        let mut have = 0;
+        while have < to.len() {
+            match self.read_at(at + have as u64, &mut to[have..])? {
+                0 => return Err(Error::Invalid),
+                n => have += n,
+            }
+        }
+        Ok(())
+    }
+
     pub fn write_at(&self, mut at: u64, mut bytes: &[u8]) -> Result<()> {
         while !bytes.is_empty() {
             let n = check(sys!(FILE_WRITE, self.0.raw(), at, bytes.as_ptr(), bytes.len()))?;

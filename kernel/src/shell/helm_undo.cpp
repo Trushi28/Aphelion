@@ -37,6 +37,10 @@ struct Journal {
     bool partial;
 };
 
+u64 g_first_name = 1;
+
+void begin_names(u64 from) { g_first_name = from ? from : 1; }
+
 }
 
 namespace {
@@ -131,7 +135,7 @@ bool drop_oldest(Shell& sh, bool any = false) {
 Journal* journal(Shell& sh) {
     if (!sh.journal) {
         sh.journal = static_cast<Journal*>(kheap::alloc_zeroed(sizeof(Journal)));
-        if (sh.journal) sh.journal->next = 1;
+        if (sh.journal) sh.journal->next = undo::g_first_name;
     }
     return sh.journal;
 }

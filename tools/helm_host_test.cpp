@@ -1189,6 +1189,7 @@ int main() {
     CHECK(nebula::register_realm(nebula::snap_realm()), "register snap");
     helm::register_builtin_commands();
     helm::register_fs_commands();
+    helm::register_disk_commands();
     helm::register_text_commands();
     helm::register_row_commands();
     helm::register_word_commands();

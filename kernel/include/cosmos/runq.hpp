@@ -11,6 +11,7 @@ public:
         n->ring = r;
         n->next = nullptr;
         if (!head_[r]) head_[r] = tail_[r] = n;
+        else if (n->prompt) { n->next = head_[r]; head_[r] = n; }
         else { tail_[r]->next = n; tail_[r] = n; }
         ++size_;
     }

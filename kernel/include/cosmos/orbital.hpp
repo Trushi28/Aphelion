@@ -115,6 +115,7 @@ void enter_user(Satellite* self);
 Meter settle_meter();
 Meter read_meter(const Meter& meter);
 int current_ring();
+bool set_prompt(u32 id);
 u64 boosts();
 void sleep_ms(u32 ms);
 

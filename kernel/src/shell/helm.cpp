@@ -453,6 +453,8 @@ void register_all() {
     register_calc_commands();
     register_undo_commands();
     register_tour_commands();
+    register_show_commands();
+    register_disk_commands();
     register_sys_commands();
     desk::register_command();
     register_table(&TABLE);
@@ -468,7 +470,7 @@ Shell* quiet_shell(u32 cols) {
     return sh;
 }
 
-Shell* open_shell() {
+Shell* open_shell(bool only_one) {
     Editor* e = static_cast<Editor*>(kheap::alloc_zeroed(sizeof(Editor)));
     Shell* sh = static_cast<Shell*>(kheap::alloc_zeroed(sizeof(Shell)));
     if (!e || !sh) {
@@ -479,7 +481,7 @@ Shell* open_shell() {
     g_editor = e;
     init(*sh, Sink{&terminal_write, nullptr}, true, cornea::metrics().cols, nebula::disk_is_mounted() ? "disk" : "ram");
     sh->interrupt_poll = &poll_interrupt;
-    undo::sweep(*sh);
+    if (only_one) undo::sweep(*sh);
     words::load(*sh);
     sh->status = 0;
     return sh;
@@ -501,6 +503,13 @@ void talk(Shell& shell) {
     for (;;) {
         input::Key k;
         next_key(k);
+        const cornea::Metrics now = cornea::metrics();
+        if (now.cols != m.cols || now.rows != m.rows) {
+            m = now;
+            sh->cols = m.cols;
+            e->shown.forget();
+            redraw(*sh, w, *e, m.cols);
+        }
         bool edited = true;
         bool tab = false;
 
@@ -567,15 +576,8 @@ void talk(Shell& shell) {
             else if (k.cp == 'w') l.erase_range(l.word_left(), l.pos);
             else if (k.cp == 'd' && l.len == 0) {
                 e->shown.forget();
-                w.str("\n  use ");
-                w.rgb(palette::ICE);
-                w.str("sunset");
-                w.reset();
-                w.str(" or ");
-                w.rgb(palette::ICE);
-                w.str("restart");
-                w.reset();
-                w.put('\n');
+                end_of_keys(*sh, w);
+                if (sh->quit) return;
             } else edited = false;
         } else if (k.is_text() && !k.alt() && k.cp >= 0x20) {
             l.insert(k.cp);

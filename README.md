@@ -51,7 +51,9 @@ built in, described under [Goals](#goals).
 - Windows: a second Cornea in ring 3 puts them together, shows only finished frames, and comes back with every window in its place when it falls
 - Halo, where Aphelion starts: a desktop with a home screen, windows side by side or floating, an overview, four spaces, notes, clock, sound and network.
   You click, or you say what you want in one line that shows what Enter will do. The same shell works as plain text, also over a serial line
-- Visit, which shows web pages as text with links that work (no pictures, scripts or films, so many modern sites will not work)
+- Visit, which shows web pages as text with links, search boxes and other forms that work (no pictures, scripts or films, so many modern sites will not work)
+- Music, with your songs in a list, and Settings for the screen, sound, clock, pointer and network
+- Snake and Pacman, once as programs of Aphelion with windows and sound, and once as Windows programs in text, all with the same rules
 - Nebula, a non-POSIX namespace: `realm:/path` names over RAM, the Stellar disk, read-only snapshots and live kernel
   state, with Unicode names, partial I/O over whole-file Stellar handles and cross-realm copy
 - The Desk, where your files are: name what you want and it appears, point at it with numbers, and a line says in plain
@@ -64,7 +66,7 @@ built in, described under [Goals](#goals).
 - An `aphelion` crate for native programs in Rust
 - Helm, a line shell for repairs, scripts and tests: plain words (`list`, `read`, `copy`, `find`), typed rows flowing through pipes, rows you can point at
   with `@1`, blocks, words you teach it, sums with units, `undo` for files, colours and suggestions while you type, a
-  guided tour, and full-screen programs such as `vim` and `less` on the same terminal
+  guided tour, and full-screen programs such as `vim` and `less` on the same terminal. In Halo it is a window called Shell
 - Two boot entries from one ISO: a shell and a test suite
 - RTC wall clock plus a tick counter, so files carry real modification times
 
@@ -181,7 +183,9 @@ the ISO padded to `USB_IMG_SIZE`, 256M by default).
 
 ## Halo, the desktop
 
-Aphelion starts with Halo. Click what you see, or press the Star key (the Windows key) and say what you want:
+Aphelion starts with Halo. Click what you see, or press the Star key (the Windows key) and say what you want. The ring at the bottom left
+opens the same line over your windows, with everything you can click below it. The clock, the sound and the network at the bottom right open a panel with what is
+playing, the loudness, the connection and a calendar.
 
 | You say | What happens |
 | --- | --- |
@@ -191,7 +195,8 @@ Aphelion starts with Halo. Click what you see, or press the Star key (the Window
 | `left` · `right` · `whole` · `free` · `close` · `close all` | what happens to the window in front |
 | `windows` · `space 2` · `home` | everything that is open; another set of windows; no window in the way |
 | `12 * 7` · `time` | a sum; the time and the day |
-| `files` | your files, in the window of the Desk |
+| `files` · `shell` · `music` · `settings` | your files, in the window of the Desk; a line shell; your songs; how this computer should be |
+| `snake` · `pacman` | a game: arrow keys, or the mouse. P is a pause, M turns its sounds off |
 | `help` · `restart` · `turn off` | examples; the computer itself |
 
 | Keys | |
@@ -205,7 +210,7 @@ Aphelion starts with Halo. Click what you see, or press the Star key (the Window
 Programs that write text, from Aphelion, Linux, Windows or macOS, get a window of their own. If Halo should fall, it is back a moment later, and the windows stay.
 `halo` on the Desk of an image built with `FACE=desk`, or in Helm, starts Halo as plain text with the same words.
 
-Limits: films have no viewer yet; the only keyboard layout is the US one; letters exist for Latin, Greek and Cyrillic; windows of Windows and macOS programs
+Limits: films have no viewer yet; pages of the web show no pictures, and what they do with scripts does not happen; the only keyboard layout is the US one; letters exist for Latin, Greek and Cyrillic; windows of Windows and macOS programs
 come later; there is no lock screen and there are no users; all of it has only been tried in QEMU.
 
 ## The desk
@@ -298,7 +303,8 @@ say what time it is, and summer time does not come by itself; the mouse works in
 
 ## Helm, the shell for repairs
 
-You do not need Helm to use Aphelion. `helm` on the text screen of the Desk (Ctrl+Alt+Escape goes there) opens it, and `desk` comes back. It also
+You do not need Helm to use Aphelion. In Halo it is the window called Shell; it has every word but a few that only the kernel can do, `help` lists what is there, and
+`leave` or Ctrl+D closes it. `helm` on the text screen of the Desk (Ctrl+Alt+Escape goes there) opens the one in the kernel, and `desk` comes back. It also
 appears by itself if the Desk cannot start. It is a tool for exact work, scripts and disk care, and most of the boot tests drive it. `make iso FACE=line` builds an image that starts with it, and `FACE=desk` one that starts with the Desk.
 
 It greets you as `aphelion <location> ▸`. Locations look like `ram:/notes`, `disk:/proj/src`, `snap:/3/proj` and
@@ -395,8 +401,8 @@ kernel/
     shell/      Helm: parser, line editor, commands; the loop that keeps the Desk running on the text screen
     userland/   ring 3: processes, threads, syscalls, fault policy, bundled programs
   include/cosmos/
-userland/       programs that run in ring 3: C runtime, hello, echo, the mind of the Desk, the PE host, the syscall fuzzer
-rust/           the crate for native programs, the keeper of the moons, Chorus the mixer, Comet the network, Cornea the windows, Halo and the Desk, canvas to draw with, picture for PNG, BMP and JPEG, Sextant for the firmware's code, seal for https, samples, and copies of crates from others (vendor)
+userland/       programs that run in ring 3: C runtime, hello, echo, the mind of the Desk, the ground Helm stands on, the rules of the games, the PE host, the syscall fuzzer
+rust/           the crate for native programs, the keeper of the moons, Chorus the mixer, Comet the network, Cornea the windows, Halo and the Desk, Helm in a window, the games, canvas to draw with, picture for PNG, BMP and JPEG, Sextant for the firmware's code, seal for https, samples, and copies of crates from others (vendor)
 tools/          host-side tests, the font bakers, the CI boot and shell checks
 docs/
 ```

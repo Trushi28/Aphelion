@@ -23,6 +23,7 @@ struct Keeper {
     void (*forget)();
     void (*turn)(Keeper& k) = nullptr;
     u32 first_rest_ms = 1000;
+    bool prompt = false;
 
     orbital::Mutex lock{};
     lens::Table* handles = nullptr;

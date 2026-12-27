@@ -94,6 +94,12 @@ impl Room {
         }
     }
 
+    fn resize(&mut self, w: i32, h: i32) {
+        self.stage.resize(w, h);
+        self.pixels = vec![0xDEAD_BEEF; (w * h) as usize];
+        self.hear();
+    }
+
     fn draw(&mut self) {
         self.drawn += self.stage.draw(&mut self.pixels).iter().map(|a| a.pixels()).sum::<i64>();
     }
@@ -107,7 +113,9 @@ impl Room {
 
     fn to(&mut self, x: i32, y: i32) {
         let part = |v: i32, most: i32| (v * 65536 + 32768) / most;
-        self.sense(Kind::Place, 0, part(x, W), part(y, H));
+        let (w, h) = (self.stage.screen.w, self.stage.screen.h);
+        let (x, y) = (x.min(w - 1), y.min(h - 1));
+        self.sense(Kind::Place, 0, part(x, w), part(y, h));
         assert_eq!(self.stage.spot(), (x, y));
     }
 
@@ -136,7 +144,7 @@ impl Room {
     }
 
     fn at(&self, x: i32, y: i32) -> u32 {
-        self.pixels[(y * W + x) as usize]
+        self.pixels[(y * self.stage.screen.w + x) as usize]
     }
 
     fn told(&mut self, id: Id) -> Vec<Tell> {
@@ -152,13 +160,13 @@ impl Room {
             self.save("wrong-now");
             self.pixels = was;
             self.save("wrong-was");
-            panic!("{what}: a pixel at {},{} was left behind", i as i32 % W, i as i32 / W);
+            panic!("{what}: a pixel at {},{} was left behind", i as i32 % self.stage.screen.w, i as i32 / self.stage.screen.w);
         }
     }
 
     fn save(&self, name: &str) {
         let Ok(folder) = std::env::var("CORNEA_PICTURES") else { return };
-        let mut b = format!("P6\n{W} {H}\n255\n").into_bytes();
+        let mut b = format!("P6\n{} {}\n255\n", self.stage.screen.w, self.stage.screen.h).into_bytes();
         self.pixels.iter().for_each(|c| b.extend_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, *c as u8]));
         std::fs::write(format!("{folder}/{name}.ppm"), b).unwrap();
     }
@@ -180,7 +188,7 @@ fn a_window_shows_exactly_the_pixels_of_its_program() {
             }
         }
     }
-    let sky = look::sky(W, H);
+    let sky = look::sky(W, H, 0);
     let outer = r.stage.outer(r.stage.frame(0));
     for (i, (&now, &sky)) in r.pixels.iter().zip(&sky.pixels).enumerate() {
         let (x, y) = (i as i32 % W, i as i32 / W);
@@ -494,6 +502,82 @@ fn another_scale_keeps_every_window_reachable() {
 }
 
 #[test]
+fn a_window_in_sight_stays_in_sight_when_everything_grows() {
+    let mut s = shelled();
+    let (near, off) = (s.r.open(220, 140, "Near the corner"), s.r.open(200, 120, "Half outside"));
+    let room = s.r.stage.room();
+    let put = |s: &mut Shelled, id: Id, a: Area| {
+        let i = s.r.stage.find(id).unwrap();
+        (s.r.stage.windows[i].free, s.r.stage.windows[i].body) = (a, a);
+    };
+    put(&mut s, near, Area::new(room.w - 222, room.h - 142, 220, 140));
+    put(&mut s, off, Area::new(room.w - 90, 60, 200, 120));
+    s.r.wait(300);
+    for scale in [125, 150, 100, 200, 100] {
+        let home = s.home;
+        s.r.stage.say(home, Say::Order(Order::Taste(Taste { scale, ..Taste::default() })), &mut |_, _| unreachable!());
+        s.r.wait(60);
+        s.r.check_whole("with everything larger");
+        let (room, bar) = (s.r.stage.room(), s.r.stage.look.bar);
+        let (a, b) = (s.r.body(near), s.r.body(off));
+        assert!(a.x >= 0 && a.y >= bar && a.right() <= room.w && a.bottom() <= room.h, "{a:?} in {room:?} at {scale}");
+        assert!(b.right() > room.w && b.x < room.w, "{b:?} at {scale}");
+    }
+}
+
+#[test]
+fn a_screen_of_another_size_keeps_every_window() {
+    let mut r = Room::new();
+    let (a, b, c) = (r.open(300, 200, "A"), r.open(200, 120, "B"), r.open(200, 120, "C"));
+    r.wait(300);
+    let i = r.stage.find(c).unwrap();
+    r.stage.set_fill(i, Fill::Whole);
+    let i = r.stage.find(b).unwrap();
+    r.stage.windows[i].free = Area::new(W - 210, H - 130, 200, 120);
+    r.stage.windows[i].body = r.stage.windows[i].free;
+    r.wait(300);
+    for (w, h, scale) in [(1808, 1100, 100), (2560, 1440, 150), (400, 300, 100), (3840, 2160, 200), (W, H, 100)] {
+        r.resize(w, h);
+        assert_eq!(r.stage.scale(), scale);
+        r.wait(60);
+        r.check_whole("on another screen");
+        let bar = r.stage.look.bar;
+        assert_eq!(r.body(c), Area::new(0, bar, w, h - bar));
+        for id in [a, b] {
+            let at = r.body(id);
+            assert!(at.right() > 40 && at.x < w - 40 && at.y >= bar && at.y < h, "{at:?} on {w}x{h}");
+        }
+        assert_eq!(r.programs[&c].size, (w, h - bar));
+    }
+}
+
+#[test]
+fn taste_changes_the_sky_the_size_and_the_pointer() {
+    let mut s = shelled();
+    let order = |s: &mut Shelled, t: Taste| {
+        let id = s.home;
+        s.r.stage.say(id, Say::Order(Order::Taste(t)), &mut |_, _| unreachable!());
+        s.r.hear();
+        s.r.draw();
+        s.r.check_whole("after a change of taste");
+    };
+    let sky = s.r.stage.sky.pixels.clone();
+    order(&mut s, Taste { sky: 1, ..Taste::default() });
+    assert_ne!(sky, s.r.stage.sky.pixels);
+    order(&mut s, Taste { scale: 150, ..Taste::default() });
+    assert_eq!((s.r.stage.scale(), &sky == &s.r.stage.sky.pixels), (150, true));
+    order(&mut s, Taste::default());
+    assert_eq!(s.r.stage.scale(), 100);
+    let far = |s: &mut Shelled, speed: u8| {
+        order(s, Taste { speed, ..Taste::default() });
+        s.r.to(100, 100);
+        s.r.sense(Kind::Move, 0, 40, 0);
+        s.r.stage.spot().0
+    };
+    assert!(far(&mut s, 1) < far(&mut s, 5) && far(&mut s, 5) < far(&mut s, 9));
+}
+
+#[test]
 fn whatever_happens_the_screen_equals_one_drawn_afresh() {
     let hands: Vec<_> = (1..=SEEDS).map(|seed| std::thread::spawn(move || random_use(0x5EED_1234_5678_9ABDu64.wrapping_mul(seed)))).collect();
     hands.into_iter().for_each(|h| h.join().unwrap());
@@ -544,12 +628,14 @@ fn random_use(seed: u64) {
                         r.stage.say(id, Say::Shape([Shape::Hand, Shape::Text, Shape::None][roll(3) as usize]), &mut |_, _| {});
                     }
                 }
+                23 if roll(3) == 0 => r.resize(400 + roll(500), 300 + roll(400)),
                 23 => r.sense(Kind::Lost, 0, 0, 0),
                 26.. => {
                     if let Some(id) = some {
                         let other = ids[roll(ids.len() as i32) as usize];
-                        let role = [Role::Home, Role::Strip, Role::Note, Role::Card][roll(4) as usize];
-                        let o = match roll(8) {
+                        let role = [Role::Home, Role::Strip, Role::Note, Role::Card, Role::Panel][roll(5) as usize];
+                        let o = match roll(9) {
+                            8 => Order::Taste(Taste { scale: [0, 100, 125, 200][roll(4) as usize], sky: roll(5) as u8, speed: 1 + roll(9) as u8, turned: roll(2) == 0 }),
                             0 => Order::Role(role),
                             1 | 2 => Order::Bring(other),
                             3 => Order::Hide(other),

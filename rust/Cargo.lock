@@ -316,6 +316,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "games"
+version = "0.1.0"
+dependencies = [
+ "aphelion",
+ "halo",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -364,9 +372,18 @@ version = "0.1.0"
 dependencies = [
  "aphelion",
  "canvas",
+ "chorus",
  "comet",
  "fetch",
  "seal",
+]
+
+[[package]]
+name = "helm"
+version = "0.1.0"
+dependencies = [
+ "aphelion",
+ "halo",
 ]
 
 [[package]]

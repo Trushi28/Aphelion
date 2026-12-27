@@ -34,6 +34,7 @@ u32 words(char* out, u32 cap);
 u64 news();
 void look(State* out);
 bool hush();
+bool tell(const char* text, u32 bytes);
 bool turn(bool up, u8* loudness);
 bool set(u8 loudness);
 lens::Lens give(lens::Table& to);

@@ -1,13 +1,13 @@
-use crate::network;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use aphelion::channel::Channel;
 use aphelion::file::Folder;
 use aphelion::io::{Stream, share_out, write_out};
 use aphelion::process::{Ending, Out, Process};
 use aphelion::{Error, Ready, Start, Watch, time, wait_any};
 use core::time::Duration;
-use halo::bag::{Bag, gather};
+use halo::bag::{Bag, gather, network, passes_on};
 use halo::clock::{Clock, ZONE, zone};
 use halo::line::{Go, Line};
 use halo::mind::{Deed, HELP, Known, Sort, Sound, understand};
@@ -135,7 +135,7 @@ impl Plain {
 
     /// Lets a program have the keys and the screen until it ends.
     fn wait_for(&mut self, name: &str, p: Result<Process, Error>) {
-        self.said = match p.and_then(|p| self.stay_with(&p)) {
+        self.said = match p.and_then(|p| self.stay_with(&p, None)) {
             Ok(Ending::Status(0)) => format!("{name} is finished"),
             Ok(Ending::Status(n)) => format!("{name} ended with trouble ({n})"),
             Ok(Ending::Killed) => format!("{name} was stopped"),
@@ -145,7 +145,8 @@ impl Plain {
     }
 
     /// Whoever started Halo may ask it to stop the program that it waits for.
-    fn stay_with(&mut self, p: &Process) -> Result<Ending, Error> {
+    /// With a line, it also carries questions to the kernel and answers back.
+    fn stay_with(&mut self, p: &Process, line: Option<&Channel>) -> Result<Ending, Error> {
         loop {
             if let Some(ended) = p.ending()? {
                 return Ok(ended);
@@ -157,10 +158,21 @@ impl Plain {
                         p.kill()?;
                         self.tell_kernel(b"stopped");
                     }
+                    [b'.', ..] => {
+                        if let Some(l) = line {
+                            let _ = l.send(&m.bytes, m.handles);
+                        }
+                    }
                     _ => {}
                 }
             }
+            while let Some(Ok(m)) = line.map(|l| l.try_receive()) {
+                if passes_on(&m.bytes) {
+                    self.tell_kernel(&m.bytes);
+                }
+            }
             let mut all = Vec::from([Watch::new(p.handle(), Ready::READABLE | Ready::HANGUP)]);
+            all.extend(line.map(|l| Watch::new(&l.0, Ready::READABLE)));
             all.extend(self.start.parent.as_ref().map(|l| Watch::new(&l.0, Ready::READABLE)));
             let _ = wait_any(&mut all, None);
         }
@@ -176,6 +188,16 @@ impl Plain {
         let p = self.give().and_then(|(keys, to)| self.bag().helper_with(name, args, |l| l.keys(keys, cols, rows).out(Out::Stream(to))));
         let _ = out("\x1b[H\x1b[2J");
         self.wait_for(args.first().unwrap_or(&name), p);
+    }
+
+    fn shell(&mut self) {
+        let (cols, rows) = self.screen;
+        let p = self.give().and_then(|(keys, to)| self.bag().talker("helm", |l| l.arg("first").keys(keys, cols, rows).out(Out::Stream(to))));
+        let _ = out("\x1b[H\x1b[2J");
+        self.said = match p.and_then(|(p, line)| self.stay_with(&p, Some(&line))) {
+            Ok(_) => "the shell is closed".into(),
+            Err(e) => format!("the shell does not start: {e}"),
+        };
     }
 
     fn any_key(&mut self) -> Result<(), String> {
@@ -228,6 +250,10 @@ impl Plain {
                 self.known.sound.loudness = n;
             }
             Deed::Hush => self.tell_kernel(b"hush"),
+            Deed::Hold(on) => self.tell_kernel(if on { b"hold" } else { b"go" }),
+            Deed::Music => self.said = "in plain text, name a song to hear it".into(),
+            Deed::Settings => self.said = "the settings are a window, and plain text has none; `sound 5` works here".into(),
+            Deed::Shell => self.shell(),
             Deed::Off => self.tell_kernel(b"off"),
             Deed::Restart => self.tell_kernel(b"restart"),
             Deed::Bring(_) | Deed::Close(_) | Deed::CloseAll | Deed::Fill(_) | Deed::Overview | Deed::Home | Deed::Space(_) => self.said = "there are no windows in plain text".into(),

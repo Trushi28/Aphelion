@@ -115,6 +115,8 @@ struct Singer {
     gain: Gain,
     loud: f32,
     paused: bool,
+    /// The user stopped it for a while, whatever the program itself wants.
+    held: bool,
     ends: Option<u64>,
 }
 
@@ -168,7 +170,7 @@ impl Chorus {
             Kind::Sing => {
                 let source = Source { block: vec![0; BLOCK * ring.frame], ring, shape, taken: 0, have: 0, used: 0, broken: false };
                 let loud = level(self.step);
-                self.singers.push(Singer { talk, name: request.name, source, stretch: Stretch::new(shape.rate), gain: Gain::new(loud), loud: 1.0, paused: false, ends: None });
+                self.singers.push(Singer { talk, name: request.name, source, stretch: Stretch::new(shape.rate), gain: Gain::new(loud), loud: 1.0, paused: false, held: false, ends: None });
             }
             Kind::Listen if self.record.is_none() => refuse(&talk, "this computer has no microphone"),
             Kind::Listen if (shape.rate, shape.channels, shape.form) != (48000, 2, Form::S16) => refuse(&talk, "the microphone gives 48000 pairs of 16-bit samples a second"),
@@ -191,7 +193,20 @@ impl Chorus {
                     self.listeners.clear();
                 }
                 b"rest" => return Ok(false),
-                _ => {}
+                other => {
+                    let text = String::from_utf8_lossy(other);
+                    match text.split_once(' ') {
+                        None if other == b"hold" || other == b"go" => self.singers.iter_mut().for_each(|s| s.held = other == b"hold"),
+                        Some(("hold", name)) => self.singers.iter_mut().filter(|s| s.name == name).for_each(|s| s.held = true),
+                        Some(("go", name)) => self.singers.iter_mut().filter(|s| s.name == name).for_each(|s| s.held = false),
+                        Some(("end", name)) => {
+                            self.singers.iter().filter(|s| s.name == name).map(|s| &s.talk).chain(self.listeners.iter().filter(|l| l.name == name).map(|l| &l.talk)).for_each(|talk| refuse(talk, sound::HUSHED));
+                            self.singers.retain(|s| s.name != name);
+                            self.listeners.retain(|l| l.name != name);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -200,7 +215,7 @@ impl Chorus {
         let Some(deck) = &self.play else { return Ok(()) };
         let mut sum = [[0.0f32; 2]; PERIOD];
         for s in &mut self.singers {
-            if s.paused || s.ends.is_some() {
+            if s.paused || s.held || s.ends.is_some() {
                 continue;
             }
             let mut own = [[0.0f32; 2]; PERIOD];
@@ -326,7 +341,7 @@ impl Chorus {
 
     fn tell(&mut self) -> Result<()> {
         let mut now = format!("sound\t{}\t{}\t", self.step, self.bars);
-        for (sign, name) in self.singers.iter().map(|s| (if s.paused { '=' } else { '+' }, &s.name)).chain(self.listeners.iter().map(|l| ('*', &l.name))) {
+        for (sign, name) in self.singers.iter().filter(|s| !s.name.is_empty()).map(|s| (if s.paused || s.held { '=' } else { '+' }, &s.name)).chain(self.listeners.iter().map(|l| ('*', &l.name))) {
             if now.len() + name.len() + 2 > aphelion::channel::MAX_BYTES {
                 break;
             }

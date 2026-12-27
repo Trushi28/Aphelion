@@ -49,6 +49,21 @@ impl Clock {
         format!("{}:{:02}", self.hour, self.minute)
     }
 
+    pub fn month_and_year(&self) -> String {
+        format!("{} {}", MONTHS[(self.month as usize - 1) % 12], self.year)
+    }
+
+    /// On which day of the week the month begins, counted from Monday, and how many days it has.
+    pub fn month_shape(&self) -> (u32, u32) {
+        let leap = self.year % 4 == 0 && (self.year % 100 != 0 || self.year % 400 == 0);
+        let days = match self.month {
+            2 => 28 + leap as u32,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        ((self.weekday + 3 + 36 - self.day) % 7, days)
+    }
+
     pub fn date(&self) -> String {
         format!("{}, {} {} {}", DAYS[self.weekday as usize % 7], self.day, MONTHS[(self.month as usize - 1) % 12], self.year)
     }
@@ -65,6 +80,15 @@ mod tests {
         assert_eq!((c.date().as_str(), c.time().as_str()), ("Saturday, 26 December 2026", "19:33"));
         assert_eq!(Clock::here(1_798_293_780, -15 * 60).time(), "23:03");
         assert_eq!(Clock::here(0, -60).time(), "0:00");
+    }
+
+    #[test]
+    fn months_begin_on_the_right_day() {
+        let shape = |at| Clock::at(at).month_shape();
+        assert_eq!([shape(1_798_293_780), shape(951_782_400), shape(4_107_542_399), shape(0)], [(1, 31), (1, 29), (0, 28), (3, 31)]);
+        for day in 0..31u64 {
+            assert_eq!(shape(1_798_293_780 - 25 * 86400 + day * 86400), (1, 31), "{day}");
+        }
     }
 
     #[test]

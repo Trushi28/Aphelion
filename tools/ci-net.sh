@@ -374,7 +374,7 @@ if name in MODELS:
         left = [n for n in ("short.bin", "drip.bin", "turning", "nowhere") if m.kept(n) is not None]
         check(not left, f"nothing half is left on the disk {left or ''}")
         h = next(h for p, h, _ in Server.asked if p == "/small.txt")
-        check(h.get("Host") == base and h.get("User-Agent") == "aphelion", "it asks politely")
+        check(h.get("Host") == base and h.get("User-Agent") == "Mozilla/5.0 (compatible; Visit/1.0)", "it asks politely")
 elif name == "secret":
     made = Papers()
 

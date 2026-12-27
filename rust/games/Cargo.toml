@@ -1,0 +1,12 @@
+[package]
+name = "games"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "Snake and Pacman in windows; the rules are the C ones in userland/games"
+
+[dependencies]
+aphelion = { path = "../aphelion" }
+halo = { path = "../halo" }

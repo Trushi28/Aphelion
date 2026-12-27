@@ -267,18 +267,18 @@ static u32 pick_idle_core(u32 me) {
     return ~0u;
 }
 
-static u32 pick_preemptible_core(u32 me, int ring) {
+static u32 pick_preemptible_core(u32 me, const Satellite& woken) {
     u32 n = __atomic_load_n(&g_core_count, __ATOMIC_ACQUIRE);
     if (n == 0) return ~0u;
     u32 start = __atomic_fetch_add(&g_rotor, 1u, __ATOMIC_RELAXED);
     u32 best = ~0u;
-    int best_ring = ring;
+    int best_ring = -1;
     for (u32 k = 0; k < n; ++k) {
         u32 c = g_core_ids[(start + k) % n];
         if (c == me) continue;
         Satellite* cur = g_current[c];
         if (!cur || cur == &g_idle[c]) continue;
-        if (mlfq::preempts(ring, cur->ring) && cur->ring > best_ring) {
+        if (mlfq::preempts(woken, *cur) && cur->ring > best_ring) {
             best = c;
             best_ring = cur->ring;
         }
@@ -324,9 +324,9 @@ static void place(Satellite* s, u32 me) {
         return;
     }
     Satellite* cur = g_current[me];
-    bool local_preempt = cur && cur != &g_idle[me] && mlfq::preempts(s->ring, cur->ring);
+    bool local_preempt = cur && cur != &g_idle[me] && mlfq::preempts(*s, *cur);
     if (!local_preempt) {
-        u32 remote = pick_preemptible_core(me, s->ring);
+        u32 remote = pick_preemptible_core(me, *s);
         if (remote != ~0u) {
             g_lock[remote].lock();
             g_runq[remote].push(s);
@@ -415,6 +415,7 @@ static bool build_satellite(Satellite* s, const char* name, EntryFn entry, void*
     s->entry = entry;
     s->arg = arg;
     s->owner = nullptr;
+    s->prompt = false;
     mlfq::enter(*s, ring);
     s->in_use = true;
 
@@ -876,6 +877,15 @@ u32 current_id() {
 int current_ring() {
     Satellite* cur = current();
     return cur ? cur->ring : -1;
+}
+
+bool set_prompt(u32 id) {
+    for (auto& s : g_pool) {
+        if (!id || !__atomic_load_n(&s.in_use, __ATOMIC_ACQUIRE) || s.id != id) continue;
+        __atomic_store_n(&s.prompt, true, __ATOMIC_RELEASE);
+        return true;
+    }
+    return false;
 }
 
 u64 boosts() { return __atomic_load_n(&g_boosts, __ATOMIC_RELAXED); }

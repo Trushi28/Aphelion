@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use canvas::paint::{Canvas, Sheet, paint, solid};
 use canvas::path::{floor, round};
 use canvas::shapes::Corners;
-use canvas::shell::{HIDDEN, IN_FRONT, MOST_SPACES, News, Order, Role};
+use canvas::shell::{HIDDEN, IN_FRONT, MOST_SPACES, News, Order, Role, Taste};
 use canvas::talk::{Ask, HELD_ALT, HELD_CTRL, HELD_SHIFT, HELD_STAR, How, Key, Say, Seat, Shape, Step, Tell, Touch as Point};
 use canvas::{Area, Areas, Face, Writer};
 
@@ -134,6 +134,7 @@ pub struct Stage<'a> {
     look: Look,
     writer: Writer<'a>,
     sky: Sheet,
+    taste: Taste,
     windows: Vec<Window>,
     front: Option<Id>,
     shell: Option<Id>,
@@ -193,7 +194,8 @@ impl Window {
             None => 1,
             Some(Role::Strip) => 2,
             Some(Role::Note) => 3,
-            Some(Role::Card) => 4,
+            Some(Role::Panel) => 4,
+            Some(Role::Card) => 5,
         }
     }
 
@@ -211,7 +213,8 @@ impl<'a> Stage<'a> {
             screen,
             look: Look::new(scale),
             writer,
-            sky: look::sky(w, h),
+            sky: look::sky(w, h, 0),
+            taste: Taste::default(),
             windows: Vec::new(),
             front: None,
             shell: None,
@@ -295,6 +298,11 @@ impl<'a> Stage<'a> {
             Role::Strip => Area::new(0, s.h - h.min(s.h / 4), s.w, h.min(s.h / 4)),
             Role::Note => Area::new(s.w - w - gap, gap, w, h),
             Role::Card => Area::new((s.w - w) / 2, (s.h - h) / 3, w, h),
+            Role::Panel => {
+                let room = self.room();
+                let h = h.min(room.h - 2 * gap);
+                Area::new(s.w - w - gap, room.bottom() - h - gap, w, h)
+            }
         }
     }
 
@@ -353,7 +361,7 @@ impl<'a> Stage<'a> {
     }
 
     fn front_from_the_top(&mut self) {
-        let next = self.windows.iter().rev().find(|w| w.usable() && matches!(w.role, None | Some(Role::Card)));
+        let next = self.windows.iter().rev().find(|w| w.usable() && matches!(w.role, None | Some(Role::Card | Role::Panel)));
         let next = next.or_else(|| self.windows.iter().find(|w| w.usable() && w.role == Some(Role::Home))).map(|w| w.id);
         match next {
             Some(id) => self.bring(id),
@@ -435,6 +443,7 @@ impl<'a> Stage<'a> {
             Order::Space(space) => self.go_to_space(space),
             Order::Send { id, space } => self.send_to_space(id, space),
             Order::Overview => self.overview(),
+            Order::Taste(taste) => self.take_taste(taste),
         }
     }
 
@@ -858,19 +867,63 @@ impl<'a> Stage<'a> {
         }
     }
 
-    fn set_scale(&mut self, scale: u16) {
-        let old = self.look.scale;
-        if scale == old {
-            return;
+    fn take_taste(&mut self, taste: Taste) {
+        let old = core::mem::replace(&mut self.taste, taste);
+        if old.sky != taste.sky {
+            self.sky = look::sky(self.screen.w, self.screen.h, taste.sky);
+            self.damage.add(self.screen);
         }
+        if old.scale != taste.scale {
+            self.set_scale(self.own_scale());
+        }
+    }
+
+    fn own_scale(&self) -> u16 {
+        if self.taste.scale == 0 { Stage::scale_for(self.screen.h) } else { self.taste.scale }
+    }
+
+    fn set_scale(&mut self, scale: u16) {
+        if scale != self.look.scale {
+            self.arrange(self.screen, scale);
+        }
+    }
+
+    pub fn scale(&self) -> u16 {
+        self.look.scale
+    }
+
+    /// The screen has another size now, and everything on it finds a place there.
+    pub fn resize(&mut self, w: i32, h: i32) {
+        if self.switch.is_some() {
+            self.end_switch(false);
+        }
+        self.hold = Hold::Nothing;
+        self.ghost = None;
+        self.sky = look::sky(w, h, self.taste.sky);
+        self.damage = Areas::new();
+        let scale = if h == self.screen.h { self.look.scale } else { Stage::scale_for(h) };
+        let scale = if self.taste.scale == 0 { scale } else { self.look.scale };
+        self.pointer = (self.pointer.0 * w as f32 / self.screen.w as f32, self.pointer.1 * h as f32 / self.screen.h as f32);
+        self.arrange(Area::new(0, 0, w, h), scale);
+    }
+
+    fn arrange(&mut self, screen: Area, scale: u16) {
+        let (old, bar, before) = (self.look.scale, self.look.bar, self.room());
+        let was = core::mem::replace(&mut self.screen, screen);
         self.look = Look::new(scale);
         self.pointers.clear();
         let by = |v: i32| (v as i64 * scale as i64 / old as i64) as i32;
-        for i in 0..self.windows.len() {
+        let (shell, others): (Vec<usize>, Vec<usize>) = (0..self.windows.len()).partition(|&i| self.windows[i].role.is_some());
+        for i in shell.into_iter().chain(others) {
             let w = &self.windows[i];
-            let free = Area::new(w.free.x, w.free.y, by(w.free.w), by(w.free.h));
+            let in_sight = w.free.x >= 0 && w.free.y >= bar && w.free.right() <= before.w && w.free.bottom() <= before.h;
+            let along = |at: i32, long: i32, was: i32, now: i32| at + ((now - was) as i64 * (at + long / 2).clamp(0, was) as i64 / was.max(1) as i64) as i32;
+            let (wide, high) = (by(w.free.w), by(w.free.h));
+            let free = Area::new(along(w.free.x, w.free.w, was.w, screen.w) - (wide - w.free.w) / 2, along(w.free.y, w.free.h, was.h, screen.h) - (high - w.free.h) / 2, wide, high);
             let (least, most) = ((by(w.least.0), by(w.least.1)), (if w.most.0 == i32::MAX { i32::MAX } else { by(w.most.0) }, if w.most.1 == i32::MAX { i32::MAX } else { by(w.most.1) }));
             let free = if w.role.is_some() { free } else { self.fitted(free, least, most) };
+            let room = self.room();
+            let free = if was == screen && !in_sight { free } else { Area::new(free.x.min(room.w - free.w - self.look.gap).max(0), free.y.min(room.h - free.h - self.look.gap).max(self.look.bar), free.w, free.h) };
             let body = w.role.map_or_else(|| self.place(w.fill, free), |r| self.role_area(r, (by(w.wished.0), by(w.wished.1))));
             let w = &mut self.windows[i];
             w.wished = (by(w.wished.0), by(w.wished.1));
@@ -887,7 +940,7 @@ impl<'a> Stage<'a> {
 
     fn other_scale(&mut self, way: i32) {
         let at = SCALES.iter().position(|&s| s >= self.look.scale).unwrap_or(0) as i32;
-        let next = if way == 0 { Stage::scale_for(self.screen.h) } else { SCALES[within(at + way, 0, SCALES.len() as i32 - 1) as usize] };
+        let next = if way == 0 { self.own_scale() } else { SCALES[within(at + way, 0, SCALES.len() as i32 - 1) as usize] };
         self.set_scale(next);
     }
 
@@ -1360,6 +1413,11 @@ impl<'a> Stage<'a> {
         true
     }
 
+    fn speed(&self) -> f32 {
+        const SPEED: [f32; 9] = [0.35, 0.5, 0.65, 0.8, 1.0, 1.25, 1.55, 1.95, 2.5];
+        SPEED[(self.taste.speed.max(1) as usize - 1).min(SPEED.len() - 1)]
+    }
+
     pub fn feel(&mut self, s: &Sense) {
         match s.kind {
             Kind::Key => self.key(s),
@@ -1372,12 +1430,12 @@ impl<'a> Stage<'a> {
             Kind::Button => self.release(s.code as u8),
             Kind::Move => {
                 let gone = canvas::path::root((s.a as f32) * (s.a as f32) + (s.b as f32) * (s.b as f32));
-                let gain = (0.9 + gone / 14.0).min(2.6) * self.look.scale as f32 / 100.0;
+                let gain = (0.9 + gone / 14.0).min(2.6) * self.look.scale as f32 / 100.0 * self.speed();
                 self.go(self.pointer.0 + s.a as f32 * gain, self.pointer.1 + s.b as f32 * gain);
             }
             Kind::Place => self.go(s.a as f32 * self.screen.w as f32 / 65536.0, s.b as f32 * self.screen.h as f32 / 65536.0),
             Kind::Wheel => {
-                let step = self.look.by(60) as f32 / 120.0;
+                let step = self.look.by(60) as f32 / 120.0 * if self.taste.turned { -1.0 } else { 1.0 };
                 self.glide.stop();
                 self.roll(s.b as f32 * step, -s.a as f32 * step);
             }
@@ -1416,7 +1474,10 @@ impl<'a> Stage<'a> {
         for a in acts {
             let scale = self.look.scale as f32 / 100.0;
             match *a {
-                Act::Move { x, y } => self.go(self.pointer.0 + x * scale, self.pointer.1 + y * scale),
+                Act::Move { x, y } => {
+                    let scale = scale * self.speed();
+                    self.go(self.pointer.0 + x * scale, self.pointer.1 + y * scale);
+                }
                 Act::Press(b) => self.press(b, at),
                 Act::Release(b) => self.release(b),
                 Act::Roll { x, y } => {

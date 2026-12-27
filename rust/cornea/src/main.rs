@@ -88,6 +88,7 @@ struct Cornea<'a> {
     sheet: Shared,
     letters: Shared,
     pixels: usize,
+    size: (i32, i32),
     due: u64,
     flowing: bool,
     quiet_from: u64,
@@ -118,6 +119,26 @@ impl Cornea<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The window around this machine, or the screen itself, has another size now.
+    fn follow(&mut self) -> Result<()> {
+        loop {
+            let sheet = match self.parent.try_receive() {
+                Ok(m) if m.bytes == b"glass" => Shared::open(m.handles.into_iter().next().ok_or(Error::Invalid)?)?,
+                Ok(_) => continue,
+                Err(Error::NotReady) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let (w, h) = size_of(&self.glass, &sheet)?;
+            self.sheet = sheet;
+            self.pixels = w as usize * h as usize * 4;
+            if (w, h) != self.size {
+                self.size = (w, h);
+                self.stage.resize(w, h);
+            }
+            println!("[cornea] drawing on {w}x{h} at {} percent", self.stage.scale());
+        }
     }
 
     fn feel(&mut self) -> Result<()> {
@@ -211,7 +232,7 @@ impl Cornea<'_> {
 
     fn wait(&mut self, at: u64) {
         let want = Ready::READABLE | Ready::HANGUP;
-        let mut watch = vec![Watch::new(&self.line.0, want), Watch::new(&self.shell.0, want), Watch::new(&self.senses.0, want)];
+        let mut watch = vec![Watch::new(&self.line.0, want), Watch::new(&self.shell.0, want), Watch::new(&self.senses.0, want), Watch::new(&self.parent.0, want)];
         watch.extend(self.guests.iter().map(|g| Watch::new(&g.talk.0, if g.post.is_empty() { want } else { want | Ready::WRITABLE })));
         let frame = (self.stage.is_dirty() || self.stage.moving()).then_some(self.due);
         let quiet = self.guests.is_empty().then_some(self.quiet_from + QUIET);
@@ -226,6 +247,7 @@ impl Cornea<'_> {
     fn keep(&mut self) -> Result<()> {
         loop {
             self.stage.step(now());
+            self.follow()?;
             self.welcome(true)?;
             self.welcome(false)?;
             self.feel()?;
@@ -270,19 +292,24 @@ fn obey(stage: &mut Stage<'_>, g: &mut Guest, m: Message, most: usize) -> bool {
     true
 }
 
+fn size_of(glass: &Stream, sheet: &Shared) -> Result<(i32, i32)> {
+    let mut facts = [0u8; FACTS];
+    glass.try_read(&mut facts)?;
+    let side = |at: usize| i32::from_le_bytes([facts[at], facts[at + 1], facts[at + 2], facts[at + 3]]);
+    let (w, h) = (side(0), side(4));
+    if w <= 0 || h <= 0 || sheet.len() / 4 < w as usize * h as usize {
+        return Err(Error::Invalid);
+    }
+    Ok((w, h))
+}
+
 fn run(start: Start) -> Result<()> {
     let parent = start.parent.ok_or(Error::Invalid)?;
     let mut handles = parent.receive()?.handles.into_iter();
     let mut next = || handles.next().ok_or(Error::Invalid);
     let (line, glass, sheet, senses, shell) = (Channel(next()?), Stream(next()?), Shared::open(next()?)?, Stream(next()?), Channel(next()?));
-    let mut facts = [0u8; FACTS];
-    glass.try_read(&mut facts)?;
-    let side = |at: usize| i32::from_le_bytes([facts[at], facts[at + 1], facts[at + 2], facts[at + 3]]);
-    let (w, h) = (side(0), side(4));
+    let (w, h) = size_of(&glass, &sheet)?;
     let pixels = w as usize * h as usize;
-    if w <= 0 || h <= 0 || sheet.len() / 4 < pixels {
-        return Err(Error::Invalid);
-    }
     let letters = Shared::new(LETTERS.len())?;
     letters.write(0, LETTERS);
     let writer = Writer::new(Letters::open(LETTERS).ok_or(Error::Invalid)?);
@@ -302,6 +329,7 @@ fn run(start: Start) -> Result<()> {
         sheet,
         letters,
         pixels: pixels * 4,
+        size: (w, h),
         due: 0,
         flowing: false,
         quiet_from: now(),

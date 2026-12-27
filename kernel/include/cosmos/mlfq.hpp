@@ -14,6 +14,7 @@ struct Account {
     int ring = 0;
     u32 slice_left = 0;
     u32 allot_left = 0;
+    bool prompt = false;
 };
 
 constexpr int clamp_ring(int r) { return r < 0 ? 0 : (r >= RINGS ? RINGS - 1 : r); }
@@ -44,12 +45,17 @@ constexpr Verdict on_tick(Account& a) {
 }
 
 constexpr void on_wake(Account& a, u64 slept_ticks) {
-    if (slept_ticks >= WAKE_PROMOTE_TICKS && a.ring > 0) enter(a, a.ring - 1);
+    if (a.prompt) enter(a, 0);
+    else if (slept_ticks >= WAKE_PROMOTE_TICKS && a.ring > 0) enter(a, a.ring - 1);
 }
 
 constexpr void on_boost(Account& a) { enter(a, 0); }
 
 constexpr bool preempts(int woken_ring, int running_ring) { return woken_ring < running_ring; }
+
+constexpr bool preempts(const Account& woken, const Account& running) {
+    return preempts(woken.ring, running.ring) || (woken.ring == running.ring && woken.prompt && !running.prompt);
+}
 
 static_assert(SLICE[0] > 0 && SLICE[RINGS - 1] > 0, "every ring needs a time slice");
 static_assert(ALLOTMENT[RINGS - 1] == 0, "the last ring must not demote any further");

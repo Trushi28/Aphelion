@@ -390,6 +390,7 @@ Limits:
 - `waveOutSetVolume` takes the louder of the two sides; there is no balance. The volume belongs to the program and does not change the Desk's loudness.
 - Reports to a window or a thread (`CALLBACK_WINDOW`, `CALLBACK_THREAD`) are refused, as there are no windows yet.
 - `PlaySound` does not know resources or the names of system sounds, and plays no default sound for a missing file.
+- A sound of less than two seconds from `PlaySound` is heard but not listed among the voices.
 - No recording (`waveIn`), no MIDI, no DirectSound, XAudio2 or WASAPI. Many games use one of those.
 - Eight devices at once in one program, 256 headers waiting in each.
 

@@ -8,9 +8,9 @@ HALO_ISO="${HALO_ISO:-build/aphelion-halo.iso}"
 DESK_ISO="${DESK_ISO:-build/aphelion-desk.iso}"
 STELLARFS="${STELLARFS:-build/stellarfs}"
 PROGRAMS="${PROGRAMS:-build/rust}"
-SESSIONS="${SESSIONS:-drawn plain}"
+SESSIONS="${SESSIONS:-drawn plain mouse}"
 case "$ACCEL" in tcg|kvm) ;; *) echo "unknown ACCEL: $ACCEL (tcg or kvm)" >&2; exit 2 ;; esac
-export CORES ACCEL LOG_DIR HALO_ISO DESK_ISO
+export CORES ACCEL LOG_DIR HALO_ISO DESK_ISO STELLARFS
 DIR="$(mktemp -d)"
 trap 'rm -rf "$DIR"' EXIT
 mkdir -p "$LOG_DIR" "$DIR/web"
@@ -19,6 +19,8 @@ cat > "$DIR/web/index.html" <<'H'
 <!doctype html><title>First page</title><nav><a href=/no>menu</a></nav><main><h1>First page</h1><p><a href="second.html">The first link on this page leads to the second page, and it is long enough to click on</a></p><p>Some <b>words</b> to read, so that the menu is left away: Aphelion shows pages as text, with links that work and nothing that runs behind your back.</p></main>
 H
 echo '<!doctype html><title>Second page</title><h1>Second page</h1><p>You are here.' > "$DIR/web/second.html"
+echo '<!doctype html><title>Ask</title><form action=/found.html><input type=hidden name=in value="all of it"><p><input name=q placeholder="What?"> <button name=go value=1>Find</button></form><form action=/post method=post><p><input name=word> <input type=submit value=Send></form>' > "$DIR/web/ask.html"
+echo '<!doctype html><title>Moved</title><meta http-equiv=refresh content="0; url=/second.html">' > "$DIR/web/found.html"
 printf 'milk\nbread\n' > "$DIR/shopping.txt"
 
 fs() { "$STELLARFS" "$@" >"$DIR/fs.log" 2>&1 || { cat "$DIR/fs.log"; exit 1; }; }
@@ -40,11 +42,26 @@ W, H = 1280, 800
 proc = None
 
 
+asked = []
+
+
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def do_GET(self):
+        asked.append(self.path)
+        super().do_GET()
 
+    def do_POST(self):
+        asked.append(self.path + " " + self.rfile.read(int(self.headers["Content-Length"])).decode())
+        self.send_response(303)
+        self.send_header("Location", "/second.html")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+mouse = session == "mouse"
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=web))
 threading.Thread(target=server.serve_forever, daemon=True).start()
 SITE = "10.0.2.2:%d" % server.server_port
@@ -80,10 +97,15 @@ def connect(path):
 
 cpu = ["-enable-kvm", "-cpu", "host,+invtsc"] if accel == "kvm" else ["-cpu", "max"]
 serial_path, qmp_path, disk = (os.path.join(directory, n) for n in ("serial", "qmp", "disk.img"))
+if mouse:
+    page = os.path.join(directory, "places.html")
+    with open(page, "w") as f:
+        f.write('<!doctype html><title>My places</title><h1>My places</h1><p><a href="http://%s/">This is a page of my own, and this whole line leads to a site in the web</a>' % SITE)
+    subprocess.run([os.environ["STELLARFS"], "put", disk, "/r/places.html", page], check=True, stdout=subprocess.DEVNULL)
 proc = subprocess.Popen(["qemu-system-x86_64", "-M", "q35", *cpu, "-m", "768M", "-smp", cores, "-display", "none", "-no-reboot", "-vga", "none",
                          "-device", "VGA,edid=on,xres=%d,yres=%d" % (W, H), "-serial", "unix:%s,server=on,wait=off" % serial_path, "-qmp", "unix:%s,server=on,wait=off" % qmp_path,
-                         "-cdrom", os.environ["HALO_ISO" if session == "drawn" else "DESK_ISO"], "-boot", "d", "-drive", "file=%s,if=none,id=d0,format=raw" % disk, "-device", "virtio-blk-pci,drive=d0",
-                         "-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0", "-device", "usb-kbd,bus=xhci.0",
+                         "-cdrom", os.environ["DESK_ISO" if session == "plain" else "HALO_ISO"], "-boot", "d", "-drive", "file=%s,if=none,id=d0,format=raw" % disk, "-device", "virtio-blk-pci,drive=d0",
+                         "-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0", *([] if mouse else ["-device", "usb-kbd,bus=xhci.0"]),
                          "-audiodev", "none,id=a", "-device", "ich9-intel-hda", "-device", "hda-duplex,audiodev=a", "-netdev", "user,id=n", "-device", "virtio-net-pci,netdev=n,id=net0"],
                         stdout=subprocess.DEVNULL, stderr=open(os.path.join(directory, "err"), "wb"))
 serial = connect(serial_path)
@@ -170,17 +192,27 @@ def event(*events):
     tell("input-send-event", events=list(events))
 
 
+def press(down):
+    event({"type": "btn", "data": {"down": down, "button": "left"}})
+
+
+def move(x, y):
+    event({"type": "abs", "data": {"axis": "x", "value": (x * 32768 + 16384) // W}}, {"type": "abs", "data": {"axis": "y", "value": (y * 32768 + 16384) // H}})
+
+
 def click(x, y):
     since = len(transcript)
-    event({"type": "abs", "data": {"axis": "x", "value": (x * 32768 + 16384) // W}}, {"type": "abs", "data": {"axis": "y", "value": (y * 32768 + 16384) // H}})
+    move(x, y)
     pump(0.08)
     for down in (True, False):
-        event({"type": "btn", "data": {"down": down, "button": "left"}})
+        press(down)
         pump(0.05)
     return since
 
 
 def keys(*names):
+    if mouse:
+        finish("this session has no keys")
     since = len(transcript)
     for down, order in ((True, names), (False, names[::-1])):
         for n in order:
@@ -201,6 +233,12 @@ def say(text):
     return keys("ret")
 
 
+def tap(text):
+    for c in text:
+        keys("shift", "semicolon") if c == ":" else keys(NAMES.get(c, c))
+    return keys("ret")
+
+
 def line(text):
     since = len(transcript)
     serial.setblocking(True)
@@ -209,18 +247,95 @@ def line(text):
     return since
 
 
+def window(title, since):
+    return int(expect(r'\[halo\] window (\d+) is "%s"' % title, "a window called " + title, since)[1])
+
+
 exec(compile(open(os.path.join(directory, "..", session + ".py")).read(), session + ".py", "exec"))
 finish()
 print("ok (halo %s, %s, %s core(s))" % (session, accel, cores))
 PY
 
+cat > "$DIR/mouse.py" <<'PY'
+STRIP = H - 23
+FOOD, CORNER, LINK = 0xFF9E64, 0x171D2D, 0x7FB2FF
+TILE = 30
+
+
+def find(colour, shot, top=0, wide=1):
+    raw, want = shot.data, colour.to_bytes(3, "big") * wide
+    i = raw.find(want, top * W * 3)
+    while i >= 0 and i % 3:
+        i = raw.find(want, i + 1)
+    return None if i < 0 else (i // 3 % W, i // 3 // W)
+
+
+def menu(column, row):
+    click(26, STRIP)
+    pump(0.5)
+    return click(397 + 121 * column, 228 + 116 * row)
+
+
+expect(r"\[halo\] \d+ things can be opened", "the things on the disk", 0, 25)
+expect(r"\[usb\] ready: 0 keyboard\(s\), 1 pointer\(s\)", "a pointer and no keyboard", 0)
+expect(r"\[halo\] online", "the network", 0)
+pump(0.5)
+
+since = click(896, 479)
+expect(r"\[desk\] page shopping.txt", "the page that was clicked", since)
+window("Desk.*", since)
+
+since = menu(4, 1)
+expect(r"\[halo\] started visit .*places", "the page of links from the tiles over the window", since)
+expect(r"visit: .* is here, 2 blocks and 1 links", "that page", since)
+shot = until(lambda s: find(LINK, s, 100), "the link on that page")
+shoot("places")
+x, y = find(LINK, shot, 100)
+since = click(x + 40, y + 4)
+expect(r"visit: .* is here, \d+ blocks", "the site behind the link", since)
+if "/" not in asked:
+    finish("the site was never asked for its page")
+shoot("site")
+
+since = menu(0, 1)
+window("Snake", since)
+expect(r"snake: is here, best 0", "a game that was never played", since)
+corner = find(CORNER, until(lambda s: find(CORNER, s, 0, TILE), "the board"), 0, TILE)
+
+
+def food_of(shot):
+    for y in range(16):
+        for x in range(24):
+            if shot.at(corner[0] + x * TILE + 8, corner[1] + y * TILE + 16) == FOOD:
+                return x, y
+    return None
+
+
+for round in range(3):
+    food = food_of(until(food_of, "something to eat"))
+    move(corner[0] + food[0] * TILE + 15, corner[1] + food[1] * TILE + 15)
+    press(True)
+    until(lambda s: food_of(s) != food, "the snake where the pointer led it", 12)
+    press(False)
+    if round == 1:
+        shoot("snake")
+points = int(expect(r"snake: over with (\d+)", "the end at the wall", since, 12)[1])
+if points < 30:
+    finish("three pieces of food gave %d points" % points)
+shoot("over")
+since = menu(0, 1)
+expect(r"snake: is here, best %d" % points, "the best game being kept", since)
+since = menu(1, 1)
+window("Pacman", since)
+since = click(400, 650)
+expect(r"pacman: begins", "the other game", since)
+pump(3)
+shoot("pacman")
+PY
+
 cat > "$DIR/drawn.py" <<'PY'
 STRIP = H - 23
 GREEN = 0x2F6F4F
-
-
-def window(title, since):
-    return int(expect(r'\[halo\] window (\d+) is "%s"' % title, "a window called " + title, since)[1])
 
 
 def is_text(shot):
@@ -233,7 +348,7 @@ expect(r"\[halo\] online", "the network", 0)
 expect(r"\[usb\] ready: 1 keyboard\(s\), 1 pointer\(s\)", "a keyboard and a pointer", 0)
 pump(0.5)
 
-since = click(640, 363)
+since = click(640, 479)
 card = window("swatch 1", since)
 until(lambda s: s.at(640, 400) == GREEN, "the window of the program that was clicked")
 since = keys("o")
@@ -271,6 +386,17 @@ window("hello", since)
 since = keys("ret")
 expect(r"\[halo\] window \d+ is gone", "Enter closes the window of a program that is finished", since)
 
+since = say("shell")
+shell = window("Shell", since)
+expect(r"\[halo\] sound", "a start that is over", 0)
+pump(0.6)
+since = tap("run hello")
+expect(r"\[Shell\] aphelion .* run hello", "the line that was typed", since)
+expect(r"\[Shell\] runs apps:hello", "a program started from the shell", since)
+pump(0.4)
+since = tap("leave")
+expect(r"\[halo\] window %d is gone" % shell, "the shell closing when it is told to", since)
+
 since = say(SITE)
 expect(r"visit: http://%s is here, 3 blocks and 1 links" % re.escape(SITE), "the first page without its menu", since)
 window("Visit", since)
@@ -280,6 +406,24 @@ expect(r"visit: http://%s/second.html is here" % re.escape(SITE), "the page behi
 pump(0.3)
 since = keys("alt", "left")
 expect(r"visit: http://%s is here" % re.escape(SITE), "the way back", since)
+
+since = say(SITE + "/ask.html")
+expect(r"visit: http://%s/ask.html is here" % re.escape(SITE), "a page with forms", since)
+pump(0.3)
+keys("tab")
+since = tap("moon and sun")
+expect(r"visit: http://%s/second.html is here" % re.escape(SITE), "the page that the found page sends people on to", since)
+if "/found.html?in=all+of+it&q=moon+and+sun&go=1" not in asked:
+    finish("the form was not sent as it should be: %s" % asked)
+since = keys("alt", "left")
+expect(r"visit: http://%s/ask.html is here" % re.escape(SITE), "the way back to the forms", since)
+pump(0.2)
+for _ in range(3):
+    keys("tab")
+since = tap("hello")
+expect(r"visit: http://%s/second.html is here" % re.escape(SITE), "the page after a form that posts", since)
+if "/post word=hello" not in asked:
+    finish("the form was not posted: %s" % asked)
 
 since = say("sound 3")
 expect(r"\[halo\] sound 3", "a softer sound", since)
@@ -335,6 +479,20 @@ since = line("\r")
 expect(r"Any key goes back to Halo", "the end of the program", since)
 since = line(" ")
 expect(r"Say what you want", "Halo again", since)
+since = line("shell\r")
+expect(r"Helm, the shell", "the shell as text", since)
+since = line("orbit | order id | first 2\r")
+expect(r"@2 .*\n.*2 rows", "rows about the kernel's own work", since)
+since = line("about\r")
+expect(r"kernel\s+Aphelion", "a page from the kernel", since)
+since = line("hello\r")
+expect(r"hello from a C\+\+ APX program", "a program in the shell", since)
+since = line("hello | count\r")
+expect(r"@1\s+1\s+6\s+29\s+29", "what a program wrote, as rows", since)
+since = line("open notes.txt\r")
+expect(r"the text screen has no windows", "an honest answer", since)
+since = line("leave\r")
+expect(r"the shell is closed", "Halo after the shell", since)
 since = line("louder\r")
 expect(r"sound 8", "a louder sound", since)
 since = line(SITE + "\r")
@@ -345,6 +503,15 @@ expect(r"You are here", "the second page", since)
 expect(r"a number opens that link", "the question again", since)
 since = line("back\r")
 expect(r"leads.*\s.*\[1\]", "the first page again", since)
+expect(r"a number opens that link", "the question again", since)
+since = line("\r")
+expect(r"Say what you want", "Halo again", since)
+since = line(SITE + "/ask.html\r")
+expect(r"\[f2: What\?\] \[f3: Find\]", "fields with their numbers", since)
+since = line("f2 a star\r")
+expect(r"You are here", "the page after the form", since)
+if "/found.html?in=all+of+it&q=a+star&go=1" not in asked:
+    finish("the form was not sent as it should be: %s" % asked)
 expect(r"a number opens that link", "the question again", since)
 since = line("\r")
 expect(r"Say what you want", "Halo again", since)

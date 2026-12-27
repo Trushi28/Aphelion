@@ -60,7 +60,7 @@ pub enum Pitch {
     Hit(Hit),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Note {
     pub from: u64,
     pub frames: u32,
@@ -277,8 +277,8 @@ struct Sounding {
     sink: f32,
 }
 
-pub struct Player<'a> {
-    tune: &'a Tune,
+pub struct Player<T> {
+    tune: T,
     next: usize,
     at: u64,
     now: Vec<Sounding>,
@@ -290,8 +290,8 @@ fn fade(half: f32) -> f32 {
     if half == 0.0 { 1.0 } else { 1.0 - core::f32::consts::LN_2 / (half * RATE as f32) }
 }
 
-impl Player<'_> {
-    pub fn new(tune: &Tune) -> Player<'_> {
+impl<T: core::ops::Deref<Target = Tune>> Player<T> {
+    pub fn new(tune: T) -> Player<T> {
         let wave = (0..=WAVE).map(|n| sine(n as f64 / WAVE as f64) as f32).collect();
         Player { tune, next: 0, at: 0, now: Vec::new(), wave, dice: 0x2545_F491 }
     }
@@ -300,7 +300,14 @@ impl Player<'_> {
         self.at
     }
 
-    fn start(&mut self, note: &Note) {
+    /// What was sounding there is not heard; the notes that begin later are.
+    pub fn go_to(&mut self, frame: u64) {
+        self.at = frame;
+        self.next = self.tune.notes.partition_point(|n| n.from < frame);
+        self.now.clear();
+    }
+
+    fn start(&mut self, note: Note) {
         let timbre = note.voice.timbre();
         let whole = 9000.0 * note.loud;
         let mut s = Sounding {
@@ -341,7 +348,7 @@ impl Player<'_> {
     }
 
     fn frame(&mut self) -> Option<[f32; 2]> {
-        while let Some(note) = self.tune.notes.get(self.next).filter(|n| n.from <= self.at) {
+        while let Some(note) = self.tune.notes.get(self.next).filter(|n| n.from <= self.at).copied() {
             self.next += 1;
             self.start(note);
         }
@@ -482,8 +489,8 @@ mod tests {
     fn overtones_nobody_could_hear_are_left_out() {
         let tune = read("pluck: b8 c").unwrap();
         let mut player = Player::new(&tune);
-        player.start(&tune.notes[0]);
-        player.start(&tune.notes[1]);
+        player.start(tune.notes[0]);
+        player.start(tune.notes[1]);
         assert_eq!((player.now[0].tones.len(), player.now[1].tones.len()), (2, 5));
     }
 

@@ -5,7 +5,7 @@
 #include <cosmos/cornea.hpp>
 #include <cosmos/desk_host.hpp>
 #include <cosmos/halo.hpp>
-#include <cosmos/helm.hpp>
+#include <cosmos/helm_rows.hpp>
 #include <cosmos/moons.hpp>
 #include <cosmos/nebula_realms.hpp>
 #include <cosmos/panes.hpp>
@@ -22,6 +22,8 @@ constexpr u32 ANSWER_COLS = 100;
 constexpr u32 LEAST_COLS = 24;
 constexpr u64 WORD_MS = 1500;
 constexpr u64 BARS_MS = 80;
+constexpr u32 VOICE_NAME = 48;
+constexpr const char* TABLES[] = {"orbit", "suns", "memory"};
 constexpr const char* PAGES[] = {"about", "orbit", "suns", "memory", "storage", "usb", "log", "comet"};
 
 u32 g_told = ~0u;
@@ -82,6 +84,47 @@ bool page_text(const char* line, u32 cols, Answer& to) {
     return true;
 }
 
+bool page_rows(const char* page, Answer& to) {
+    namespace rows = helm::rows;
+    static helm::Shell* sh = nullptr;
+    if (!sh) sh = helm::quiet_shell(ANSWER_COLS);
+    const helm::Command* command = sh ? helm::find_command(page) : nullptr;
+    rows::Table* t = command ? static_cast<rows::Table*>(kheap::alloc_zeroed(sizeof(rows::Table))) : nullptr;
+    if (!t) return false;
+    {
+        helm::Writer out(helm::Sink{nullptr, nullptr}, false, false);
+        helm::Io io{ out, out, nullptr, 0, false, nullptr, t, nullptr, 0 };
+        char name[16] = {};
+        mem::copy(name, page, cstr::length(page) < sizeof(name) ? cstr::length(page) : sizeof(name) - 1);
+        char* argv[] = { name, nullptr };
+        (void)command->fn(*sh, io, 1, argv);
+    }
+    {
+        helm::Writer w(helm::Sink{[](void* ctx, const char* s, u32 n) { static_cast<Answer*>(ctx)->add(s, n); }, &to}, false, false);
+        for (u32 c = 0; c < t->cols; ++c) {
+            if (c) w.put('\t');
+            w.num(static_cast<u64>(t->col[c].kind));
+            w.str(t->col[c].name);
+        }
+        for (u32 r = 0; r < t->rows; ++r) {
+            w.put('\n');
+            for (u32 c = 0; c < t->cols; ++c) {
+                if (c) w.put('\t');
+                if (rows::is_null(*t, r, c)) continue;
+                if (t->col[c].kind != rows::Kind::Text) { w.num(rows::num_at(*t, r, c)); continue; }
+                u32 n = 0;
+                const char* text = rows::text_at(*t, r, c, &n);
+                for (u32 i = 0; i < n; ++i) w.put(static_cast<u8>(text[i]) < 0x20 ? ' ' : text[i]);
+            }
+        }
+        w.str("\n#");
+        w.str(t->note);
+    }
+    rows::release(*t);
+    kheap::free(t);
+    return true;
+}
+
 bool moon_rows(Answer& to) {
     moons::Row* row = static_cast<moons::Row*>(kheap::alloc(sizeof(moons::Row) * moons::MOST));
     if (!row) return false;
@@ -137,6 +180,10 @@ void answer(lens::Table& table, lens::Lens line, const char* what, u32 bytes, co
         u32 n = bytes;
         const u32 cols = columns_of(what, n);
         bool good = (says(what, n, "moons") && moon_rows(a)) || (stage && acted(what, n, *stage, a));
+        for (const char* page : TABLES) {
+            const u32 name = static_cast<u32>(cstr::length(page));
+            good = good || (bytes == name + 5 && mem::compare(what, page, name) == 0 && says(what + name, 5, " rows") && page_rows(page, a));
+        }
         for (const char* page : PAGES) good = good || (says(what, n, page) && page_text(page, cols, a));
         if (good) reader = written_out(table, a);
         kheap::free(a.text);
@@ -154,9 +201,25 @@ bool tell_moon(const char* text, u32 bytes, const char* word) {
     return moons::tell(word, name);
 }
 
+bool tell_voice(const char* text, u32 bytes) {
+    if (says(text, bytes, "hold") || says(text, bytes, "go")) {
+        (void)chorus::tell(text, bytes);
+        return true;
+    }
+    constexpr const char* WORDS[] = {"hold ", "go ", "end "};
+    for (const char* word : WORDS) {
+        const u32 n = static_cast<u32>(cstr::length(word));
+        if (bytes <= n || bytes > n + VOICE_NAME || mem::compare(text, word, n) != 0) continue;
+        for (u32 i = n; i < bytes; ++i) if (static_cast<u8>(text[i]) < 0x20) return true;
+        (void)chorus::tell(text, bytes);
+        return true;
+    }
+    return false;
+}
+
 bool hear(lens::Table& table, lens::Lens line, const char* text, u32 bytes, const Stage* stage = nullptr) {
     if (bytes && text[0] == '?') answer(table, line, text + 1, bytes - 1, stage);
-    else if (tell_moon(text, bytes, "wake") || tell_moon(text, bytes, "rest")) {}
+    else if (tell_moon(text, bytes, "wake") || tell_moon(text, bytes, "rest") || tell_voice(text, bytes)) {}
     else if (says(text, bytes, "recall")) (void)comet::recall();
     else if (says(text, bytes, "desk")) panes::go_away();
     else if (says(text, bytes, "off")) power(false);

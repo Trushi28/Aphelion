@@ -41,14 +41,7 @@ const char* disk_text() {
     return g_facts.disk_note ? g_facts.disk_note : "";
 }
 
-u32 lerp(u32 a, u32 b, u32 t, u32 max) { return (a * (max - t) + b * t) / max; }
-
-u32 mix(u32 c0, u32 c1, u32 t, u32 max) {
-    u32 r = lerp((c0 >> 16) & 255, (c1 >> 16) & 255, t, max);
-    u32 g = lerp((c0 >> 8) & 255, (c1 >> 8) & 255, t, max);
-    u32 b = lerp(c0 & 255, c1 & 255, t, max);
-    return (r << 16) | (g << 8) | b;
-}
+constexpr u32 KEY_CELLS = 9;
 
 struct Text {
     char s[160];
@@ -65,36 +58,35 @@ struct Text {
     u32 cells() const { return utf8::cells(s, n); }
 };
 
-void logo(Writer& w) {
-    static const char* top[8] = {"\xE2\x96\x84\xE2\x96\x80\xE2\x96\x88", "\xE2\x96\x88\xE2\x96\x80\xE2\x96\x88", "\xE2\x96\x88 \xE2\x96\x88",
-                                 "\xE2\x96\x88\xE2\x96\x80\xE2\x96\x80", "\xE2\x96\x88  ", "\xE2\x96\x88", "\xE2\x96\x88\xE2\x96\x80\xE2\x96\x88",
-                                 "\xE2\x96\x88\xE2\x96\x84 \xE2\x96\x88"};
-    static const char* bottom[8] = {"\xE2\x96\x88\xE2\x96\x80\xE2\x96\x88", "\xE2\x96\x88\xE2\x96\x80\xE2\x96\x80", "\xE2\x96\x88\xE2\x96\x80\xE2\x96\x88",
-                                    "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x84", "\xE2\x96\x88\xE2\x96\x84\xE2\x96\x84", "\xE2\x96\x88", "\xE2\x96\x88\xE2\x96\x84\xE2\x96\x88",
-                                    "\xE2\x96\x88 \xE2\x96\x80\xE2\x96\x88"};
-    for (int line = 0; line < 2; ++line) {
-        w.str("  ");
-        for (u32 i = 0; i < 8; ++i) {
-            w.rgb(mix(palette::AMBER, palette::EMBER, i, 7));
-            w.str(line == 0 ? top[i] : bottom[i]);
-            w.put(' ');
-        }
-        w.reset();
-        w.put('\n');
+u32 fitting(const char* s, u32 n, u32 cells) {
+    if (utf8::cells(s, n) <= cells) return n;
+    u32 end = 0, gap = 0;
+    for (u32 i = 1; i < n && utf8::cells(s, i) <= cells; ++i) {
+        if ((static_cast<u8>(s[i]) & 0xC0) == 0x80) continue;
+        end = i;
+        if (s[i] == ' ') gap = i;
     }
+    return gap ? gap : end ? end : n;
 }
 
 void panel_row(Writer& w, const char* key, const Text& value, u32 inner) {
-    w.rgb(palette::MIST);
-    w.str("  \xE2\x94\x82 ");
-    w.rgb(palette::AMBER);
-    w.pad_to(key, 9);
-    w.rgb(palette::TEXT);
-    w.bytes(value.s, value.n);
-    u32 used = 1 + 9 + value.cells();
-    for (u32 i = used; i < inner; ++i) w.put(' ');
-    w.rgb(palette::MIST);
-    w.str(" \xE2\x94\x82\n");
+    const u32 room = inner > KEY_CELLS + 1 ? inner - KEY_CELLS - 1 : 1;
+    u32 at = 0;
+    do {
+        const char* part = value.s + at;
+        const u32 n = fitting(part, value.n - at, room);
+        w.rgb(palette::MIST);
+        w.str("  \xE2\x94\x82 ");
+        w.rgb(palette::AMBER);
+        w.pad_to(at ? "" : key, KEY_CELLS);
+        w.rgb(palette::TEXT);
+        w.bytes(part, n);
+        for (u32 i = 1 + KEY_CELLS + utf8::cells(part, n); i < inner; ++i) w.put(' ');
+        w.rgb(palette::MIST);
+        w.str(" \xE2\x94\x82\n");
+        at += n;
+        while (at < value.n && value.s[at] == ' ') ++at;
+    } while (at < value.n);
     w.reset();
 }
 
@@ -105,7 +97,7 @@ constexpr u32 PANEL_ROWS = 7;
 void set_facts(const Facts& f) { g_facts = f; }
 const Facts& facts() { return g_facts; }
 
-void print_about(Writer& w) {
+void print_about(Writer& w, u32 cols) {
     cornea::Metrics m = cornea::metrics();
     Text v[PANEL_ROWS];
     const char* keys[PANEL_ROWS] = {"kernel", "console", "memory", "input", "storage", "nebula", "power"};
@@ -156,10 +148,10 @@ void print_about(Writer& w) {
 
     u32 inner = 0;
     for (u32 i = 0; i < PANEL_ROWS; ++i) {
-        u32 width = 1 + 9 + v[i].cells();
+        u32 width = 1 + KEY_CELLS + v[i].cells();
         if (width > inner) inner = width;
     }
-    u32 limit = m.cols > 8 ? m.cols - 8 : 1;
+    u32 limit = cols > 8 ? cols - 8 : 1;
     if (inner > limit) inner = limit;
 
     w.rgb(palette::MIST);
@@ -174,9 +166,21 @@ void print_about(Writer& w) {
     w.reset();
 }
 
+void end_of_keys(Shell&, Writer& w) {
+    w.str("\n  use ");
+    w.rgb(palette::ICE);
+    w.str("sunset");
+    w.reset();
+    w.str(" or ");
+    w.rgb(palette::ICE);
+    w.str("restart");
+    w.reset();
+    w.put('\n');
+}
+
 void print_splash(Writer& w) {
     w.str("\x1b[2J\x1b[H\n");
-    logo(w);
+    print_logo(w);
     w.rgb(palette::MIST);
     w.str("  a non-POSIX kernel \xC2\xB7 Helm shell \xC2\xB7 type ");
     w.rgb(palette::ICE);
@@ -188,7 +192,7 @@ void print_splash(Writer& w) {
     w.rgb(palette::MIST);
     w.str(" to learn by doing\n\n");
     w.reset();
-    print_about(w);
+    print_about(w, cornea::metrics().cols);
     w.put('\n');
 }
 
@@ -204,48 +208,7 @@ const char* state_name(orbital::State s) {
     return "?";
 }
 
-int cmd_about(Shell&, Io& io, u32, char**) { print_about(io.out); return 0; }
-
-int cmd_wipe(Shell&, Io& io, u32, char**) { io.out.str("\x1b[2J\x1b[H"); return 0; }
-
-int cmd_unicode(Shell&, Io& io, u32, char**) {
-    Writer& w = io.out;
-    w.str("  latin   Aphelion \xC3\x87" "a va? Gr\xC3\xB6\xC3\x9F" "e \xC5\xBC\xC3\xB3\xC5\x82\xC4\x87\n");
-    w.str("  greek   \xCE\x91\xCE\xB2\xCE\xB3 \xCE\xB4\xCE\xB5\xCE\xB6 \xCE\xA9\n");
-    w.str("  cyrill  \xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 \xD0\xBC\xD0\xB8\xD1\x80\n");
-    w.str("  money   \xE2\x82\xB9 \xE2\x82\xAC $ \xC2\xA3 \xC2\xA5\n");
-    w.str("  math    \xE2\x89\xA4 \xE2\x89\xA5 \xE2\x89\xA0 \xE2\x89\x88 \xC2\xB1 \xC3\x97 \xC3\xB7\n");
-    w.str("  arrows  \xE2\x86\x90 \xE2\x86\x91 \xE2\x86\x92 \xE2\x86\x93 \xE2\x86\x94\n");
-    w.str("  boxes   \xE2\x95\x94\xE2\x95\x90\xE2\x95\x97 \xE2\x95\xAD\xE2\x94\x80\xE2\x95\xAE \xE2\x94\x8C\xE2\x94\xAC\xE2\x94\x90 \xE2\x96\x91\xE2\x96\x92\xE2\x96\x93\xE2\x96\x88\n");
-    w.str("  braille \xE2\xA3\xBF\xE2\xA3\xB6\xE2\xA3\xA4\xE2\xA0\x9B\xE2\xA0\x89\n");
-    w.str("  shapes  \xE2\x97\x8F \xE2\x97\x8B \xE2\x96\xA0 \xE2\x96\xB2 \xE2\x97\x86 \xE2\x9C\x93 \xE2\x98\x85\n");
-    w.rgb(palette::MIST);
-    w.str("  wide characters (CJK, emoji) draw the replacement glyph; Indic and Arabic shaping is unsupported\n");
-    w.reset();
-    return 0;
-}
-
-int cmd_colors(Shell&, Io& io, u32, char**) {
-    Writer& w = io.out;
-    const term::Palette& p = cornea::theme();
-    w.str("  ");
-    for (u32 i = 0; i < 16; ++i) {
-        w.str("\x1b[48;2;");
-        w.num((p.ansi[i] >> 16) & 255); w.put(';'); w.num((p.ansi[i] >> 8) & 255); w.put(';'); w.num(p.ansi[i] & 255);
-        w.str("m  ");
-        if (i == 7) { w.reset(); w.str("\n  "); }
-    }
-    w.reset();
-    w.put('\n');
-    w.str("  ");
-    for (u32 i = 0; i < 32; ++i) {
-        w.rgb(mix(palette::AMBER, palette::ICE, i, 31));
-        w.str("\xE2\x96\x88");
-    }
-    w.reset();
-    w.put('\n');
-    return 0;
-}
+int cmd_about(Shell& sh, Io& io, u32, char**) { print_about(io.out, sh.cols); return 0; }
 
 void note_number(char* out, u32 cap, u64 v, const char* tail) {
     char d[24];
@@ -358,31 +321,6 @@ int cmd_memory(Shell&, Io& io, u32, char**) {
     return t.failed ? 1 : 0;
 }
 
-int cmd_age(Shell&, Io& io, u32, char**) {
-    u64 s = clock::uptime_ms() / 1000;
-    Writer& w = io.out;
-    w.str("  up ");
-    w.num(s / 3600);
-    w.str("h ");
-    w.num((s / 60) % 60);
-    w.str("m ");
-    w.num(s % 60);
-    w.str("s\n");
-    return 0;
-}
-
-int cmd_now(Shell&, Io& io, u32, char**) {
-    if (!clock::wall_valid()) {
-        print_error(io, "the wall clock was not set by the firmware; only uptime is known");
-        return 1;
-    }
-    char iso[24];
-    civil::format_iso(civil::from_unix(clock::now_ms() / 1000), iso);
-    io.out.str(iso);
-    io.out.put('\n');
-    return 0;
-}
-
 int cmd_console(Shell& sh, Io& io, u32, char**) {
     lens::Domain& d = sh.cursor.domain;
     lens::Lens con = lens::text::console(sh.cursor);
@@ -451,48 +389,6 @@ int cmd_log(Shell& sh, Io& io, u32 argc, char** argv) {
     return sh.aborted ? 130 : 0;
 }
 
-const char* sym_name(input::Sym s) {
-    static const char* names[] = {"", "Enter", "Backspace", "Tab", "Escape", "Up", "Down", "Left", "Right", "Home", "End", "PageUp", "PageDown",
-                                  "Insert", "Delete", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"};
-    u32 i = static_cast<u32>(s);
-    return i < sizeof(names) / sizeof(names[0]) ? names[i] : "?";
-}
-
-int cmd_keys(Shell&, Io& io, u32, char**) {
-    Writer& w = io.out;
-    w.rgb(palette::MIST);
-    w.str("  press keys; Escape leaves\n");
-    w.reset();
-    w.flush();
-    for (;;) {
-        input::Key k;
-        input::read(k);
-        w.str("  ");
-        if (k.ctrl()) w.str("Ctrl+");
-        if (k.alt()) w.str("Alt+");
-        if (k.shift() && k.sym != input::Sym::None) w.str("Shift+");
-        if (k.sym != input::Sym::None) {
-            w.rgb(palette::ICE);
-            w.str(sym_name(k.sym));
-        } else {
-            w.rgb(palette::MINT);
-            w.cp(k.cp);
-            w.reset();
-            w.str("  U+");
-            const char* hex = "0123456789ABCDEF";
-            bool started = false;
-            for (int sh = 20; sh >= 0; sh -= 4) {
-                u32 d = (k.cp >> sh) & 15;
-                if (d || started || sh <= 12) { w.put(hex[d]); started = true; }
-            }
-        }
-        w.reset();
-        w.put('\n');
-        w.flush();
-        if (k.sym == input::Sym::Escape) return 0;
-    }
-}
-
 int cmd_feel(Shell&, Io& io, u32, char**) {
     using senseabi::Kind;
     if (!input::take_senses()) { print_error(io, "somebody else is feeling already"); return 1; }
@@ -526,156 +422,6 @@ int cmd_feel(Shell&, Io& io, u32, char**) {
     }
     input::leave_senses();
     w.flush();
-    return 0;
-}
-
-int cmd_wait(Shell& sh, Io& io, u32 argc, char** argv) {
-    if (argc != 2) { print_error(io, "usage: wait milliseconds"); return 2; }
-    u64 ms;
-    if (!parse_u64(argv[1], &ms) || ms > 3600000) { print_error(io, "usage: wait milliseconds (at most 3600000)"); return 2; }
-    while (ms > 0) {
-        u64 slice = ms > 50 ? 50 : ms;
-        orbital::sleep_ms(static_cast<u32>(slice));
-        ms -= slice;
-        sh.poll_count |= 63;
-        if (sh.poll()) return 130;
-    }
-    return 0;
-}
-
-struct Page {
-    char* data;
-    u32 size;
-    u32 room;
-    bool failed;
-};
-
-void page_write(void* ctx, const char* text, u32 n) {
-    Page& p = *static_cast<Page*>(ctx);
-    if (p.failed) return;
-    if (p.size + n > p.room) {
-        const u32 room = (p.size + n) * 2;
-        char* bigger = room <= 512 * 1024 ? static_cast<char*>(kheap::alloc(room)) : nullptr;
-        if (!bigger) { p.failed = true; return; }
-        if (p.data) {
-            mem::copy(bigger, p.data, p.size);
-            kheap::free(p.data);
-        }
-        p.data = bigger;
-        p.room = room;
-    }
-    mem::copy(p.data + p.size, text, n);
-    p.size += n;
-}
-
-struct Screen {
-    Writer& w;
-    explicit Screen(Writer& to) : w(to) { w.str("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"); }
-    ~Screen() { w.str("\x1b[0m\x1b[?25h\x1b[?1049l"); w.flush(); }
-};
-
-bool wait_key(u64 ms) {
-    input::Key k;
-    return input::read_for(k, ms);
-}
-
-int cmd_watch(Shell& sh, Io& io, u32 argc, char** argv) {
-    u64 every = 2;
-    if (!opt_num(io, "every", &every)) return 2;
-    if (argc != 2 || every == 0 || every > 3600) return usage(io, "usage: watch { command } every: SECONDS   (1 to 3600; any key ends it)");
-    if (!io.out.terminal()) { print_error(io, "watch draws on the screen, so it cannot be piped"); return 1; }
-    const bool kept = sh.keep_nothing;
-    sh.keep_nothing = true;
-    int status = 0;
-    Page page{nullptr, 0, 0, false};
-    {
-        Screen screen(io.out);
-        for (;;) {
-            page.size = 0;
-            {
-                Writer out(Sink{&page_write, &page}, io.out.color(), false);
-                Io inner{out, out, nullptr, 0, false, nullptr, nullptr, nullptr, 0};
-                status = run_block(sh, inner, argv[1], false, false);
-            }
-            if (sh.aborted || sh.quit) { status = 130; break; }
-            if (page.failed) break;
-            const u32 rows = cornea::metrics().rows;
-            Writer& w = io.out;
-            w.str("\x1b[H");
-            w.rgb(palette::MIST);
-            w.str("every ");
-            w.num(every);
-            w.str("s \xC2\xB7 any key ends it \xC2\xB7 ");
-            char iso[24];
-            civil::format_iso(civil::from_unix(clock::now_ms() / 1000), iso);
-            w.str(clock::wall_valid() ? iso : "");
-            w.reset();
-            w.str("\x1b[K");
-            u32 line = 1;
-            if (page.size && page.data[page.size - 1] == '\n') --page.size;
-            w.str("\x1b[?7l\n");
-            for (u32 i = 0; i < page.size && line < rows; ++i) {
-                if (page.data[i] == '\n') {
-                    if (++line == rows) break;
-                    w.str("\x1b[K\n");
-                } else {
-                    w.put(page.data[i]);
-                }
-            }
-            w.str("\x1b[0m\x1b[K\x1b[J\x1b[?7h");
-            w.flush();
-            if (wait_key(every * 1000)) break;
-        }
-    }
-    if (page.data) kheap::free(page.data);
-    sh.keep_nothing = kept;
-    if (page.failed) { print_error(io, "the result is too long to watch"); return 1; }
-    return status;
-}
-
-int cmd_sky(Shell&, Io& io, u32, char**) {
-    if (!io.out.terminal()) { print_error(io, "sky draws on the screen, so it cannot be piped"); return 1; }
-    constexpr u32 STARS = 160;
-    constexpr i32 FAR = 1024;
-    struct Star { i32 x, y, z; u32 col, row; };
-    Star* star = static_cast<Star*>(kheap::alloc_zeroed(sizeof(Star) * STARS));
-    if (!star) { print_error(io, "out of memory"); return 1; }
-    u32 seed = static_cast<u32>(clock::uptime_ms()) | 1;
-    auto roll = [&](u32 below) {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        return seed % below;
-    };
-    auto place = [&](Star& s, i32 z) { s = Star{static_cast<i32>(roll(2048)) - 1024, static_cast<i32>(roll(2048)) - 1024, z, 0, 0}; };
-    for (u32 i = 0; i < STARS; ++i) place(star[i], 1 + static_cast<i32>(roll(FAR)));
-    const cornea::Metrics m = cornea::metrics();
-    const i32 cols = static_cast<i32>(m.cols), rows = static_cast<i32>(m.rows);
-    {
-        Screen screen(io.out);
-        Writer& w = io.out;
-        auto go = [&](u32 col, u32 row) { w.str("\x1b["); w.num(row); w.put(';'); w.num(col); w.put('H'); };
-        do {
-            for (u32 i = 0; i < STARS; ++i) {
-                Star& s = star[i];
-                if (s.row) { go(s.col, s.row); w.put(' '); }
-                s.row = 0;
-                s.z -= 14;
-                if (s.z < 1) place(s, FAR);
-                const i32 col = cols / 2 + s.x * cols / 2 / s.z / 2, row = rows / 2 + s.y * rows / 2 / s.z / 2;
-                if (col < 1 || row < 1 || col >= cols || row >= rows) { place(s, FAR); continue; }
-                s.col = static_cast<u32>(col);
-                s.row = static_cast<u32>(row);
-                go(s.col, s.row);
-                const u32 near = static_cast<u32>(FAR - s.z);
-                w.rgb(mix(0x303848, i % 5 ? palette::TEXT : palette::AMBER, near, FAR));
-                w.str(s.z < 200 ? "\xE2\x97\x8F" : s.z < 520 ? "\xE2\x80\xA2" : "\xC2\xB7");
-            }
-            w.reset();
-            w.flush();
-        } while (!wait_key(33));
-    }
-    kheap::free(star);
     return 0;
 }
 
@@ -1166,21 +912,12 @@ const Command* resolve_program(Shell& sh, const char* name) { return userland::a
 
 constexpr Command COMMANDS[] = {
     {"about", "about", "the info panel again", &cmd_about},
-    {"wipe", "wipe", "clear the screen (also Ctrl+L)", &cmd_wipe},
-    {"unicode", "unicode", "a glyph coverage sample", &cmd_unicode},
-    {"colors", "colors", "the Cornea palette", &cmd_colors},
     {"orbit", "orbit", "the Satellites known to Orbital, as rows", &cmd_orbit},
     {"suns", "suns", "per-Sun scheduler state, as rows", &cmd_suns},
     {"memory", "memory", "Universe, kernel heap and ram realm usage, as rows", &cmd_memory},
-    {"age", "age", "time since boot", &cmd_age},
-    {"now", "now", "wall clock time in UTC when the firmware set one", &cmd_now},
     {"log", "log [bytes]", "tail of the kernel log", &cmd_log},
     {"console", "console", "the console lens this shell holds: rights and readiness", &cmd_console},
-    {"keys", "keys", "show decoded key events, Esc leaves", &cmd_keys},
     {"feel", "feel", "show what keyboards, mice and touchpads report, Esc leaves", &cmd_feel},
-    {"wait", "wait milliseconds", "pause", &cmd_wait},
-    {"watch", "watch { commands }  every: SECONDS", "run a block again and again on a screen of its own, until a key is pressed", &cmd_watch, "every", 0, nullptr, "watch { orbit | order switches down: yes | first 10 } every: 1"},
-    {"sky", "sky", "fly through the stars, until a key is pressed", &cmd_sky},
     {"usb", "usb", "xHCI controllers, devices and drives", &cmd_usb},
     {"storage", "storage [init erase <MiB>]", "the storage device and volume; in usb mode, format the window", &cmd_storage},
     {"comet", "comet [recall | afresh]", "the network: who talks to whom; `recall` ends every conversation, `afresh` starts the network anew when it is stuck", &cmd_comet},

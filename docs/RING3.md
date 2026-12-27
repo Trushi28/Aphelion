@@ -383,7 +383,7 @@ The request is `PANE`, version (1), the length of the name, width, height, a sea
 
 When the channel closes without `e`, Cornea has fallen. The program asks again with its last seat, for up to 20 seconds, and the user sees the window in its old place.
 
-**The shell's line.** Windows that are asked for on a second line, which only Halo gets, may give orders. `rust/canvas/src/shell.rs` holds them: `R` role (home, strip, note or card), `B` bring, `C` close, `H` hide, `F` fill (free, whole, left, right), `N` space, `M` send to a space, and `O` overview. The shell hears `w` (a window, its state, space, name and title), `g` (it is gone), `n` (the space) and `h` (the Star key was pressed alone). An order on a window from the ordinary line ends that window.
+**The shell's line.** Windows that are asked for on a second line, which only Halo gets, may give orders. `rust/canvas/src/shell.rs` holds them: `R` role (home, strip, note, card or panel), `B` bring, `C` close, `H` hide, `F` fill (free, whole, left, right), `N` space, `M` send to a space, and `O` overview. The shell hears `w` (a window, its state, space, name and title), `g` (it is gone), `n` (the space) and `h` (the Star key was pressed alone). An order on a window from the ordinary line ends that window.
 
 Halo's other channel is the one it was started with, and the Desk on the text screen has one like it. A `halo` or `desk` that somebody starts from the bundled programs with a terminal gets it without the crown; nothing else does. Whoever can write to `ram:/apps` could put another program there under one of these names.
 
@@ -402,11 +402,15 @@ Halo's other channel is the one it was started with, and the Desk on the text sc
 |---|---|
 | `?` and `about`, `orbit`, `suns`, `memory`, `storage`, `usb`, `log` or `comet`, then a space and a width | a page of text of that width |
 | `?moons` | name, phase and reason of every moon |
+| `?orbit rows`, `?suns rows`, `?memory rows` | the same facts as a table: a first line with a digit for the kind and the name of each column, separated by tabs, then the plain values, and a last line that begins with `#` |
+| `hold`, `go` and `end`, then a space and the name of a voice | that voice waits, goes on or ends; `hold` and `go` alone mean all of them |
 | `wake NAME`, `rest NAME`, `recall`, `hush`, `off`, `restart`, `=` and the loudness (0 to 10) | does it |
 | `desk` | the windows go away and the text screen is shown (only from Halo) |
 | `?halo`, `?sky`, `?helm`, `?alternates`, `stopped` | only on the text screen: back to the windows; the stars; Helm, until it is left; how often a program used the second screen; the answer to `stop` |
 
 Questions are answered in the order they came. Halo passes these words on for the window of the Desk, but no others, and gives it `show` with a place when somebody wants to see something.
+The other windows that come with Halo have such a line too: `music` and `settings` hear `v` and `sound` like Halo itself, Settings says `habits` when it has written them down, and the
+Shell says `open` and a place, which Halo opens as if it had been clicked.
 
 A message that makes no sense, a memory object that is too small, or a program that lets its messages pile up ends that window and no other. There are at most 48 windows. The name in the request is what the program says of itself; nothing checks it. A seat is a wish as well: a program can put its window anywhere, also in front of others, but it learns nothing about them.
 

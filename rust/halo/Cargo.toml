@@ -10,6 +10,7 @@ description = "The shell: say or click what you want, as plain text or drawn"
 [dependencies]
 aphelion = { path = "../aphelion" }
 canvas = { path = "../canvas" }
+chorus = { path = "../chorus" }
 comet = { path = "../comet" }
 fetch = { path = "../fetch" }
 seal = { path = "../seal" }

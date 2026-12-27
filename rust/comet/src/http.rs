@@ -101,9 +101,18 @@ impl Address {
     }
 
     pub fn ask(&self) -> String {
+        self.ask_with(None)
+    }
+
+    /// Asks, or hands over the answers of a form.
+    pub fn ask_with(&self, body: Option<&str>) -> String {
         let usual = if self.way == Way::Open { OPEN_PORT } else { SEALED_PORT };
         let host = if self.port() == usual { self.host.clone() } else { format!("{}:{}", self.host, self.port()) };
-        format!("GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: aphelion\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", self.path)
+        let (verb, extent) = match body {
+            Some(b) => ("POST", format!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", b.len())),
+            None => ("GET", String::new()),
+        };
+        format!("{verb} {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (compatible; Visit/1.0)\r\nAccept: */*\r\nAccept-Encoding: identity\r\n{extent}Connection: close\r\n\r\n{}", self.path, body.unwrap_or(""))
     }
 
     /// What to call the thing that comes from here.
@@ -373,7 +382,8 @@ mod tests {
         for (to, text) in [("/z", "http://a.b:8000/z"), ("z", "http://a.b:8000/one/z"), ("?k", "http://a.b:8000/one/two?k"), ("//c.d/e", "http://c.d/e"), ("http://c.d/e", "http://c.d/e"), ("HTTP://c.d:81", "http://c.d:81/"), ("https://c.d/", "https://c.d")] {
             assert_eq!(a.follow(to), read(text), "{to}");
         }
-        assert_eq!(a.ask(), "GET /one/two?x=/y HTTP/1.1\r\nHost: a.b:8000\r\nUser-Agent: aphelion\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+        assert!(a.ask_with(Some("q=1")).starts_with("POST /one/two?x=/y HTTP/1.1\r\n") && a.ask_with(Some("q=1")).ends_with("\r\nContent-Length: 3\r\nConnection: close\r\n\r\nq=1"));
+        assert_eq!(a.ask(), "GET /one/two?x=/y HTTP/1.1\r\nHost: a.b:8000\r\nUser-Agent: Mozilla/5.0 (compatible; Visit/1.0)\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
         let sealed = read("https://a.b/one/two").unwrap();
         for (to, text) in [("/z", "https://a.b:443/z"), ("z", "https://a.b:443/one/z"), ("//c.d/e", "https://c.d/e"), ("https://c.d:1/e", "https://c.d:1/e")] {
             assert_eq!(sealed.follow(to), read(text), "{to}");

@@ -1,3 +1,4 @@
+use crate::form::{Field, Sort};
 use crate::html::{Kind, Page, Style};
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -12,6 +13,7 @@ pub enum Ink {
     Soft,
     Head,
     Link(u16),
+    Field(u16),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,8 +77,9 @@ struct Pen<'a, 'w> {
 impl Pen<'_, '_> {
     fn end_row(&mut self) {
         let size = self.pieces.iter().map(|p| p.size).fold(self.size, f32::max);
-        let h = round(size * 1.5);
-        let base = self.flow.tall + round(size * 1.08);
+        let (tall, low) = if self.pieces.iter().any(|p| matches!(p.ink, Ink::Field(_))) { (2.7, 1.7) } else { (1.5, 1.08) };
+        let h = round(size * tall);
+        let base = self.flow.tall + round(size * low);
         let pieces = core::mem::take(&mut self.pieces);
         self.flow.rows.push(Row { y: self.flow.tall, h, base, back: self.back, pieces });
         self.flow.tall += h;
@@ -92,6 +95,23 @@ impl Pen<'_, '_> {
             }
             None => self.pieces.push(Piece { x: self.x, wide, face, size, ink, text: word.into() }),
         }
+        self.x += wide;
+    }
+
+    fn field(&mut self, n: u16, f: &Field) {
+        let size = self.size;
+        let words = |t: &str| self.writer.wide(Face::Plain, size, t);
+        let wide = match &f.sort {
+            Sort::Text | Sort::Secret => size * 24.0,
+            Sort::Button => words(&f.shown()) + size * 2.0,
+            Sort::Choice(all) => all.iter().map(|c| words(&c.0)).fold(size * 3.0, f32::max).min(size * 18.0) + size * 2.6,
+            _ => size * 1.4,
+        };
+        let wide = wide.min(self.room - self.left);
+        if self.x + wide > self.room && self.x > self.left {
+            self.end_row();
+        }
+        self.pieces.push(Piece { x: self.x, wide, face: Face::Plain, size, ink: Ink::Field(n), text: String::new() });
         self.x += wide;
     }
 
@@ -168,7 +188,11 @@ pub fn lay(page: &Page, writer: &Writer<'_>, room: i32, scale: u16) -> Flow {
             pen.pieces.push(Piece { x: (pen.left - by(8.0) - wide).max(0.0), wide, face: Face::Plain, size: pen.size, ink: Ink::Soft, text: b.mark.clone() });
         }
         for r in &b.runs {
-            let Style { strong, mono, soft, link } = r.style;
+            let Style { strong, mono, soft, link, field } = r.style;
+            if let Some(f) = field {
+                pen.field(f, &page.fields[f as usize]);
+                continue;
+            }
             let face = match (mono || b.kind == Kind::Code, strong || head) {
                 (true, true) => Face::MonoStrong,
                 (true, false) => Face::Mono,
@@ -220,6 +244,15 @@ pub fn letters(page: &Page, cols: usize) -> Vec<(bool, String)> {
         for (n, r) in b.runs.iter().enumerate() {
             let ends = r.style.link.filter(|l| b.runs.get(n + 1).is_none_or(|next| next.style.link != Some(*l)));
             let text = match ends {
+                _ if r.style.field.is_some() => {
+                    let n = r.style.field.unwrap_or(0) as usize;
+                    let f = &page.fields[n];
+                    let says = match f.sort {
+                        Sort::Tick | Sort::Pick => if f.on { "x".into() } else { "-".into() },
+                        _ => f.shown(),
+                    };
+                    format!("[f{}: {}]", n + 1, if says.is_empty() { "…" } else { &says })
+                }
                 Some(l) => format!("{}[{}]", r.text.trim_end(), l + 1) + if r.text.ends_with(' ') { " " } else { "" },
                 None => r.text.clone(),
             };
@@ -276,6 +309,28 @@ mod tests {
             let all: String = f.rows.iter().flat_map(|r| &r.pieces).map(|p| p.text.replace(' ', "")).collect();
             assert!(all.contains("averyveryveryverylongwordthatneverendsanddoesnotfitanywhere") && all.contains("Someword"));
         }
+    }
+
+    #[test]
+    fn a_saved_page_can_be_looked_at() {
+        if let Ok(path) = std::env::var("HALO_PAGE") {
+            let p = read(&crate::html::letters(&std::fs::read(path).unwrap()));
+            println!("{} | on to {:?}", p.title, p.onward);
+            letters(&p, 110).iter().for_each(|r| println!("{}", r.1));
+        }
+    }
+
+    #[test]
+    fn fields_get_a_place_of_their_own() {
+        let p = read("<form><p>Name <input name=q placeholder=here> <button>Go</button><select name=s><option>a<option>long one</select><input type=checkbox name=t></form>");
+        let writer = Writer::new(Letters::open(LETTERS).unwrap());
+        for room in [900, 300, 60] {
+            let f = lay(&p, &writer, room, 100);
+            let all: Vec<(Ink, f32, f32)> = f.rows.iter().flat_map(|r| &r.pieces).filter(|p| matches!(p.ink, Ink::Field(_))).map(|p| (p.ink, p.x, p.wide)).collect();
+            assert_eq!(all.iter().map(|a| a.0).collect::<Vec<_>>(), (0..4).map(Ink::Field).collect::<Vec<_>>());
+            assert!(all.iter().all(|a| a.1 + a.2 <= room as f32 + 0.5 && a.2 > 20.0), "{all:?}");
+        }
+        assert_eq!(letters(&p, 80)[0].1, "Name [f1: here] [f2: Go] [f3: a] [f4: -]");
     }
 
     #[test]

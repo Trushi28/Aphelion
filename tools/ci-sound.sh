@@ -220,7 +220,7 @@ elif name == "forms":
     m.leave()
     out = heard()
     loud = [i for i in range(0, len(out) // 2, 240) if any(abs(v) > 40 for v in out[i * 2 : i * 2 + 480])]
-    starts = [i for k, i in enumerate(loud) if k == 0 or i - loud[k - 1] > 240 * 8]
+    starts = [i for k, i in enumerate(loud) if k == 0 or i - loud[k - 1] > 240 * 5]
     for (n, *_, hertz), start in zip(kinds + [("e.tune", 440)], starts):
         part = spectrum(out, start + 4800, 14400, hertz)
         check(part > 0.85, f"{n} sounds at {hertz} hertz ({part:.2f} of it)")

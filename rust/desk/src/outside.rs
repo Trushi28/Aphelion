@@ -17,7 +17,7 @@ use aphelion::{Error, Ready, Result, Rights, Watch, time, wait_any};
 use core::alloc::Layout;
 use core::ffi::{c_char, c_int, c_void};
 use core::time::Duration;
-use halo::bag::Bag;
+use halo::bag::{Bag, passes_on};
 use halo::places::HELPERS;
 
 const PIPE: usize = 8192;
@@ -383,7 +383,7 @@ impl Outside {
             let program = bag.apps.program("halo")?;
             let mut l = Launch::new(&program, "halo").home(bag.apps).keys(keys, cols, rows).out(out);
             if let Some(d) = self.disk.as_ref() {
-                l = l.work(d);
+                l = l.work(d).with_the_past();
             }
             if let Some(s) = bag.sound {
                 l = l.sound(s);
@@ -421,8 +421,17 @@ impl Outside {
                     let _ = t.send(&[b'v', self.speaks.0 as u8, self.speaks.1, self.speaks.2], Vec::new());
                 }
                 while let Ok(m) = t.try_receive() {
-                    if matches!(m.bytes.as_slice(), b"hush" | b"off" | b"restart" | [b'=', 0..=LOUDEST]) {
-                        self.say(&m.bytes);
+                    match m.bytes.strip_prefix(b"?").map(String::from_utf8_lossy) {
+                        Some(page) => {
+                            let found = self.ask(&page).and_then(|all| {
+                                let (from, to) = pipe(all.len().max(1)).ok()?;
+                                to.write_all(all.as_bytes()).ok()?;
+                                Some(from.0)
+                            });
+                            let _ = t.send(format!(".{page}").as_bytes(), found.into_iter().collect());
+                        }
+                        None if passes_on(&m.bytes) => drop(self.say(&m.bytes)),
+                        None => {}
                     }
                 }
             }

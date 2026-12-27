@@ -6,6 +6,7 @@
 #include <cosmos/input.hpp>
 #include <cosmos/idt.hpp>
 #include <cosmos/apic.hpp>
+#include <cosmos/whole_text.hpp>
 
 namespace serial {
 
@@ -35,6 +36,8 @@ static bool g_writing = false;
 static char g_late[LATE];
 static u32 g_late_head = 0;
 static u32 g_late_tail = 0;
+static char g_cut[whole_text::LONGEST];
+static u32 g_cut_bytes = 0;
 
 struct Arrival {
     u64 ns;
@@ -210,26 +213,53 @@ static u32 send_burst(const char* s, u32 n, bool* returned) {
     return count ? taken | SENT : 0;
 }
 
+static void send(const char* s, u32 n) {
+    bool returned = false;
+    u32 spins = 0;
+    for (u32 i = 0; i < n;) {
+        const u32 sent = send_burst(s + i, n - i, &returned);
+        if (sent) {
+            i += sent & ~SENT;
+            spins = 0;
+            continue;
+        }
+        cpu::io_wait();
+        if (++spins < (g_tx_stuck ? TX_STUCK_SPINS : TX_SPINS)) continue;
+        g_tx_stuck = true;
+        ++g_tx_drops;
+        returned = false;
+        spins = 0;
+        ++i;
+    }
+}
+
+/* What the text ends with may be half a sequence. It waits for the other half, so that a line of the kernel cannot come between. */
+static void send_whole(const char* s, u32 n) {
+    while (n && g_cut_bytes) {
+        if (g_cut_bytes == sizeof(g_cut)) {
+            send(g_cut, g_cut_bytes);
+            g_cut_bytes = 0;
+            break;
+        }
+        g_cut[g_cut_bytes++] = *s++;
+        --n;
+        const u32 left = whole_text::cut_off(g_cut, g_cut_bytes);
+        if (left == g_cut_bytes) continue;
+        send(g_cut, g_cut_bytes - left);
+        __builtin_memmove(g_cut, g_cut + g_cut_bytes - left, left);
+        g_cut_bytes = left;
+    }
+    if (!n) return;
+    const u32 left = whole_text::cut_off(s, n);
+    send(s, n - left);
+    __builtin_memcpy(g_cut, s + n - left, left);
+    g_cut_bytes = left;
+}
+
 void console_write(const char* s, u32 n) {
     if (g_present && n) {
         enter_writing();
-        bool returned = false;
-        u32 spins = 0;
-        for (u32 i = 0; i < n;) {
-            const u32 sent = send_burst(s + i, n - i, &returned);
-            if (sent) {
-                i += sent & ~SENT;
-                spins = 0;
-                continue;
-            }
-            cpu::io_wait();
-            if (++spins < (g_tx_stuck ? TX_STUCK_SPINS : TX_SPINS)) continue;
-            g_tx_stuck = true;
-            ++g_tx_drops;
-            returned = false;
-            spins = 0;
-            ++i;
-        }
+        send_whole(s, n);
         while (!leave_writing()) {}
     }
     if (g_rx_irq) poll_rx();

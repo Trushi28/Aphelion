@@ -164,10 +164,15 @@ impl Caller<'_> {
     }
 }
 
-pub fn find(caller: &mut Caller<'_>, mut at: Address) -> Result<(Address, Voice, Head, Vec<u8>), String> {
+pub fn find(caller: &mut Caller<'_>, at: Address) -> Result<(Address, Voice, Head, Vec<u8>), String> {
+    find_with(caller, at, None)
+}
+
+/// Asks with the answers of a form, if there are any. They go no further than the place they were meant for asks for.
+pub fn find_with(caller: &mut Caller<'_>, mut at: Address, mut body: Option<&str>) -> Result<(Address, Voice, Head, Vec<u8>), String> {
     for _ in 0..MOST_TURNS {
         let mut voice = caller.reach(&mut at)?;
-        voice.write_all(at.ask().as_bytes())?;
+        voice.write_all(at.ask_with(body).as_bytes())?;
         let mut have = Vec::new();
         let mut part = vec![0; 4096];
         let head = loop {
@@ -185,7 +190,13 @@ pub fn find(caller: &mut Caller<'_>, mut at: Address) -> Result<(Address, Voice,
         };
         have.drain(..head.bytes);
         match (head.code, &head.to) {
-            (301 | 302 | 303 | 307 | 308, Some(to)) => at = at.follow(to).map_err(|why| format!("{}: {why}", at.host))?,
+            (code @ (301 | 302 | 303 | 307 | 308), Some(to)) => {
+                let next = at.follow(to).map_err(|why| format!("{}: {why}", at.host))?;
+                if code < 307 || next.host != at.host {
+                    body = None;
+                }
+                at = next;
+            }
             (200, _) => return Ok((at, voice, head, have)),
             (code, _) => return Err(format!("{}: {}", at.host, words_for(code))),
         }

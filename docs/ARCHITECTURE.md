@@ -110,6 +110,11 @@ wake-up cannot slip between the check and the halt. Placing work on another core
 Satellite in a higher ring than the one running on its core preempts it the same way (a self-IPI when the target is
 the sending core), instead of waiting for the next 10 ms tick.
 
+**One Satellite may be prompt.** The mixer of the sound has 43 ms before a gap is heard, and with one Sun a turn or two
+of its equals can use that up. A prompt Satellite wakes on the top ring, goes before its equals and preempts them. It
+gets no more time than others: if it does not sleep, it sinks through the rings like any other. Only the kernel gives
+this out, and only Chorus has it.
+
 Finished Satellites (entry returns, `exit_current()` or `exit_with(status)`) go on a global zombie list and are
 reaped by whichever Sun idles next. Each Satellite has an id, and a ring of the last 32 exit records lets
 `join(id, &status, timeout_ms)` return `Exited`, `TimedOut`, `Unknown` (never existed, or evicted from the ring) or
@@ -351,7 +356,8 @@ windows together. It starts with the first window, and ends 200 ms after the las
 
 `glass.cpp` gives that program the screen: a memory object with the pixels, and a stream into which it writes the areas that changed. The kernel copies
 those areas to the framebuffer, or hands them to a virtio graphics card (`screencard.cpp`) if there is one. The card is reset when Cornea ends, which makes it
-an ordinary framebuffer again. After a panic nothing of this is used: drawing is refused, the card is reset, and the kernel's own small screen writes to the framebuffer.
+an ordinary framebuffer again. When the window of the virtual machine changes its size, the card says so, Cornea gets a new screen of that size, and every window moves
+to a place where it can be seen. After a panic nothing of this is used: drawing is refused, the card is reset, and the kernel's own small screen writes to the framebuffer.
 
 A program asks for a window on the line in its `panes` slot (see [RING3.md](RING3.md#windows)). Its picture is a memory object of its own, and it
 gets one channel for that window, so it cannot name, see or reach anybody else's. Cornea copies what has changed when the program says that a frame is done;
@@ -364,10 +370,16 @@ bring, hide and close other windows. Cornea ends the window of anybody else who 
 
 Halo is made of parts that know nothing of each other's work. `mind.rs` turns what somebody says into a list of offers, each with a sentence that says what it does; `face.rs` draws
 them and `plain.rs` writes them, so both faces mean the same. `scroll` gives a program that writes text a window, with a terminal emulator of its own (`term.rs`); it passes requests for windows on and
-stays out of sight when a program opens one itself. `visit` fetches a page (`rust/fetch`, which `bring` uses too), makes blocks of text of it (`html.rs`) and lays them out (`flow.rs`).
+stays out of sight when a program opens one itself. `visit` fetches a page (`rust/fetch`, which `bring` uses too), makes blocks of text of it (`html.rs`) and lays them out (`flow.rs`). `form.rs` knows the fields of a page and
+what is sent when a button is pressed, `links.rs` takes the detour out of links that only count clicks, and `scripts.rs` writes `‹Tamil›` instead of a row of boxes where there are no letters for a script.
+`music` and `settings` are programs of their own. What you choose in Settings is a small page on the disk, `.desk/habits`; Halo reads it and tells Cornea and the others what concerns them.
+The panel (`panel.rs`) shows the voices Chorus reports. A voice without a name, such as the short sounds of a game, is heard but not listed; whoever listens to the microphone always is.
 What Halo starts holds a handle to itself, so it goes on when Halo falls. The kernel tells Halo about sound and devices, and Halo asks it to switch off or to change the sound. It passes
 on what the window of the Desk asks the kernel. There is one such window: asked again, Halo brings it to the front and tells it what to show. With `face=halo` the Desk also starts on the
 text screen and the serial line as soon as somebody looks there (Ctrl+Alt+Escape) or types.
+
+The games (`rust/games`) have their rules in C headers without a single call to the outside (`userland/games/snake.h`, `pacman.h`): so many steps, this turn, what happened. Three things use
+the same ones: the programs with windows, the Windows programs in `tools/pe-samples`, and `tools/games_host_test.cpp`, which plays hundreds of games in a second.
 
 The volume keys go to Chorus in the kernel, so they work in every face, with or without windows.
 
@@ -524,8 +536,12 @@ is cut in two. When the kernel stops for good, `cpu::hang` first sends what is s
 
 Helm is the line shell for repairs and tests. It runs in the Satellite that keeps the Desk when it is opened from there, or in one named `helm` with `face=line`. It is deliberately not a POSIX shell. The code is
 split by topic: `helm_parse.hpp` (the grammar), `helm_core.cpp` (running a line, values, completion, colours),
-`helm_fs.cpp`, `helm_text.cpp`, `helm_rows.cpp`, `helm_builtin.cpp`, `helm_sys.cpp` (the words), `helm_words.cpp` (taught
+`helm_fs.cpp`, `helm_text.cpp`, `helm_rows.cpp`, `helm_builtin.cpp`, `helm_show.cpp`, `helm_disk.cpp`, `helm_sys.cpp` (the words), `helm_words.cpp` (taught
 words), `helm_undo.cpp`, `helm_calc.cpp`, `helm_tour.cpp` and `helm.cpp` (the line editor and the prompt).
+
+The window called Shell is the same source, compiled a second time for ring 3 (`rust/helm`, `userland/helm`). `helm_ground.cpp` remakes the few things of the kernel it stands on out of system calls, and
+`helm_around.cpp` has the words that start programs and ask about the machine; the tables of `orbit`, `suns` and `memory` come from the kernel by way of Halo. `helm_sys.cpp` and `helm_disk.cpp` stay
+in the kernel alone. If the Shell falls, a window is gone; if Helm falls, it takes the kernel along, which is one reason to have both.
 
 A line is parsed into stages separated by `|`, joined by `;`, `=>` (run the next only after success) and `!>` (only after
 failure), with single and double quotes, backslash escapes, `@name`, `@{name}`, `@status`, `@here` and blocks in braces.

@@ -44,6 +44,16 @@ extern "C" const u8 apx_scroll_start[];
 extern "C" const u8 apx_scroll_end[];
 extern "C" const u8 apx_visit_start[];
 extern "C" const u8 apx_visit_end[];
+extern "C" const u8 apx_helm_start[];
+extern "C" const u8 apx_helm_end[];
+extern "C" const u8 apx_snake_start[];
+extern "C" const u8 apx_snake_end[];
+extern "C" const u8 apx_pacman_start[];
+extern "C" const u8 apx_pacman_end[];
+extern "C" const u8 apx_music_start[];
+extern "C" const u8 apx_music_end[];
+extern "C" const u8 apx_settings_start[];
+extern "C" const u8 apx_settings_end[];
 extern "C" const u8 apx_desk_start[];
 extern "C" const u8 apx_desk_end[];
 extern "C" const u8 apx_sextant_start[];
@@ -108,6 +118,10 @@ extern "C" const u8 pe_procs_start[];
 extern "C" const u8 pe_procs_end[];
 extern "C" const u8 pe_typing_start[];
 extern "C" const u8 pe_typing_end[];
+extern "C" const u8 pe_snake_start[];
+extern "C" const u8 pe_snake_end[];
+extern "C" const u8 pe_pacman_start[];
+extern "C" const u8 pe_pacman_end[];
 extern "C" const u8 pe_dlldata_start[];
 extern "C" const u8 pe_dlldata_end[];
 extern "C" const u8 pe_dlllate_start[];
@@ -140,6 +154,11 @@ const Entry ENTRIES[] = {
     { "halo", apx_halo_start, apx_halo_end },
     { "scroll", apx_scroll_start, apx_scroll_end },
     { "visit", apx_visit_start, apx_visit_end },
+    { "music", apx_music_start, apx_music_end },
+    { "helm", apx_helm_start, apx_helm_end },
+    { "snake", apx_snake_start, apx_snake_end },
+    { "pacman", apx_pacman_start, apx_pacman_end },
+    { "settings", apx_settings_start, apx_settings_end },
     { "desk", apx_desk_start, apx_desk_end },
     { "sextant", apx_sextant_start, apx_sextant_end },
     { "bring", apx_bring_start, apx_bring_end },
@@ -173,6 +192,8 @@ const Entry ENTRIES[] = {
     { "memory.exe", pe_memory_start, pe_memory_end },
     { "procs.exe", pe_procs_start, pe_procs_end },
     { "typing.exe", pe_typing_start, pe_typing_end },
+    { "snake.exe", pe_snake_start, pe_snake_end },
+    { "pacman.exe", pe_pacman_start, pe_pacman_end },
     { "dlldata.dll", pe_dlldata_start, pe_dlldata_end },
     { "dlllate.dll", pe_dlllate_start, pe_dlllate_end },
 };

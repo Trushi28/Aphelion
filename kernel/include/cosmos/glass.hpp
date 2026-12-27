@@ -33,6 +33,7 @@ lens::Stream* pane();
 lens::Stream* senses();
 memobj::Object* hang();
 void take_down();
+memobj::Object* follow();
 bool selftest();
 void enter_panic();
 

@@ -227,6 +227,15 @@ if scenario == "nodisk":
     if b"secret" in shown(mark)[0]:
         fail("a line typed with echo off was shown")
     expect(serial, PROMPT, "the prompt after the typing program", wait=10, after=got)
+    for game, begun in (("snake", "That was it"), ("pacman", "10  Best 10")):
+        mark = len(transcript)
+        send(serial, "run " + game + ".exe\r")
+        got = expect(serial, "An arrow key starts", "a Windows game filling the screen: " + game, wait=60, after=mark)
+        send(serial, "\x1b[C")
+        got = expect(serial, begun, "the game being played: " + game, wait=40, after=got)
+        send(serial, "\x1b")
+        got = expect(serial, game + ": best [0-9]+.*exit status 0", "the game ending and the text being back: " + game, wait=20, after=got)
+        expect(serial, PROMPT, "the prompt after the game", wait=10, after=got)
     mark = len(transcript)
     send(serial, "run threads.exe\r")
     time.sleep(0.5)

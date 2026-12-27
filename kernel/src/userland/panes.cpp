@@ -65,6 +65,20 @@ bool hand_over(userland::Keeper& k) {
     return input::take_senses(false) && lens::channel::send(*k.handles, k.line, lens::ConstBytes(reinterpret_cast<const u8*>("glass"), 5), handles, 5).ok();
 }
 
+void follow_screen(userland::Keeper& k) {
+    using lens::Right;
+    memobj::Object* sheet = glass::follow();
+    if (!sheet) return;
+    userland::Hold hold(k.lock);
+    lens::Lens handle;
+    {
+        userland::Hold table(k.handles->lock);
+        handle = put(*k.handles, sheet, Right::Read | Right::Write | Right::Delegate);
+    }
+    const bool told = !handle.is_null() && lens::channel::send(*k.handles, k.line, lens::ConstBytes(reinterpret_cast<const u8*>("glass"), 5), &handle, 1).ok();
+    if (!told && k.process) (void)userland::kill(k.process);
+}
+
 bool hear_place(const char* text, u32 bytes) {
     if (bytes < 3 || text[0] != 'a' || text[1] != 't' || text[2] != ' ') return false;
     char place[2][8] = {};
@@ -106,6 +120,7 @@ userland::Keeper g_keeper{
     },
     [](userland::Keeper& k) {
         if (away()) (void)k.afresh();
+        else follow_screen(k);
     },
     FIRST_REST_MS,
 };

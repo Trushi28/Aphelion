@@ -90,6 +90,11 @@ pub enum Deed {
     Loudness(u8),
     Hush,
     Files,
+    Music,
+    Settings,
+    Shell,
+    /// Holds what plays, or goes on with it.
+    Hold(bool),
     Overview,
     Home,
     Space(u8),
@@ -111,16 +116,16 @@ pub const HELP: [(&str, &str); 14] = [
     ("nethack", "the name of a program, a page or a song opens it"),
     ("wikipedia.org", "an address opens that place in the web"),
     ("look up comets", "reads about it in Wikipedia"),
-    ("find letter", "finds things by a part of their name"),
+    ("music", "plays your songs; also pause, go on, hush"),
     ("louder", "also quieter, silence, sound 5"),
     ("close", "closes the window in front; close all closes every one"),
     ("windows", "shows everything that is open"),
     ("left", "puts the window in front on that half; also right, whole, free"),
     ("space 2", "goes to another space with its own windows"),
     ("files", "opens the Desk, where your things are"),
-    ("time", "tells the time and the day"),
+    ("settings", "sound, screen, sky, clock, pointer and more"),
     ("12 * 7", "works out a sum"),
-    ("restart", "starts the computer again"),
+    ("shell", "a window where you type and the answers stay"),
     ("turn off", "turns the computer off"),
 ];
 
@@ -176,6 +181,15 @@ pub fn about(subject: &str) -> String {
     format!("https://en.wikipedia.org/w/index.php?search={}", escape(subject))
 }
 
+/// The page with what a search engine finds. It works without programs in the page.
+pub fn search_page(words: &str) -> String {
+    format!("https://www.bing.com/search?q={}", escape(words))
+}
+
+fn search(words: &str) -> Offer {
+    offer(Deed::Visit(search_page(words)), format!("Search the web for “{words}”"), "asks Bing and shows what it finds")
+}
+
 fn visit(text: &str) -> Offer {
     offer(Deed::Visit(text.to_string()), format!("Visit {text}"), format!("opens {text} as a page to read"))
 }
@@ -223,9 +237,15 @@ fn number(text: &str) -> Option<i32> {
 
 type Said = (&'static [&'static str], fn(&Known) -> Offer);
 
-const SAID: [Said; 18] = [
+const SAID: [Said; 24] = [
     (&["home", "home screen", "clear the table"], |_| offer(Deed::Home, "Home", "hides every window here; nothing is closed")),
     (&["files", "desk", "my files", "my things", "the desk"], |_| offer(Deed::Files, "Files", "opens the Desk, where your things are")),
+    (&["music", "player", "songs", "my music"], |_| offer(Deed::Music, "Music", "opens the player with all your songs")),
+    (&["settings", "preferences", "options", "change the sky", "wallpaper", "screen size"], |_| offer(Deed::Settings, "Settings", "opens what you can change: sound, screen, clock, pointer")),
+    (&["web", "the web", "browser", "browse", "visit", "surf"], |_| offer(Deed::Visit(String::new()), "Web", "opens a page to search the web from")),
+    (&["shell", "terminal", "helm", "command line", "console"], |_| offer(Deed::Shell, "Shell", "opens a window where you type and the answers stay")),
+    (&["pause", "hold the music"], |k| if k.sound.voices > 0 { offer(Deed::Hold(true), "Pause", "holds what plays until you say go on") } else { offer(Deed::Nothing, "Pause", "nothing is playing") }),
+    (&["go on", "resume", "play"], |k| if k.sound.voices > 0 { offer(Deed::Hold(false), "Go on", "goes on with what was held") } else { offer(Deed::Music, "Music", "nothing is held; opens the player") }),
     (&["windows", "everything", "overview", "what is open"], |k| match k.windows.len() {
         0 => offer(Deed::Nothing, "Windows", "nothing is open"),
         n => offer(Deed::Overview, "Windows", format!("shows everything that is open ({n})")),
@@ -313,6 +333,9 @@ pub fn understand(said: &str, k: &Known) -> Vec<Offer> {
     } else if let Some(which) = after(line, &["close"]) {
         all.extend(close(k, which).into_iter().map(|o| (150, o)));
     }
+    if let Some(words) = after(line, &["search the web for", "search for", "search", "find on the web", "google"]) {
+        all.push((181, search(words)));
+    }
     let asked = after(line, &["look up", "read about", "search for", "search", "what is", "who is", "who was"]);
     if let Some(subject) = asked {
         all.push((180, look_up(subject)));
@@ -343,6 +366,7 @@ pub fn understand(said: &str, k: &Known) -> Vec<Offer> {
     }
     if !sure && asked.is_none() && line.chars().count() >= 2 && address(line).is_none() {
         offers.truncate(MOST_OFFERS - 1);
+        offers.push(search(line));
         offers.push(look_up(line));
     }
     offers

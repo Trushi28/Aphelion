@@ -275,6 +275,13 @@ static void runq_tests() {
            "runq: boosted tasks queue behind the ones already on the first ring, in ring order");
     expect(t4.ring == 0 && t4.allot_left == mlfq::ALLOTMENT[0] && t4.slice_left == mlfq::SLICE[0], "runq: boost restores the first ring's slice and allotment");
 
+    Task first = make_task(16, 0), second = make_task(17, 0), quick = make_task(18, 0), low = make_task(19, 1);
+    quick.prompt = true;
+    q.push(&quick); q.push(&first); q.pop_highest(); q.push(&second); q.push(&low); q.push(&quick);
+    expect(q.pop_highest() == &quick && q.pop_highest() == &first && q.pop_highest() == &second && q.pop_highest() == &low && q.empty(), "runq: a prompt task is put before its equals");
+    q.push(&quick); q.push(&second);
+    expect(q.pop_highest() == &quick && q.pop_highest() == &second && q.empty(), "runq: also when it was the first one there");
+
     Task only = make_task(15, 3);
     q.push(&only);
     expect(q.boost([](Task*) {}) == 1 && only.ring == 0 && q.size_of(0) == 1, "runq: boost with only the last ring populated");
@@ -357,6 +364,23 @@ static void mlfq_tests() {
         gamer_ring = g.ring;
     }
     expect(gamer_ring == RINGS - 1, "mlfq: briefly sleeping between bursts does not keep a hog on the top ring");
+
+    Account player;
+    enter(player, 0);
+    player.prompt = true;
+    for (int cycle = 0; cycle < 100; ++cycle) {
+        for (int i = 0; i < 3; ++i) on_tick(player);
+        expect(player.ring == 0, "mlfq: a prompt task that sleeps in between stays on the top ring");
+        on_wake(player, 0);
+    }
+    for (u32 i = 0; i < ALLOTMENT[0]; ++i) on_tick(player);
+    expect(player.ring == 1, "mlfq: a prompt task that never sleeps sinks like any other");
+    on_wake(player, 0);
+    Account other;
+    enter(other, 0);
+    expect(player.ring == 0 && preempts(player, other) && !preempts(other, player) && !preempts(player, player) && !preempts(other, other), "mlfq: a prompt task goes before its equals only");
+    enter(player, 2);
+    expect(!preempts(player, other) && preempts(other, player), "mlfq: being prompt does not beat a higher ring");
 
     expect(preempts(0, 1) && preempts(1, 3) && !preempts(2, 2) && !preempts(3, 0), "mlfq: only a strictly higher ring preempts");
     expect(clamp_ring(-1) == 0 && clamp_ring(RINGS) == RINGS - 1 && clamp_ring(2) == 2, "mlfq: ring clamping");

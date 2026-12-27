@@ -14,7 +14,7 @@ constexpr Lesson LESSONS[] = {
     {"Commands are plain words, and | hands the result of one to the next. Write a note:", "say remember the milk | write ram:/note", "write"},
     {"A listing is a table, and every row has a number. List the ram realm:", "list ram:/", "list"},
     {"@ and a number means that row of the last table. Read the note by its number:", "read @2", "@"},
-    {"Tables can be sorted, cut and filtered by column. The five biggest programs:", "list ram:/apps | order size down: yes | first 5", "order"},
+    {"Tables can be sorted, cut and filtered by column. The five biggest programs:", "list " HELM_PROGRAMS " | order size down: yes | first 5", "order"},
     {"'that' is the last result, so nothing has to run twice. Draw it:", "that | bars size", "bars"},
     {"Now delete the note.", "delete ram:/note", "delete"},
     {"That was a mistake? Take it back. This works for write, copy and move too:", "undo", "undo"},

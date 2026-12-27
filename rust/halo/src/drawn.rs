@@ -1,4 +1,3 @@
-use crate::network;
 use alloc::format;
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
@@ -17,8 +16,10 @@ use aphelion::sound::Speaker;
 use aphelion::sync::Mutex;
 use aphelion::{Error, Ready, Start, Watch, thread, time, wait_any};
 use core::time::Duration;
-use halo::bag::{Bag, gather};
+use halo::bag::{Bag, gather, keep, network, passes_on};
 use halo::clock::{Clock, ZONE, zone};
+use halo::habits::{Doing, HABITS, Habits, voices};
+use halo::panel::{WIDE, panel, tall};
 use halo::places::is_web_page;
 use halo::face::{CARD, Hit, Hits, MOST_TILES, Mark, NOTE, Note, STRIP, Scene, Tile, card, hit, home, mark_of, notes, strip};
 use halo::line::{Go, Line};
@@ -30,6 +31,11 @@ const NOTE_STAYS: Duration = Duration::from_secs(7);
 const MOST_NOTES: usize = 4;
 const PIPE: usize = 8192;
 const ACROSS: usize = 5;
+/// What was opened lately, the newest first.
+const USED: &str = ".desk/used";
+const MOST_USED: usize = 12;
+/// A constellation with this many programs is a box of tools and not a row of things to play with.
+const TOOLBOX: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Which {
@@ -37,7 +43,10 @@ enum Which {
     Strip,
     Card,
     Notes,
+    Panel,
 }
+
+const ALL: [Which; 5] = [Which::Home, Which::Strip, Which::Card, Which::Notes, Which::Panel];
 
 struct Sheet {
     pane: Pane,
@@ -57,7 +66,8 @@ struct Child {
     out: Option<Stream>,
     line: Vec<u8>,
     said: String,
-    /// Only the Desk has one: it may ask and tell the kernel things through here.
+    id: u32,
+    /// Halo's own windows have one: they may ask and tell the kernel things through here.
     talk: Option<Channel>,
 }
 
@@ -76,6 +86,9 @@ struct Halo {
     strip: Sheet,
     card: Option<Sheet>,
     notes: Option<Sheet>,
+    panel: Option<Sheet>,
+    sliding: bool,
+    used: Vec<String>,
     scene: Scene,
     children: Vec<Child>,
     last: Option<u32>,
@@ -93,8 +106,7 @@ struct Halo {
     zone: i64,
     /// Whose questions the kernel has still to answer, in their order.
     asked: VecDeque<u32>,
-    next_desk: u32,
-    desk: Option<u32>,
+    next_child: u32,
 }
 
 fn words(e: Error) -> String {
@@ -108,6 +120,7 @@ impl Halo {
             Which::Strip => Some(&mut self.strip),
             Which::Card => self.card.as_mut(),
             Which::Notes => self.notes.as_mut(),
+            Which::Panel => self.panel.as_mut(),
         }
     }
 
@@ -146,10 +159,13 @@ impl Halo {
         } else {
             self.notes = Some(Sheet::new(self.crown.open_as(Some(Role::Note), "notes", NOTE.0 as u16, (NOTE.1 * many) as u16)?));
         }
+        if let Some(s) = &mut self.panel {
+            s.pane.set_size(WIDE * scale / 100, tall(&self.scene) * scale / 100)?;
+        }
         let (scene, writer) = (&self.scene, &mut self.writer);
-        let calm = Scene { line: Line::default(), offers: Vec::new(), words: false, ..scene.clone() };
+        let calm = Scene { line: Line::default(), offers: Vec::new(), words: false, over: None, ..scene.clone() };
         let carded = self.card.is_some();
-        let sheets = [(Some(&mut self.home), Which::Home), (Some(&mut self.strip), Which::Strip), (self.card.as_mut(), Which::Card), (self.notes.as_mut(), Which::Notes)];
+        let sheets = [(Some(&mut self.home), Which::Home), (Some(&mut self.strip), Which::Strip), (self.card.as_mut(), Which::Card), (self.notes.as_mut(), Which::Notes), (self.panel.as_mut(), Which::Panel)];
         for (s, which) in sheets {
             let Some(s) = s else { continue };
             if !core::mem::take(&mut s.dirty) {
@@ -163,6 +179,7 @@ impl Halo {
                     Which::Strip => strip(on, writer, size, scale, scene),
                     Which::Card => card(on, writer, size, scale, scene),
                     Which::Notes => notes(on, writer, size, scale, scene),
+                    Which::Panel => panel(on, writer, size, scale, scene),
                 }
             })?;
             s.hits = hits;
@@ -197,6 +214,33 @@ impl Halo {
         self.think();
     }
 
+    fn open_panel(&mut self) -> Result<(), Error> {
+        self.scene.sure = None;
+        if self.panel.take().is_none() {
+            self.panel = Some(Sheet::new(self.crown.open_as(Some(Role::Panel), "panel", WIDE as u16, tall(&self.scene) as u16)?));
+        }
+        Ok(())
+    }
+
+    fn close_panel(&mut self) {
+        self.panel = None;
+        self.sliding = false;
+        self.scene.sure = None;
+        self.scene.over = None;
+        self.dirty(&[Which::Strip]);
+    }
+
+    /// One voice, by its place in the list.
+    fn hold(&mut self, i: usize, end: bool) {
+        let Some(v) = self.scene.voices.get(i) else { return };
+        let word = match (end, v.doing) {
+            (true, _) => "end",
+            (_, Doing::Paused) => "go",
+            _ => "hold",
+        };
+        self.tell_kernel(format!("{word} {}", v.name).as_bytes());
+    }
+
     fn star(&mut self) -> Result<(), Error> {
         if self.card.is_some() || self.at_home {
             self.close_card();
@@ -226,27 +270,37 @@ impl Halo {
         match started {
             Ok((process, out)) => {
                 aphelion::println!("[halo] started {helper} {}", args.join(" "));
-                self.children.push(Child { process, name: name.into(), out: Some(out), line: Vec::new(), said: String::new(), talk: None });
+                self.children.push(Child { process, name: name.into(), out: Some(out), line: Vec::new(), said: String::new(), id: 0, talk: None });
             }
             Err(e) => self.note(&format!("{name} does not start: {e}"), true),
         }
     }
 
-    /// There is one window of the Desk. When it is open already, it comes to the front.
-    fn open_desk(&mut self, show: &str) -> Result<(), Error> {
-        let line = self.children.iter().find_map(|c| c.talk.as_ref());
+    /// There is one window of each of Halo's own programs. When it is open already, it comes to the front.
+    fn open_own(&mut self, name: &str, show: &str) -> Result<(), Error> {
+        let line = self.children.iter().find(|c| c.name == name).and_then(|c| c.talk.as_ref());
         if let Some(line) = line {
             if !show.is_empty() {
                 line.send(format!("show\0{show}").as_bytes(), Vec::new())?;
             }
-            if let Some(id) = self.scene.known.windows.iter().find(|w| w.name == "desk").map(|w| w.id) {
+            if let Some(id) = self.scene.known.windows.iter().find(|w| w.name == name).map(|w| w.id) {
                 self.order(Order::Bring(id))?;
             }
             return Ok(());
         }
+        self.start_own(name, name, show)
+    }
+
+    /// Every shell is a window of its own. The first one tidies up what an earlier day left behind.
+    fn open_shell(&mut self) -> Result<(), Error> {
+        let first = !self.children.iter().any(|c| c.name == "Shell");
+        self.start_own("helm", "Shell", if first { "first" } else { "" })
+    }
+
+    fn start_own(&mut self, name: &str, title: &str, show: &str) -> Result<(), Error> {
         let started = pipe(PIPE).and_then(|(from, to)| {
-            let program = self.apps.program("desk")?;
-            let mut l = Launch::new(&program, "desk").home(&self.apps).panes(&self.panes).out(Out::Stream(to)).on_its_own();
+            let program = self.apps.program(name)?;
+            let mut l = Launch::new(&program, name).home(&self.apps).panes(&self.panes).out(Out::Stream(to)).on_its_own();
             if let Some(d) = &self.disk {
                 l = l.work(d).with_the_past();
             }
@@ -263,28 +317,74 @@ impl Halo {
         });
         match started {
             Ok((process, line, out)) => {
-                aphelion::println!("[halo] started desk {show}");
-                self.next_desk += 1;
-                self.desk = Some(self.next_desk);
+                aphelion::println!("[halo] started {name} {show}");
+                self.next_child += 1;
                 let sound = self.scene.known.sound;
                 let _ = line.send(&[b'v', sound.there as u8, sound.loudness, sound.voices], Vec::new());
-                self.children.push(Child { process, name: "desk".into(), out: Some(out), line: Vec::new(), said: String::new(), talk: Some(line) });
+                let _ = line.send(self.screen_words().as_bytes(), Vec::new());
+                self.children.push(Child { process, name: title.into(), out: Some(out), line: Vec::new(), said: String::new(), id: self.next_child, talk: Some(line) });
             }
-            Err(e) => self.note(&format!("the Desk does not start: {e}"), true),
+            Err(e) => self.note(&format!("{name} does not start: {e}"), true),
         }
         Ok(())
     }
 
-    /// The Desk speaks to the kernel through here, in the words that Halo uses itself.
-    fn from_desk(&mut self) {
-        let Some(line) = self.children.iter().find_map(|c| c.talk.as_ref()) else { return };
-        for _ in 0..16 {
-            let Ok(m) = line.try_receive() else { return };
-            let known = m.bytes.starts_with(b"?") || m.bytes.starts_with(b"wake ") || m.bytes.starts_with(b"rest ") || matches!(m.bytes.as_slice(), b"recall" | b"hush" | b"off" | b"restart" | [b'=', 0..=LOUDEST]);
-            if known && self.parent.send(&m.bytes, Vec::new()).is_ok() && m.bytes[0] == b'?' {
-                self.asked.push_back(self.desk.unwrap_or(0));
+    /// Halo's own programs speak to the kernel through here, in the words that Halo uses itself.
+    fn from_own(&mut self) {
+        let (mut habits, mut music, mut open) = (false, false, None);
+        for (id, line) in self.children.iter().filter_map(|c| c.talk.as_ref().map(|t| (c.id, t))) {
+          for _ in 0..16 {
+            let Ok(m) = line.try_receive() else { break };
+            habits |= m.bytes == b"habits";
+            music |= m.bytes == b"music";
+            if m.bytes.starts_with(b"open") {
+                open = Some(String::from_utf8_lossy(&m.bytes[4..]).trim().to_string());
+            }
+            if passes_on(&m.bytes) && self.parent.send(&m.bytes, Vec::new()).is_ok() && m.bytes[0] == b'?' {
+                self.asked.push_back(id);
+            }
+          }
+        }
+        if habits {
+            self.look_at_habits();
+        }
+        if let Some(place) = open {
+            let known = self.scene.known.things.iter().find(|t| t.place == place).cloned();
+            let made = || {
+                let name = place.rsplit(['/', ':']).next().unwrap_or("");
+                let (sort, about) = halo::places::sort_of(name, Vec::new)?;
+                Some(Thing { name: name.into(), place: place.clone(), sort, about: about.into() })
+            };
+            let deed = if place.is_empty() { Deed::Files } else { known.or_else(made).map_or(Deed::Nothing, Deed::Open) };
+            if let Err(e) = self.act(deed) {
+                self.note(&words(e), true);
             }
         }
+        if music && let Err(e) = self.open_own("music", "") {
+            self.note(&words(e), true);
+        }
+    }
+
+    fn screen_words(&self) -> String {
+        let (w, h) = self.home.pane.size();
+        format!("screen {w} {h}")
+    }
+
+    fn tell_own(&self, bytes: &[u8]) {
+        for line in self.children.iter().filter_map(|c| c.talk.as_ref()) {
+            let _ = line.send(bytes, Vec::new());
+        }
+    }
+
+    /// Remembers what was opened, for the tiles.
+    fn remember(&mut self, place: &str) {
+        self.used.retain(|p| p != place);
+        self.used.insert(0, place.into());
+        self.used.truncate(MOST_USED);
+        if let Some(disk) = &self.disk {
+            let _ = keep(disk, USED, &self.used.join("\n"));
+        }
+        self.tiles();
     }
 
     fn act(&mut self, deed: Deed) -> Result<(), Error> {
@@ -301,15 +401,12 @@ impl Halo {
         }
         match deed {
             Deed::Open(t) => {
-                let path = t.place.split_once(':').map_or("", |p| p.1).to_string();
+                self.remember(&t.place);
                 match t.sort {
                     Sort::Program => self.launch(&t.name, "scroll", &[&t.place]),
                     Sort::Page if is_web_page(&t.name) => self.launch(&t.name, "visit", &[&t.place]),
-                    Sort::Song => {
-                        self.note(&format!("playing {}", t.name), false);
-                        self.launch(&t.name, "hear", &[&path]);
-                    }
-                    Sort::Page | Sort::Picture | Sort::Other => self.open_desk(&t.place)?,
+                    Sort::Song => self.open_own("music", &t.place)?,
+                    Sort::Page | Sort::Picture | Sort::Other => self.open_own("desk", &t.place)?,
                 }
             }
             Deed::Visit(place) => self.launch("the web", "visit", &[&place]),
@@ -328,7 +425,11 @@ impl Halo {
             }
             Deed::Loudness(to) => self.loudness(to),
             Deed::Hush => self.tell_kernel(b"hush"),
-            Deed::Files => self.open_desk("")?,
+            Deed::Files => self.open_own("desk", "")?,
+            Deed::Music => self.open_own("music", "")?,
+            Deed::Settings => self.open_own("settings", "")?,
+            Deed::Shell => self.open_shell()?,
+            Deed::Hold(on) => self.tell_kernel(if on { b"hold" } else { b"go" }),
             Deed::Overview => self.order(Order::Overview)?,
             Deed::Home => {
                 let here = self.scene.known.here;
@@ -344,8 +445,21 @@ impl Halo {
         Ok(())
     }
 
-    fn click(&mut self, h: Hit) -> Result<(), Error> {
+    fn click(&mut self, which: Which, h: Hit) -> Result<(), Error> {
         match h {
+            Hit::Speaker | Hit::Net | Hit::Clock | Hit::Playing if which == Which::Strip => self.open_panel()?,
+            Hit::Hold(i) => self.hold(i, false),
+            Hit::End(i) => self.hold(i, true),
+            Hit::Music | Hit::Settings | Hit::Net => {
+                self.close_panel();
+                self.open_own(if h == Hit::Music { "music" } else { "settings" }, if h == Hit::Net { "Network" } else { "" })?;
+            }
+            Hit::Off | Hit::Restart if self.scene.sure == Some(h) => self.tell_kernel(if h == Hit::Off { b"off" } else { b"restart" }),
+            Hit::Off | Hit::Restart => {
+                self.scene.sure = Some(h);
+                self.dirty(&[Which::Panel]);
+            }
+            Hit::Playing | Hit::Clock => {}
             Hit::Field(at) => {
                 self.scene.line.at = at.min(self.scene.line.text.len());
                 self.dirty(&[Which::Home, Which::Card]);
@@ -361,8 +475,6 @@ impl Halo {
                     let deed = t.deed.clone();
                     if deed == Deed::Off {
                         self.say("turn off");
-                    } else if deed == Deed::Visit(String::new()) {
-                        self.say("wikipedia.org");
                     } else {
                         self.act(deed)?;
                     }
@@ -378,20 +490,9 @@ impl Halo {
                 let to = if self.scene.known.sound.loudness == 0 { self.quiet_from.max(1) } else { 0 };
                 self.loudness(to);
             }
-            Hit::Loud(n) => self.loudness(n),
-            Hit::Net => {
-                let words = match &self.scene.known.net {
-                    Net::Online(at) => format!("You are online. The network knows this computer as {at}."),
-                    Net::NoCard => "This computer has no network card that I know.".into(),
-                    Net::CableOut => "The network cable is out. Put it in and I go online by myself.".into(),
-                    Net::Asking => "The cable is in, and I am asking the network for an address.".into(),
-                    Net::Unknown => "I am looking for the network.".into(),
-                };
-                self.note(&words, false);
-            }
-            Hit::Clock => {
-                let words = self.scene.known.clock.map_or("The clock of this computer is not set.".into(), |c| format!("It is {} on {}.", c.time(), c.date()));
-                self.note(&words, false);
+            Hit::Loud(n) => {
+                self.sliding = true;
+                self.loudness(n);
             }
             Hit::Note(id) => self.drop_note(id),
             Hit::Nothing => {}
@@ -409,7 +510,7 @@ impl Halo {
         let s = &mut self.scene;
         if !s.offers.is_empty() {
             s.at = (s.at as i32 + way.signum()).rem_euclid(s.offers.len() as i32) as usize;
-        } else if s.line.text.is_empty() && self.card.is_none() {
+        } else if s.line.text.is_empty() {
             let most = s.tiles.len().min(MOST_TILES) as i32;
             let next = match s.over {
                 Some(Hit::Tile(i)) => i as i32 + way,
@@ -431,7 +532,7 @@ impl Halo {
         let changed = match k.sym {
             1 => {
                 let deed = match self.scene.over {
-                    Some(h @ Hit::Tile(_)) if on_tile => return self.click(h),
+                    Some(h @ Hit::Tile(_)) if on_tile => return self.click(Which::Home, h),
                     _ => self.scene.offers.get(self.scene.at).map(|o| o.deed.clone()),
                 };
                 return deed.map_or(Ok(()), |d| self.act(d));
@@ -517,7 +618,17 @@ impl Halo {
 
     fn hear(&mut self, which: Which, t: Tell) -> Result<(), Error> {
         match t {
-            Tell::Size { .. } => self.dirty(&[which]),
+            Tell::Size { .. } => {
+                self.dirty(&[which]);
+                if which == Which::Home {
+                    self.tell_own(self.screen_words().as_bytes());
+                }
+            }
+            Tell::Key(k) if which == Which::Panel => {
+                if k.sym == 4 && k.how == How::Down {
+                    self.close_panel();
+                }
+            }
             Tell::Key(k) => self.key(&k)?,
             Tell::News(n) => self.news(n)?,
             Tell::Front(on) => {
@@ -526,6 +637,9 @@ impl Halo {
                 }
                 if which == Which::Card && !on {
                     self.close_card();
+                }
+                if which == Which::Panel && !on {
+                    self.close_panel();
                 }
             }
             Tell::Point { how, button, x, y, .. } => {
@@ -541,16 +655,21 @@ impl Halo {
                     self.scene.over = over;
                     self.dirty(&[which]);
                 }
+                match (how, at) {
+                    (Touch::Up, _) => self.sliding = false,
+                    (Touch::Move, Some(Hit::Loud(n))) if self.sliding && n != self.scene.known.sound.loudness => self.loudness(n),
+                    _ => {}
+                }
                 if how == Touch::Down && button == 1 {
                     match at {
-                        Some(h) => self.click(h)?,
+                        Some(h) => self.click(which, h)?,
                         None if which == Which::Card => self.close_card(),
                         None => {}
                     }
                 }
             }
-            Tell::Roll { y, .. } if which == Which::Strip => {
-                if matches!(self.scene.over, Some(Hit::Loud(_) | Hit::Speaker)) && y != 0 {
+            Tell::Roll { y, .. } if matches!(which, Which::Strip | Which::Panel) => {
+                if matches!(self.scene.over, Some(Hit::Loud(_) | Hit::Speaker | Hit::Playing)) && y != 0 {
                     let now = self.scene.known.sound.loudness;
                     self.loudness(if y < 0 { now + 1 } else { now.saturating_sub(1) });
                 }
@@ -559,6 +678,8 @@ impl Halo {
                 aphelion::println!("[halo] a sheet ended: {why}");
                 if which == Which::Card {
                     self.close_card();
+                } else if which == Which::Panel {
+                    self.close_panel();
                 } else if which != Which::Notes {
                     return Err(Error::Closed);
                 }
@@ -581,22 +702,24 @@ impl Halo {
                         aphelion::println!("[halo] sound {loudness}");
                     }
                     known.sound = halo::mind::Sound { there: there != 0, loudness, voices };
-                    if let Some(line) = self.children.iter().find_map(|c| c.talk.as_ref()) {
-                        let _ = line.send(&m.bytes, Vec::new());
-                    }
-                    self.dirty(&[Which::Strip]);
+                    self.tell_own(&m.bytes);
+                    self.dirty(&[Which::Strip, Which::Panel]);
                 }
-                [b'm'] | [b's', b'o', b'u', b'n', b'd', b'\t', ..] => {
-                    if let Some(line) = self.children.iter().find_map(|c| c.talk.as_ref()) {
-                        let _ = line.send(&m.bytes, Vec::new());
+                [b'm'] => self.tell_own(&m.bytes),
+                [b's', b'o', b'u', b'n', b'd', b'\t', ..] => {
+                    self.tell_own(&m.bytes);
+                    let (bars, all) = voices(&m.bytes);
+                    if all != self.scene.voices {
+                        aphelion::println!("[halo] voices: {}", all.iter().map(|v| format!("{} {:?}", v.name, v.doing)).collect::<Vec<_>>().join(", "));
+                        self.dirty(&[Which::Strip]);
                     }
+                    (self.scene.bars, self.scene.voices) = (bars, all);
+                    self.dirty(&[Which::Panel]);
                 }
                 [b'.', ..] => {
                     let whose = self.asked.pop_front();
-                    if whose.is_some() && whose == self.desk {
-                        if let Some(line) = self.children.iter().find_map(|c| c.talk.as_ref()) {
-                            let _ = line.send(&m.bytes, m.handles);
-                        }
+                    if let Some(line) = self.children.iter().find(|c| Some(c.id) == whose).and_then(|c| c.talk.as_ref()) {
+                        let _ = line.send(&m.bytes, m.handles);
                     }
                 }
                 [bad @ (b'!' | b'n'), ref text @ ..] => {
@@ -654,12 +777,30 @@ impl Halo {
 
     fn tiles(&mut self) {
         let tile = |mark, label: &str, deed| Tile { mark, label: label.into(), deed };
-        let mut all = Vec::from([tile(Mark::Files, "Files", Deed::Files), tile(Mark::Web, "Web", Deed::Visit(String::new()))]);
+        let mut all = Vec::from([
+            tile(Mark::Files, "Files", Deed::Files),
+            tile(Mark::Web, "Web", Deed::Visit(String::new())),
+            tile(Mark::Shell, "Shell", Deed::Shell),
+            tile(Mark::Song, "Music", Deed::Music),
+            tile(Mark::Gear, "Settings", Deed::Settings),
+        ]);
         let things = &self.scene.known.things;
+        let games = things.iter().filter(|t| matches!(t.place.as_str(), "apps:snake" | "apps:pacman"));
         let own = things.iter().filter(|t| t.place.starts_with("disk:"));
-        let programs = own.clone().filter(|t| t.sort == Sort::Program);
-        let others = own.filter(|t| matches!(t.sort, Sort::Page | Sort::Song));
-        for t in programs.chain(others).take(MOST_TILES - 4) {
+        let group = |t: &Thing| t.place.split_once(':').and_then(|p| p.1.split_once('/')).map(|p| p.0.to_string());
+        let programs = own.clone().filter(|t| t.sort == Sort::Program).filter(|t| {
+            let g = group(t);
+            g.is_none() || own.clone().filter(|o| o.sort == Sort::Program && group(o) == g).count() < TOOLBOX
+        });
+        let used = self.used.iter().filter_map(|p| things.iter().find(|t| t.place == *p));
+        let others = own.clone().filter(|t| matches!(t.sort, Sort::Page | Sort::Song | Sort::Picture));
+        let mut chosen: Vec<&Thing> = Vec::new();
+        for t in games.chain(used).chain(programs).chain(others) {
+            if chosen.len() < MOST_TILES - 7 && !chosen.iter().any(|c| c.place == t.place) {
+                chosen.push(t);
+            }
+        }
+        for t in chosen {
             all.push(tile(mark_of(t), &t.name, Deed::Open(t.clone())));
         }
         all.push(tile(Mark::Help, "What to say", Deed::Words));
@@ -675,6 +816,19 @@ impl Halo {
         if core::mem::replace(&mut self.zone, now) != now {
             self.minute = 0;
         }
+    }
+
+    /// Settings may have been changed.
+    fn look_at_habits(&mut self) {
+        let text = self.disk.as_ref().and_then(|d| d.read(HABITS).ok()).and_then(|f| f.read_text().ok()).unwrap_or_default();
+        let now = Habits::read(&text);
+        if now != self.scene.habits {
+            self.scene.habits = now;
+            self.dirty(&ALL);
+            aphelion::println!("[halo] habits: {}", now.write().trim().replace('\n', ", "));
+        }
+        let _ = self.order(Order::Taste(now.taste));
+        self.look_at_zone();
     }
 
     fn look_around(&mut self) {
@@ -742,7 +896,7 @@ impl Halo {
     }
 
     fn wait(&self) {
-        let sheets = || [Some(&self.home), Some(&self.strip), self.card.as_ref(), self.notes.as_ref()].into_iter().flatten();
+        let sheets = || [Some(&self.home), Some(&self.strip), self.card.as_ref(), self.notes.as_ref(), self.panel.as_ref()].into_iter().flatten();
         if sheets().any(|s| s.pane.has_news()) {
             return;
         }
@@ -765,9 +919,9 @@ impl Halo {
         loop {
             self.pass_time();
             self.from_kernel()?;
-            self.from_desk();
+            self.from_own();
             self.look_after_children();
-            for which in [Which::Home, Which::Strip, Which::Card, Which::Notes] {
+            for which in ALL {
                 while let Some(s) = self.sheet(which) {
                     let Some(t) = s.pane.try_next()? else { break };
                     self.hear(which, t)?;
@@ -779,7 +933,8 @@ impl Halo {
                 self.scene.known.windows.clear();
                 self.scene.lit = None;
                 self.last = None;
-                self.dirty(&[Which::Home, Which::Strip, Which::Card, Which::Notes]);
+                self.dirty(&ALL);
+                self.look_at_habits();
                 continue;
             }
             self.draw()?;
@@ -810,6 +965,9 @@ pub fn run(start: Start) -> Result<(), String> {
         strip: Sheet::new(strip),
         card: None,
         notes: None,
+        panel: None,
+        sliding: false,
+        used: Vec::new(),
         scene: Scene::default(),
         children: Vec::new(),
         last: None,
@@ -826,10 +984,11 @@ pub fn run(start: Start) -> Result<(), String> {
         times: 2,
         zone: 0,
         asked: VecDeque::new(),
-        next_desk: 0,
-        desk: None,
+        next_child: 0,
     };
     h.scene.known.drawn = true;
+    h.used = h.disk.as_ref().and_then(|d| d.read(USED).ok()).and_then(|f| f.read_text().ok()).map_or(Vec::new(), |t| t.lines().take(MOST_USED).map(String::from).collect());
+    h.look_at_habits();
     h.tiles();
     let area: Area = h.home.pane.area();
     aphelion::println!("[halo] is here, {}x{} at {} percent", area.w, area.h, h.home.pane.scale());
