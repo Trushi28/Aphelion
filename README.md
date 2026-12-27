@@ -85,8 +85,8 @@ None of the following exists yet. This is the direction:
 - [x] Boot, memory management, SMP, scheduler
 - [x] Block drivers and Stellar FS
 - [x] User space: ring 3, system calls, processes, threads, handles and channels, memory objects, files and pipes
-- [x] ELF loader for 64-bit command-line programs, static and dynamic: 52 commands, from `coreutils` and `bash` to `sqlite3` and `ninja`, give the same output as on Linux (tested in QEMU; `fork`, sockets, job control on a live terminal, and full-screen programs such as `vim` and `less` work)
-- [x] PE loader for 64-bit console programs: an unmodified MSVC-built `ninja.exe` builds a project on Aphelion, C++ programs run with Microsoft's own `msvcp140.dll`, and the official Windows build of NetHack 5 can be played, saved and continued (tested in QEMU; 32-bit programs and windows are not supported yet)
+- [x] ELF loader for command-line programs, 64-bit and 32-bit, static and dynamic: 52 commands, from `coreutils` and `bash` to `sqlite3` and `ninja`, give the same output as on Linux (tested in QEMU; `fork`, sockets, job control on a live terminal, and full-screen programs such as `vim` and `less` work)
+- [x] PE loader for console programs, 64-bit and 32-bit: an unmodified MSVC-built `ninja.exe` builds a project on Aphelion, C++ programs run with Microsoft's own `msvcp140.dll`, and the official Windows build of NetHack 5 can be played, saved and continued (tested in QEMU; windows are not supported yet)
 - [x] Mach-O loader for 64-bit x86 command-line programs: 64 commands, from `bash` and coreutils to `sqlite3`, give the same output and status on Aphelion as with the same loader on Linux (tested in QEMU, never compared with a real Mac; sockets work, frameworks do not)
 - [x] A crate for native Rust programs, and moons, the background helpers (tested in QEMU; the crate is `no_std`, and the compiler itself does not run on Aphelion)
 - [x] Sound: Intel HD Audio playback and recording, mixed in ring 3, for native, Windows and Linux programs (tested in QEMU, where every sample is compared; no real speaker or microphone yet)
@@ -107,6 +107,7 @@ sudo pacman -S base-devel rust git nasm libisoburn mtools qemu-system-x86
 # Debian / Ubuntu
 sudo apt install build-essential git nasm xorriso mtools qemu-system-x86 qemu-utils
 # and Rust from https://rustup.rs if the packaged one is older than 1.87
+# for make test-pehost32, ci-linux.sh, ci-net.sh and ci-sound.sh: lib32-gcc-libs (Arch, multilib) or g++-multilib
 ```
 
 ```sh

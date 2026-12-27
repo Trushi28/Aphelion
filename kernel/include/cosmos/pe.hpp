@@ -65,6 +65,8 @@ constexpr u32 MAX_REPORT = 32;
 constexpr u32 REPORT_NAME = 64;
 constexpr u32 MAX_TLS_CALLBACKS = 16;
 constexpr u32 TLS_DIRECTORY_BYTES = 40;
+constexpr u32 TLS_DIRECTORY_BYTES32 = 24;
+constexpr u64 USER_LIMIT32 = 1ull << 32;
 
 enum class Status : u8 {
     Ok = 0,
@@ -74,6 +76,7 @@ enum class Status : u8 {
     BadPeMagic,
     BadMachine,
     Pe32Unsupported,
+    Pe64Unsupported,
     BadOptionalMagic,
     BadOptionalSize,
     BadDirectoryCount,
@@ -107,8 +110,9 @@ constexpr const char* status_name(Status s) {
         case Status::BadDosMagic: return "missing MZ header";
         case Status::BadPeOffset: return "PE header offset is outside the file";
         case Status::BadPeMagic: return "missing PE signature";
-        case Status::BadMachine: return "not an x86-64 image";
-        case Status::Pe32Unsupported: return "32-bit images are not supported";
+        case Status::BadMachine: return "an image for another processor";
+        case Status::Pe32Unsupported: return "a 32-bit image, which needs the 32-bit host";
+        case Status::Pe64Unsupported: return "a 64-bit image, which needs the 64-bit host";
         case Status::BadOptionalMagic: return "unknown optional header format";
         case Status::BadOptionalSize: return "optional header size is wrong";
         case Status::BadDirectoryCount: return "too many data directories";
@@ -154,6 +158,7 @@ struct Section {
 };
 
 struct Image {
+    bool narrow;
     u64 image_base;
     u32 entry_rva;
     u32 size_of_image;
@@ -221,6 +226,7 @@ struct View {
         return static_cast<u32>(p[o]) | (static_cast<u32>(p[o + 1]) << 8) | (static_cast<u32>(p[o + 2]) << 16) | (static_cast<u32>(p[o + 3]) << 24);
     }
     constexpr u64 r64(u64 o) const { return static_cast<u64>(r32(o)) | (static_cast<u64>(r32(o + 4)) << 32); }
+    constexpr u64 word(u64 o, u32 bytes) const { return bytes == 8 ? r64(o) : r32(o); }
 };
 
 constexpr bool pow2(u64 v) { return v != 0 && (v & (v - 1)) == 0; }
@@ -267,7 +273,8 @@ inline bool read_text(const u8* image, u64 bytes, u64 rva, u32 max, char* out) {
 
 }
 
-inline Status parse(const u8* file, usize size, Image* out) {
+inline Status parse(const u8* file, usize size, Image* out, u16 wanted = MACHINE_AMD64) {
+    const bool wide = wanted == MACHINE_AMD64;
     *out = Image{};
     detail::View v{ file, size };
     if (size < 64) return Status::TooSmall;
@@ -281,20 +288,21 @@ inline Status parse(const u8* file, usize size, Image* out) {
     u32 nsec = v.r16(coff + 2);
     u64 optsize = v.r16(coff + 16);
     u16 chars = v.r16(coff + 18);
-    if (machine == MACHINE_I386) return Status::Pe32Unsupported;
-    if (machine != MACHINE_AMD64) return Status::BadMachine;
+    if (machine != MACHINE_AMD64 && machine != MACHINE_I386) return Status::BadMachine;
+    if (machine != wanted) return wide ? Status::Pe32Unsupported : Status::Pe64Unsupported;
     if (!(chars & FILE_EXECUTABLE)) return Status::NotExecutable;
     if (nsec == 0 || nsec > MAX_SECTIONS) return Status::BadSectionCount;
 
     u64 opt = coff + 20;
     if (optsize < 2 || !v.has(opt, optsize)) return Status::BadOptionalSize;
     u16 magic = v.r16(opt);
-    if (magic == OPTIONAL_PE32) return Status::Pe32Unsupported;
-    if (magic != OPTIONAL_PE32PLUS) return Status::BadOptionalMagic;
-    if (optsize < 112) return Status::BadOptionalSize;
-    u32 ndirs = v.r32(opt + 108);
+    if (magic == OPTIONAL_PE32 && wide) return Status::Pe32Unsupported;
+    if (magic != (wide ? OPTIONAL_PE32PLUS : OPTIONAL_PE32)) return Status::BadOptionalMagic;
+    const u64 fixed = wide ? 112 : 96;
+    if (optsize < fixed) return Status::BadOptionalSize;
+    u32 ndirs = v.r32(opt + fixed - 4);
     if (ndirs > DIR_COUNT) return Status::BadDirectoryCount;
-    if (optsize < 112 + 8ull * ndirs) return Status::BadOptionalSize;
+    if (optsize < fixed + 8ull * ndirs) return Status::BadOptionalSize;
 
     u64 sec_align = v.r32(opt + 32);
     u64 file_align = v.r32(opt + 36);
@@ -310,10 +318,13 @@ inline Status parse(const u8* file, usize size, Image* out) {
         return Status::BadHeadersSize;
     if (!v.has(table, 40ull * nsec)) return Status::BadHeadersSize;
 
-    u64 base = v.r64(opt + 24);
-    if (base % BASE_ALIGN != 0 || base >= USER_LIMIT || image_size > USER_LIMIT - base) return Status::BadImageBase;
+    const u64 limit = wide ? USER_LIMIT : USER_LIMIT32;
+    const u32 word = wide ? 8 : 4;
+    u64 base = v.word(opt + (wide ? 24 : 28), word);
+    if (base % BASE_ALIGN != 0 || base >= limit || image_size > limit - base) return Status::BadImageBase;
 
     Image& img = *out;
+    img.narrow = !wide;
     img.image_base = base;
     img.entry_rva = v.r32(opt + 16);
     img.size_of_image = static_cast<u32>(image_size);
@@ -323,10 +334,10 @@ inline Status parse(const u8* file, usize size, Image* out) {
     img.subsystem = v.r16(opt + 68);
     img.dll_characteristics = v.r16(opt + 70);
     img.file_characteristics = chars;
-    img.stack_reserve = v.r64(opt + 72);
-    img.stack_commit = v.r64(opt + 80);
-    img.heap_reserve = v.r64(opt + 88);
-    img.heap_commit = v.r64(opt + 96);
+    img.stack_reserve = v.word(opt + 72, word);
+    img.stack_commit = v.word(opt + 72 + word, word);
+    img.heap_reserve = v.word(opt + 72 + 2 * word, word);
+    img.heap_commit = v.word(opt + 72 + 3 * word, word);
     img.section_count = nsec;
     img.directory_count = ndirs;
     img.is_dll = (chars & FILE_DLL) != 0;
@@ -370,16 +381,16 @@ inline Status parse(const u8* file, usize size, Image* out) {
     }
 
     for (u32 i = 0; i < ndirs; ++i) {
-        u32 rva = v.r32(opt + 112 + 8ull * i);
-        u32 dsize = v.r32(opt + 112 + 8ull * i + 4);
+        u32 rva = v.r32(opt + fixed + 8ull * i);
+        u32 dsize = v.r32(opt + fixed + 8ull * i + 4);
         img.directories[i] = Directory{ rva, dsize };
         if (i == DIR_SECURITY || rva == 0 || dsize == 0) continue;
         if (detail::section_holding(img, rva, dsize) == nullptr && !detail::in_headers(img, rva, dsize)) return Status::BadDirectory;
     }
     if (ndirs > DIR_CLR && img.directories[DIR_CLR].rva != 0 && img.directories[DIR_CLR].size != 0) return Status::ManagedUnsupported;
-    if (ndirs > DIR_EXCEPTION && img.directories[DIR_EXCEPTION].size % 12 != 0) return Status::BadDirectory;
+    if (wide && ndirs > DIR_EXCEPTION && img.directories[DIR_EXCEPTION].size % 12 != 0) return Status::BadDirectory;
     if (ndirs > DIR_TLS && img.directories[DIR_TLS].rva != 0 && img.directories[DIR_TLS].size != 0 &&
-        img.directories[DIR_TLS].size < TLS_DIRECTORY_BYTES)
+        img.directories[DIR_TLS].size < (wide ? TLS_DIRECTORY_BYTES : TLS_DIRECTORY_BYTES32))
         return Status::BadDirectory;
     img.has_relocations = !(chars & FILE_RELOCS_STRIPPED) && ndirs > DIR_BASERELOC && img.directories[DIR_BASERELOC].rva != 0 &&
                           img.directories[DIR_BASERELOC].size != 0;
@@ -441,7 +452,8 @@ inline Status map(const Image& img, const u8* file, usize size, u8* image, usize
 
 inline Status relocate(const Image& img, u8* image, u64 actual_base, u32* applied = nullptr) {
     if (applied) *applied = 0;
-    if (actual_base % BASE_ALIGN != 0 || actual_base >= USER_LIMIT || img.size_of_image > USER_LIMIT - actual_base) return Status::BadBase;
+    const u64 limit = !img.narrow ? USER_LIMIT : USER_LIMIT32;
+    if (actual_base % BASE_ALIGN != 0 || actual_base >= limit || img.size_of_image > limit - actual_base) return Status::BadBase;
     if (actual_base == img.image_base) return Status::Ok;
     if (!img.relocatable) return Status::NeedsFixedBase;
     if (!img.has_relocations) return Status::Ok;
@@ -463,7 +475,7 @@ inline Status relocate(const Image& img, u8* image, u64 actual_base, u32* applie
             u32 type = entry >> 12;
             u64 target = page + (entry & 0xFFF);
             if (type == REL_ABSOLUTE) continue;
-            if (type == REL_DIR64) {
+            if (type == REL_DIR64 && !img.narrow) {
                 if (detail::section_holding(img, target, 8) == nullptr) return Status::BadReloc;
                 u64 val = v.r64(target) + delta;
                 for (u32 k = 0; k < 8; ++k) image[target + k] = static_cast<u8>(val >> (8 * k));
@@ -490,9 +502,10 @@ struct Thunk {
     u64 name_rva;
 };
 
-inline bool decode_thunk(const View& v, u64 raw, Thunk* t) {
-    if (raw & (1ull << 63)) {
-        if ((raw & 0x7FFFFFFFFFFF0000ull) != 0) return false;
+inline bool decode_thunk(const View& v, u64 raw, bool wide, Thunk* t) {
+    const u64 flag = wide ? 1ull << 63 : 1ull << 31;
+    if (raw & flag) {
+        if ((raw & (flag - 1) & ~0xFFFFull) != 0) return false;
         t->by_ordinal = true;
         t->ordinal = static_cast<u16>(raw & 0xFFFF);
         t->name_rva = 0;
@@ -513,6 +526,7 @@ inline Status bind_imports(const Image& img, u8* image, ResolveFn resolve, void*
     const Directory& d = img.directories[DIR_IMPORT];
     if (d.rva == 0 || d.size == 0) return Status::Ok;
     detail::View v{ image, img.size_of_image };
+    const u32 word = !img.narrow ? 8 : 4;
     Status result = Status::Ok;
     for (u32 pass = 0; pass < 2; ++pass) {
         bool write = pass == 1;
@@ -532,19 +546,19 @@ inline Status bind_imports(const Image& img, u8* image, ResolveFn resolve, void*
             if (lib >= MAX_LIBRARIES) return Status::BadImport;
             char dll[MAX_NAME + 1];
             if (name_rva == 0 || !detail::read_text(image, img.size_of_image, name_rva, MAX_NAME, dll)) return Status::BadImport;
-            if (first == 0 || first % 8 != 0) return Status::BadImport;
+            if (first == 0 || first % word != 0) return Status::BadImport;
             u64 lookup = original != 0 ? original : first;
-            if (lookup % 8 != 0) return Status::BadImport;
+            if (lookup % word != 0) return Status::BadImport;
             ++report->libraries;
             for (u32 i = 0;; ++i) {
                 if (i >= MAX_IMPORTS_PER_LIBRARY) return Status::BadImport;
-                u64 src = lookup + 8ull * i;
-                u64 slot = first + 8ull * i;
-                if (!v.has(src, 8) || !v.has(slot, 8)) return Status::BadImport;
-                u64 raw = v.r64(src);
+                u64 src = lookup + static_cast<u64>(word) * i;
+                u64 slot = first + static_cast<u64>(word) * i;
+                if (!v.has(src, word) || !v.has(slot, word)) return Status::BadImport;
+                u64 raw = v.word(src, word);
                 if (raw == 0) break;
                 detail::Thunk t{};
-                if (!detail::decode_thunk(v, raw, &t)) return Status::BadImport;
+                if (!detail::decode_thunk(v, raw, !img.narrow, &t)) return Status::BadImport;
                 char name[MAX_NAME + 1];
                 name[0] = 0;
                 if (!t.by_ordinal && !detail::read_text(image, img.size_of_image, t.name_rva + 2, MAX_NAME, name)) return Status::BadImport;
@@ -566,7 +580,7 @@ inline Status bind_imports(const Image& img, u8* image, ResolveFn resolve, void*
                 }
                 ++report->resolved;
                 if (write) {
-                    for (u32 k = 0; k < 8; ++k) image[slot + k] = static_cast<u8>(address >> (8 * k));
+                    for (u32 k = 0; k < word; ++k) image[slot + k] = static_cast<u8>(address >> (8 * k));
                 }
             }
             at += 20;
@@ -582,13 +596,14 @@ inline Status tls_info(const Image& img, const u8* image, u64 loaded_base, Tls* 
     const Directory& d = img.directories[DIR_TLS];
     if (d.rva == 0 || d.size == 0) return Status::Ok;
     detail::View v{ image, img.size_of_image };
-    if (!v.has(d.rva, TLS_DIRECTORY_BYTES)) return Status::BadTls;
-    u64 start = v.r64(d.rva);
-    u64 end = v.r64(d.rva + 8);
-    u64 index = v.r64(d.rva + 16);
-    u64 callbacks = v.r64(d.rva + 24);
-    u32 zero = v.r32(d.rva + 32);
-    u32 chars = v.r32(d.rva + 36);
+    const u32 word = !img.narrow ? 8 : 4;
+    if (!v.has(d.rva, 4 * word + 8)) return Status::BadTls;
+    u64 start = v.word(d.rva, word);
+    u64 end = v.word(d.rva + word, word);
+    u64 index = v.word(d.rva + 2 * word, word);
+    u64 callbacks = v.word(d.rva + 3 * word, word);
+    u32 zero = v.r32(d.rva + 4 * word);
+    u32 chars = v.r32(d.rva + 4 * word + 4);
     auto rva_of = [&](u64 va, u64* rva) {
         if (va < loaded_base) return false;
         u64 r = va - loaded_base;
@@ -610,11 +625,11 @@ inline Status tls_info(const Image& img, const u8* image, u64 loaded_base, Tls* 
     out->characteristics = chars;
     if (callbacks != 0) {
         u64 cb_rva = 0;
-        if (!rva_of(callbacks, &cb_rva) || cb_rva % 8 != 0) return Status::BadTls;
+        if (!rva_of(callbacks, &cb_rva) || cb_rva % word != 0) return Status::BadTls;
         for (u32 i = 0;; ++i) {
-            u64 at = cb_rva + 8ull * i;
-            if (!v.has(at, 8)) return Status::BadTls;
-            u64 fn = v.r64(at);
+            u64 at = cb_rva + static_cast<u64>(word) * i;
+            if (!v.has(at, word)) return Status::BadTls;
+            u64 fn = v.word(at, word);
             if (fn == 0) break;
             if (i >= MAX_TLS_CALLBACKS) return Status::BadTls;
             u64 fn_rva = 0;
@@ -681,6 +696,16 @@ inline ExportResult find_export(const u8* image, u64 bytes, Directory dir, const
     if (rva >= bytes) return ExportResult::Bad;
     out->rva = rva;
     return ExportResult::Found;
+}
+
+template <typename Read>
+constexpr bool narrow_program(Read read) {
+    u8 head[64] = {};
+    if (read(0ull, head, sizeof(head)) != sizeof(head) || head[0] != 'M' || head[1] != 'Z') return false;
+    const u32 at = head[60] | head[61] << 8 | head[62] << 16 | static_cast<u32>(head[63]) << 24;
+    u8 mark[6] = {};
+    if (read(static_cast<u64>(at), mark, sizeof(mark)) != sizeof(mark)) return false;
+    return mark[0] == 'P' && mark[1] == 'E' && mark[2] == 0 && mark[3] == 0 && (mark[4] | mark[5] << 8) == MACHINE_I386;
 }
 
 }

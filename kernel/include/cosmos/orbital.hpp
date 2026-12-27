@@ -5,6 +5,7 @@
 #include <cosmos/cpu.hpp>
 #include <cosmos/mlfq.hpp>
 #include <cosmos/mutex.hpp>
+#include <cosmos/usergs.hpp>
 
 namespace constellation { struct Space; }
 
@@ -33,6 +34,7 @@ struct Satellite : mlfq::Account {
     constellation::Space* space = nullptr;
     u64 user_gs = 0;
     u64 user_fs = 0;
+    usergs::Selectors user_selectors{};
     State state = State::Ready;
     u64 wake_at = 0;
     u64 switches = 0;

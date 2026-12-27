@@ -27,11 +27,11 @@ struct WaveHeader {
     u8* data;
     u32 length;
     u32 recorded;
-    u64 user;
+    uptr user;
     u32 flags;
     u32 loops;
     WaveHeader* next;
-    u64 reserved;
+    uptr reserved;
 };
 
 struct [[gnu::packed]] MmTime {
@@ -51,7 +51,7 @@ struct Caps {
     u32 support;
 };
 
-static_assert(sizeof(WaveHeader) == 48 && sizeof(MmTime) == 12 && sizeof(Caps) == 84);
+static_assert(sizeof(WaveHeader) == (sizeof(void*) == 8 ? 48 : 32) && sizeof(MmTime) == 12 && sizeof(Caps) == 84);
 
 struct Item {
     WaveHeader* header;
@@ -171,7 +171,7 @@ inline Device* device_of(u64 handle) {
 }
 
 inline void notify(u64 handle, const Ear& ear, u32 message, WaveHeader* h) {
-    using Callback = void(PEHOST_WINAPI*)(u64, u32, u64, u64, u64);
+    using Callback = void(PEHOST_WINAPI*)(uptr, u32, uptr, uptr, uptr);
     if (ear.kind == CALLBACK_FUNCTION && ear.callback) reinterpret_cast<Callback>(ear.callback)(handle, message, ear.instance, reinterpret_cast<u64>(h), 0);
     if (ear.kind == CALLBACK_EVENT && ear.callback) win32::SetEvent(ear.callback);
 }
@@ -482,7 +482,7 @@ namespace pehost::win32 {
 
 PEHOST_WINAPI inline u32 waveOutGetNumDevs() { return winmm::present(); }
 
-PEHOST_WINAPI inline u32 waveOutGetDevCapsW(u64 device, void* out, u32 size) {
+PEHOST_WINAPI inline u32 waveOutGetDevCapsW(uptr device, void* out, u32 size) {
     if (!winmm::there(device)) return winmm::BADDEVICEID;
     if (!out) return winmm::INVALPARAM;
     const winmm::Caps c = winmm::caps();
@@ -490,7 +490,7 @@ PEHOST_WINAPI inline u32 waveOutGetDevCapsW(u64 device, void* out, u32 size) {
     return winmm::NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutGetDevCapsA(u64 device, void* out, u32 size) {
+PEHOST_WINAPI inline u32 waveOutGetDevCapsA(uptr device, void* out, u32 size) {
     if (!winmm::there(device)) return winmm::BADDEVICEID;
     if (!out) return winmm::INVALPARAM;
     const winmm::Caps c = winmm::caps();
@@ -506,7 +506,7 @@ PEHOST_WINAPI inline u32 waveOutGetDevCapsA(u64 device, void* out, u32 size) {
 PEHOST_WINAPI inline u32 waveOutGetErrorTextA(u32 error, char* text, u32 size) { return winmm::error_text(error, text, size); }
 PEHOST_WINAPI inline u32 waveOutGetErrorTextW(u32 error, u16* text, u32 size) { return winmm::error_text(error, text, size); }
 
-PEHOST_WINAPI inline u32 waveOutOpen(u64* out, u32 device, const u8* format, u64 callback, u64 instance, u32 flags) {
+PEHOST_WINAPI inline u32 waveOutOpen(uptr* out, u32 device, const u8* format, uptr callback, uptr instance, u32 flags) {
     using namespace winmm;
     if (!present() || (device != 0 && device != MAPPER)) return BADDEVICEID;
     const u32 kind = flags & CALLBACK_MASK;
@@ -527,7 +527,7 @@ PEHOST_WINAPI inline u32 waveOutOpen(u64* out, u32 device, const u8* format, u64
     return NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutClose(u64 handle) {
+PEHOST_WINAPI inline u32 waveOutClose(uptr handle) {
     using namespace winmm;
     Device* d = device_of(handle);
     if (!d) return INVALHANDLE;
@@ -547,7 +547,7 @@ PEHOST_WINAPI inline u32 waveOutClose(u64 handle) {
     return NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutPrepareHeader(u64 handle, winmm::WaveHeader* h, u32 size) {
+PEHOST_WINAPI inline u32 waveOutPrepareHeader(uptr handle, winmm::WaveHeader* h, u32 size) {
     using namespace winmm;
     if (!device_of(handle)) return INVALHANDLE;
     if (const u32 e = usable(h, size)) return e;
@@ -555,7 +555,7 @@ PEHOST_WINAPI inline u32 waveOutPrepareHeader(u64 handle, winmm::WaveHeader* h, 
     return NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutUnprepareHeader(u64 handle, winmm::WaveHeader* h, u32 size) {
+PEHOST_WINAPI inline u32 waveOutUnprepareHeader(uptr handle, winmm::WaveHeader* h, u32 size) {
     using namespace winmm;
     if (!device_of(handle)) return INVALHANDLE;
     if (const u32 e = usable(h, size)) return e;
@@ -564,7 +564,7 @@ PEHOST_WINAPI inline u32 waveOutUnprepareHeader(u64 handle, winmm::WaveHeader* h
     return NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutWrite(u64 handle, winmm::WaveHeader* h, u32 size) {
+PEHOST_WINAPI inline u32 waveOutWrite(uptr handle, winmm::WaveHeader* h, u32 size) {
     using namespace winmm;
     Device* d = device_of(handle);
     if (!d) return INVALHANDLE;
@@ -582,7 +582,7 @@ PEHOST_WINAPI inline u32 waveOutWrite(u64 handle, winmm::WaveHeader* h, u32 size
     return NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutPause(u64 handle) {
+PEHOST_WINAPI inline u32 waveOutPause(uptr handle) {
     winmm::Device* d = winmm::device_of(handle);
     if (!d) return winmm::INVALHANDLE;
     sync::Guard guard(d->lock);
@@ -590,7 +590,7 @@ PEHOST_WINAPI inline u32 waveOutPause(u64 handle) {
     return winmm::NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutRestart(u64 handle) {
+PEHOST_WINAPI inline u32 waveOutRestart(uptr handle) {
     winmm::Device* d = winmm::device_of(handle);
     if (!d) return winmm::INVALHANDLE;
     {
@@ -601,14 +601,14 @@ PEHOST_WINAPI inline u32 waveOutRestart(u64 handle) {
     return winmm::NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutReset(u64 handle) {
+PEHOST_WINAPI inline u32 waveOutReset(uptr handle) {
     winmm::Device* d = winmm::device_of(handle);
     if (!d) return winmm::INVALHANDLE;
     winmm::reset(*d);
     return winmm::NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutBreakLoop(u64 handle) {
+PEHOST_WINAPI inline u32 waveOutBreakLoop(uptr handle) {
     winmm::Device* d = winmm::device_of(handle);
     if (!d) return winmm::INVALHANDLE;
     sync::Guard guard(d->lock);
@@ -616,7 +616,7 @@ PEHOST_WINAPI inline u32 waveOutBreakLoop(u64 handle) {
     return winmm::NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutGetPosition(u64 handle, winmm::MmTime* time, u32 size) {
+PEHOST_WINAPI inline u32 waveOutGetPosition(uptr handle, winmm::MmTime* time, u32 size) {
     using namespace winmm;
     Device* d = device_of(handle);
     if (!d) return INVALHANDLE;
@@ -628,14 +628,14 @@ PEHOST_WINAPI inline u32 waveOutGetPosition(u64 handle, winmm::MmTime* time, u32
     return NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutGetVolume(u64 device, u32* volume) {
+PEHOST_WINAPI inline u32 waveOutGetVolume(uptr device, u32* volume) {
     if (!winmm::there(device)) return winmm::BADDEVICEID;
     if (!volume) return winmm::INVALPARAM;
     *volume = winmm::g_winmm.volume;
     return winmm::NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutSetVolume(u64 device, u32 volume) {
+PEHOST_WINAPI inline u32 waveOutSetVolume(uptr device, u32 volume) {
     using namespace winmm;
     if (!there(device)) return BADDEVICEID;
     sync::Guard guard(g_winmm.lock);
@@ -648,17 +648,17 @@ PEHOST_WINAPI inline u32 waveOutSetVolume(u64 device, u32 volume) {
     return NOERROR;
 }
 
-PEHOST_WINAPI inline u32 waveOutGetID(u64 handle, u32* id) {
+PEHOST_WINAPI inline u32 waveOutGetID(uptr handle, u32* id) {
     if (!winmm::device_of(handle)) return winmm::INVALHANDLE;
     if (!id) return winmm::INVALPARAM;
     *id = 0;
     return winmm::NOERROR;
 }
 
-PEHOST_WINAPI inline i32 PlaySoundA(const char* sound, u64, u32 flags) { return winmm::play_named(sound, flags); }
+PEHOST_WINAPI inline i32 PlaySoundA(const char* sound, uptr, u32 flags) { return winmm::play_named(sound, flags); }
 PEHOST_WINAPI inline i32 sndPlaySoundA(const char* sound, u32 flags) { return winmm::play_named(sound, flags & 0xFFFF); }
 
-PEHOST_WINAPI inline i32 PlaySoundW(const u16* sound, u64, u32 flags) {
+PEHOST_WINAPI inline i32 PlaySoundW(const u16* sound, uptr, u32 flags) {
     if (!sound || (flags & winmm::SOUND_MEMORY)) return winmm::play_named(reinterpret_cast<const char*>(sound), flags);
     char path[1024];
     u64 n = 0;

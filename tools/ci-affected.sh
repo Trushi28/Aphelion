@@ -45,6 +45,11 @@ for u in $UNITS; do
     fi
     make -s unit-deps UNIT="$u" > "$TMP/deps"
     if [ "$u" = apxpack ] || [ "$u" = elf ]; then find userland -type f >> "$TMP/deps"; fi
+    if [ "$u" = elf ]; then echo tools/elf-samples/linux.cpp >> "$TMP/deps"; fi
+    if [ "$u" = pehost32 ]; then
+        find tools/pe-samples/bin32 -type f >> "$TMP/deps"
+        printf '%s\n' tools/pehost32-sample.sh tools/peinfo.cpp docs/pe32-supported.txt >> "$TMP/deps"
+    fi
     if [ "$u" = macho ] || [ "$u" = machhost ]; then find tools/macho-samples/bin -type f >> "$TMP/deps"; fi
     if [ "$u" = machhost ]; then
         find userland/machhost -type f >> "$TMP/deps"

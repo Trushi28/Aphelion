@@ -10,7 +10,9 @@ namespace lx::exec {
 
 constexpr u64 STACK_BYTES = 8ull << 20;
 constexpr u64 STACK_TOP = mem::HIGHEST - PAGE;
+constexpr u64 NARROW_STACK_TOP = mem::NARROW_HIGHEST - PAGE;
 constexpr u64 PROGRAM_AT = 0x0000555555554000ull;
+constexpr u64 NARROW_PROGRAM_AT = 0x56555000ull;
 constexpr u32 SCRIPT_LINE = 256;
 constexpr u32 SCRIPT_DEPTH = 4;
 constexpr u32 SCRIPT_ARGS = SCRIPT_DEPTH * 2;
@@ -105,10 +107,16 @@ inline i64 place_segment(const Source& from, const elf::Segment& s, u64 bias) {
     return s.prot == (PROT_READ | PROT_WRITE) ? 0 : mem::protect(first, bytes, s.prot);
 }
 
-inline i64 load(const Source& from, u64 preferred, Loaded* out, const char** why) {
+inline i64 load(const Source& from, bool loader, Loaded* out, const char** why) {
     elf::Image image;
     i64 e = inspect(from, &image, why);
     if (e) return e;
+    if (loader && image.narrow != mem::g.narrow) {
+        *why = "its loader is for programs of the other word size";
+        return ENOEXEC;
+    }
+    mem::g.narrow = image.narrow;
+    const u64 preferred = loader ? 0 : image.narrow ? NARROW_PROGRAM_AT : PROGRAM_AT;
     *out = Loaded{};
     if (image.interpreter_bytes) {
         if (!read_exactly(from, image.interpreter_offset, out->interpreter, image.interpreter_bytes) || !elf::interpreter_ok(out->interpreter, image.interpreter_bytes)) {
@@ -154,16 +162,17 @@ inline u32 processor_features() {
     return d;
 }
 
-inline bool put_pointers(Stack& s, const Words& words, u64 text) {
-    const u64 bytes = (static_cast<u64>(words.argc) + words.envc + 2) * sizeof(u64);
+template <typename Word>
+bool put_pointers(Stack& s, const Words& words, u64 text) {
+    const u64 bytes = (static_cast<u64>(words.argc) + words.envc + 2) * sizeof(Word);
     if (!s.room(bytes)) return false;
     s.at -= bytes;
-    u64* to = reinterpret_cast<u64*>(s.at);
+    Word* to = reinterpret_cast<Word*>(s.at);
     const char* from = reinterpret_cast<const char*>(text);
     const u32 count[2] = { words.argc, words.envc };
     for (u32 n : count) {
         for (u32 i = 0; i < n; ++i) {
-            *to++ = reinterpret_cast<u64>(from);
+            *to++ = static_cast<Word>(reinterpret_cast<u64>(from));
             while (*from++) {}
         }
         *to++ = 0;
@@ -171,11 +180,13 @@ inline bool put_pointers(Stack& s, const Words& words, u64 text) {
     return true;
 }
 
-inline bool build_stack(const Loaded& program, u64 loader_base, const char* name, const Words& words, u64* top, u64 highest = STACK_TOP) {
+template <typename Word>
+bool build_stack_of(const Loaded& program, u64 loader_base, const char* name, const Words& words, u64* top, u64 highest) {
+    constexpr bool NARROW = sizeof(Word) == 4;
     if (mem::map(highest - STACK_BYTES, STACK_BYTES, PROT_READ | PROT_WRITE, mem::Where::Exactly, true) < 0) return false;
     Stack s{ highest - STACK_BYTES, highest - 16 };
     u64 named = s.push_text(name);
-    u64 platform = s.push_text("x86_64");
+    u64 platform = s.push_text(NARROW ? "i686" : "x86_64");
     u64 random[2];
     if (!io::random_bytes(random, sizeof(random))) {
         random[0] = os::clock_ns() * 0x9E3779B97F4A7C15ull;
@@ -184,18 +195,27 @@ inline bool build_stack(const Loaded& program, u64 loader_base, const char* name
     u64 seed = s.push(random, sizeof(random));
     u64 text = words.bytes ? s.push(reinterpret_cast<const void*>(words.at), words.bytes) : s.at;
     if (!named || !platform || !seed || !text) return false;
-    const u64 auxiliary[][2] = {
-        { AUX_PHDR, program.headers }, { AUX_PHENT, elf::PHENT_BYTES }, { AUX_PHNUM, program.header_count }, { AUX_PAGESZ, PAGE }, { AUX_BASE, loader_base },
+    const u64 wanted[][2] = {
+        { AUX_PHDR, program.headers }, { AUX_PHENT, NARROW ? elf::NARROW_PHENT_BYTES : elf::PHENT_BYTES }, { AUX_PHNUM, program.header_count }, { AUX_PAGESZ, PAGE }, { AUX_BASE, loader_base },
         { AUX_FLAGS, 0 }, { AUX_ENTRY, program.entry }, { AUX_UID, USER_ID }, { AUX_EUID, USER_ID }, { AUX_GID, USER_ID }, { AUX_EGID, USER_ID },
         { AUX_SECURE, 0 }, { AUX_RANDOM, seed }, { AUX_EXECFN, named }, { AUX_PLATFORM, platform }, { AUX_HWCAP, processor_features() },
-        { AUX_CLKTCK, 100 }, { AUX_MINSIGSTKSZ, sig::frame_bytes() + sig::RED_ZONE }, { 0, 0 },
+        { AUX_CLKTCK, 100 }, { AUX_MINSIGSTKSZ, NARROW ? sig::narrow_frame_bytes() : sig::frame_bytes() + sig::RED_ZONE }, { 0, 0 },
     };
-    const u64 bytes = sizeof(auxiliary) + (static_cast<u64>(words.argc) + words.envc + 3) * sizeof(u64);
+    constexpr u32 PAIRS = sizeof(wanted) / sizeof(wanted[0]);
+    Word auxiliary[PAIRS][2];
+    for (u32 i = 0; i < PAIRS; ++i)
+        for (u32 k = 0; k < 2; ++k) auxiliary[i][k] = static_cast<Word>(wanted[i][k]);
+    const u64 bytes = sizeof(auxiliary) + (static_cast<u64>(words.argc) + words.envc + 3) * sizeof(Word);
     s.at = ((s.at - bytes) & ~15ull) + bytes;
-    const u64 count = words.argc;
-    if (!s.push(auxiliary, sizeof(auxiliary)) || !put_pointers(s, words, text) || !s.push(&count, sizeof(count))) return false;
+    const Word count = words.argc;
+    if (!s.push(auxiliary, sizeof(auxiliary)) || !put_pointers<Word>(s, words, text) || !s.push(&count, sizeof(count))) return false;
     *top = s.at;
     return true;
+}
+
+inline bool build_stack(const Loaded& program, u64 loader_base, const char* name, const Words& words, u64* top, u64 highest = 0) {
+    if (mem::g.narrow) return build_stack_of<u32>(program, loader_base, name, words, top, highest ? highest : NARROW_STACK_TOP);
+    return build_stack_of<u64>(program, loader_base, name, words, top, highest ? highest : STACK_TOP);
 }
 
 struct Plan {
@@ -249,9 +269,9 @@ struct Gatherer {
     }
 
     i64 list(u64 at, u32 skip, u32* count) {
-        for (; at; at += 8) {
+        for (; at; at += mem::word_bytes()) {
             u64 text = 0;
-            if (!mem::get(at, &text)) return EFAULT;
+            if (!mem::get_word(at, &text)) return EFAULT;
             if (text == 0) return 0;
             if (skip) {
                 --skip;
@@ -290,10 +310,10 @@ inline i64 gather(Plan* plan, const Front& front, u64 argv, u64 env) {
     return e ? e : fill.bytes == measure.bytes ? 0 : EFAULT;
 }
 
-inline i64 open_program(const Path& path, u64* handle) {
+inline i64 open_program(const Path& path, u64* handle, bool narrow = mem::g.narrow) {
     fs::Place place;
     Info info;
-    i64 e = fs::look(path, &place, &info);
+    i64 e = fs::look(path, &place, &info, narrow);
     if (e) return e;
     if (info.kind != Kind::Regular) return EACCES;
     {
@@ -303,10 +323,10 @@ inline i64 open_program(const Path& path, u64* handle) {
     return fs::open_native(place, RIGHT_READ | (place.library ? RIGHT_DELEGATE : fs::g_delegate), handle);
 }
 
-inline i64 load_file(u64 handle, u64 preferred, Loaded* out, const char** why) {
+inline i64 load_file(u64 handle, bool loader, Loaded* out, const char** why) {
     Source from{};
     i64 e = source_of(handle, &from, why);
-    return e ? e : load(from, preferred, out, why);
+    return e ? e : load(from, loader, out, why);
 }
 
 inline bool script_parts(char* line, u32 have, const char** program, const char** argument) {
@@ -329,10 +349,10 @@ inline bool script_parts(char* line, u32 have, const char** program, const char*
     return true;
 }
 
-inline i64 open_loader(Process& p, const char* name, u64* handle) {
+inline i64 open_loader(Process& p, const char* name, bool narrow, u64* handle) {
     Path path;
     i64 e = fs::resolve(p, AT_FDCWD, name, &path);
-    return e ? e : open_program(path, handle);
+    return e ? e : open_program(path, handle, narrow);
 }
 
 inline i64 find_program(Process& p, Plan* plan, const char* called, Front* front) {
@@ -350,7 +370,7 @@ inline i64 find_program(Process& p, Plan* plan, const char* called, Front* front
             if (!image.interpreter_bytes) return 0;
             char name[elf::MAX_INTERPRETER];
             if (!read_exactly(from, image.interpreter_offset, name, image.interpreter_bytes) || !elf::interpreter_ok(name, image.interpreter_bytes)) return ENOEXEC;
-            return open_loader(p, name, &plan->loader);
+            return open_loader(p, name, image.narrow, &plan->loader);
         }
         char* line = depth < SCRIPT_DEPTH ? g_script[depth] : nullptr;
         const char* program = nullptr;
@@ -402,14 +422,14 @@ inline i64 begin_program(Process& p, Thread& t, Plan* plan, const char** why) {
     i64 e = source_of(plan->program, &from, why);
     if (e) return e;
     if (made_for_macos(from)) from = { 0, g_macos_loader, g_macos_loader_bytes };
-    e = load(from, PROGRAM_AT, &program, why);
+    e = load(from, false, &program, why);
     if (e) return e;
     if (program.interpreter[0]) {
-        if (!plan->loader && open_loader(p, program.interpreter, &plan->loader) != 0) {
+        if (!plan->loader && open_loader(p, program.interpreter, mem::g.narrow, &plan->loader) != 0) {
             *why = "its loader is not here (put the loader and its libraries next to the program)";
             return ENOENT;
         }
-        e = load_file(plan->loader, 0, &loader, why);
+        e = load_file(plan->loader, true, &loader, why);
         if (e) return e;
         if (loader.interpreter[0]) {
             *why = "its loader asks for another loader";
@@ -435,6 +455,7 @@ inline i64 begin_program(Process& p, Thread& t, Plan* plan, const char** why) {
     t.fs = t.gs = t.clear_tid = t.robust = 0;
     os::set_fs(0);
     os::set_gs(0);
+    if (mem::g.narrow) os::set_narrow(0);
     const char* short_name = fs::g_program.text;
     for (const char* at = short_name; *at; ++at)
         if (*at == '/') short_name = at + 1;
@@ -444,6 +465,7 @@ inline i64 begin_program(Process& p, Thread& t, Plan* plan, const char** why) {
     t.record.rip = loader.entry ? loader.entry : program.entry;
     t.record.rsp = top;
     t.record.rflags = trapabi::FLAGS_FORCED;
+    t.record.code = mem::g.narrow ? userabi::SELECTOR_USER_CODE32 : userabi::SELECTOR_USER_CODE;
     const u16 x87 = 0x37F;
     const u32 sse = 0x1F80;
     __builtin_memset(t.start_floating, 0, sizeof(t.start_floating));

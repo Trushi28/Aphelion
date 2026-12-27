@@ -1,3 +1,4 @@
+#include <cosmos/userabi.hpp>
 #include <cosmos/pe.hpp>
 #include <cosmos/pe_modules.hpp>
 
@@ -31,6 +32,9 @@ u32 g_entry_count = 0;
 u32 g_entry_total = 0;
 char g_supported[MAX_SUPPORTED][TEXT];
 bool g_supported_stub[MAX_SUPPORTED];
+bool g_supported_narrow[MAX_SUPPORTED];
+bool g_narrow = false;
+const char* g_lists[2] = {};
 u32 g_supported_count = 0;
 
 bool equal(const char* a, const char* b) {
@@ -94,6 +98,19 @@ constexpr u32 MAX_DEPTH = 4;
 
 bool provided_by_file(const Entry& e, u32 depth);
 
+u16 wanted() { return g_narrow ? pe::MACHINE_I386 : pe::MACHINE_AMD64; }
+
+u64 new_home() { return g_narrow ? 0x10000000ull : 0x200000000ull; }
+
+pe::Status parse_either(const u8* file, usize size, pe::Image* out) {
+    g_narrow = pe::parse(file, size, out) == pe::Status::Pe32Unsupported;
+    return pe::parse(file, size, out, wanted());
+}
+
+bool fits_where_it_is(const pe::Image& img) {
+    return g_narrow && img.image_base >= 0x10000 && img.image_base + img.size_of_image <= userabi::NARROW_CODE_BASE;
+}
+
 struct Sibling {
     u32 depth;
     bool ok;
@@ -117,7 +134,7 @@ bool sibling_import(void* ctx, const char* dll, const char* name, u16 ordinal, u
     char l[TEXT];
     label(e, l);
     bool listed = false;
-    for (u32 i = 0; i < g_supported_count && !listed; ++i) listed = equal(g_supported[i], l);
+    for (u32 i = 0; i < g_supported_count && !listed; ++i) listed = g_supported_narrow[i] == g_narrow && equal(g_supported[i], l);
     if (!listed && !provided_by_file(e, s->depth + 1)) s->ok = false;
     return true;
 }
@@ -142,13 +159,13 @@ bool provided_by_file(const Entry& e, u32 depth) {
     if (!file) return false;
     pe::Image* img = static_cast<pe::Image*>(malloc(sizeof(pe::Image)));
     bool found = false;
-    if (pe::parse(file, size, img) == pe::Status::Ok && img->is_dll && img->directory_count > pe::DIR_EXPORT) {
+    if (pe::parse(file, size, img, wanted()) == pe::Status::Ok && img->is_dll && img->directory_count > pe::DIR_EXPORT) {
         u8* mapped = static_cast<u8*>(malloc(img->size_of_image));
         if (pe::map(*img, file, size, mapped, img->size_of_image) == pe::Status::Ok) {
             pe::ExportRef ref;
             pe::ExportResult r = pe::find_export(mapped, img->size_of_image, img->directories[pe::DIR_EXPORT], e.by_ordinal ? nullptr : e.name, e.ordinal, &ref);
             found = r == pe::ExportResult::Found;
-            if (found && pe::relocate(*img, mapped, 0x200000000ull, nullptr) == pe::Status::Ok) {
+            if (found && pe::relocate(*img, mapped, new_home(), nullptr) == pe::Status::Ok) {
                 Sibling sib{ depth, true };
                 pe::ImportReport report{};
                 found = pe::bind_imports(*img, mapped, sibling_import, &sib, &report) == pe::Status::Ok && sib.ok;
@@ -165,7 +182,7 @@ bool is_supported(const Entry& e) {
     char l[TEXT];
     label(e, l);
     for (u32 i = 0; i < g_supported_count; ++i) {
-        if (equal(g_supported[i], l)) return true;
+        if (g_supported_narrow[i] == g_narrow && equal(g_supported[i], l)) return true;
     }
     return provided_by_file(e, 0);
 }
@@ -174,7 +191,7 @@ bool is_stub(const Entry& e) {
     char l[TEXT];
     label(e, l);
     for (u32 i = 0; i < g_supported_count; ++i) {
-        if (equal(g_supported[i], l)) return g_supported_stub[i];
+        if (g_supported_narrow[i] == g_narrow && equal(g_supported[i], l)) return g_supported_stub[i];
     }
     return false;
 }
@@ -219,7 +236,7 @@ const char* subsystem_text(u16 s) {
     }
 }
 
-bool load_supported(const char* path) {
+bool load_list(const char* path, bool narrow) {
     usize size = 0;
     u8* text = slurp(path, &size);
     if (!text) return false;
@@ -241,6 +258,7 @@ bool load_supported(const char* path) {
                 if (stub) k -= 5;
                 g_supported[g_supported_count][k] = 0;
                 g_supported_stub[g_supported_count] = stub;
+                g_supported_narrow[g_supported_count] = narrow;
                 ++g_supported_count;
             }
             n = 0;
@@ -251,6 +269,17 @@ bool load_supported(const char* path) {
     free(text);
     return true;
 }
+
+bool load_supported() {
+    for (u32 i = 0; i < 2; ++i) {
+        if (!g_lists[i] || load_list(g_lists[i], i == 1)) continue;
+        dprintf(2, "peinfo: cannot read %s\n", g_lists[i]);
+        return false;
+    }
+    return true;
+}
+
+const char* no_list() { return g_narrow ? "a 32-bit program, which needs a list given with --supported32" : "a 64-bit program, which needs a list given with --supported"; }
 
 pe::Image g_image;
 pe::Run g_runs[pe::MAX_RUNS];
@@ -287,7 +316,7 @@ const char* collect_file(const char* path, bool* movable) {
     usize size = 0;
     u8* file = slurp(path, &size);
     if (!file) return "cannot be read";
-    pe::Status st = pe::parse(file, size, &g_image);
+    pe::Status st = parse_either(file, size, &g_image);
     if (st != pe::Status::Ok) {
         free(file);
         return pe::status_name(st);
@@ -299,7 +328,7 @@ const char* collect_file(const char* path, bool* movable) {
         why = pe::status_name(ms);
     } else {
         u32 applied = 0;
-        *movable = pe::relocate(g_image, image, 0x200000000ull, &applied) == pe::Status::Ok;
+        *movable = pe::relocate(g_image, image, new_home(), &applied) == pe::Status::Ok || fits_where_it_is(g_image);
         pe::ImportReport report{};
         pe::Status bs = pe::bind_imports(g_image, image, collect, nullptr, &report);
         if (bs != pe::Status::Ok) why = pe::status_name(bs);
@@ -335,15 +364,13 @@ bool gap_before(const Gap& a, const Gap& b) {
     }
 }
 
-int coverage(int count, char** files, const char* supported_path) {
-    if (!supported_path || !load_supported(supported_path)) {
-        dprintf(2, "peinfo: --coverage needs --supported list.txt that can be read\n");
-        return 2;
-    }
+int coverage(int count, char** files) {
+    if (!load_supported()) return 2;
     u32 runnable = 0, blocked = 0, refused = 0;
     for (int i = 0; i < count; ++i) {
         bool movable = false;
         const char* why = collect_file(files[i], &movable);
+        if (!why && !g_lists[g_narrow]) why = no_list();
         if (why) {
             ++refused;
             printf("%-40s REFUSED: %s\n", files[i], why);
@@ -394,7 +421,6 @@ int coverage(int count, char** files, const char* supported_path) {
 
 int main(int argc, char** argv) {
     const char* path = nullptr;
-    const char* supported_path = nullptr;
     bool verbose = false;
     bool bad = false;
     bool coverage_mode = false;
@@ -402,21 +428,22 @@ int main(int argc, char** argv) {
     int many_count = 0;
     for (int i = 1; i < argc; ++i) {
         if (equal(argv[i], "-v")) verbose = true;
-        else if (equal(argv[i], "--supported") && i + 1 < argc) supported_path = argv[++i];
+        else if (equal(argv[i], "--supported") && i + 1 < argc) g_lists[0] = argv[++i];
+        else if (equal(argv[i], "--supported32") && i + 1 < argc) g_lists[1] = argv[++i];
         else if (equal(argv[i], "--coverage")) coverage_mode = true;
         else if (!path) path = argv[i];
         else bad = true;
-        if (argv[i][0] != '-' && argv[i] != supported_path && many_count < 256) many[many_count++] = argv[i];
+        if (argv[i][0] != '-' && argv[i] != g_lists[0] && argv[i] != g_lists[1] && many_count < 256) many[many_count++] = argv[i];
     }
     if (coverage_mode) {
-        if (many_count == 0) {
-            dprintf(2, "usage: peinfo --coverage --supported list.txt program.exe...\n");
+        if (many_count == 0 || (!g_lists[0] && !g_lists[1])) {
+            dprintf(2, "usage: peinfo --coverage [--supported list.txt] [--supported32 list.txt] program.exe...\n");
             return 2;
         }
-        return coverage(many_count, many, supported_path);
+        return coverage(many_count, many);
     }
     if (!path || bad) {
-        dprintf(2, "usage: peinfo [-v] [--supported list.txt] program.exe\n       peinfo --coverage --supported list.txt program.exe...\n");
+        dprintf(2, "usage: peinfo [-v] [--supported list.txt] [--supported32 list.txt] program.exe\n       peinfo --coverage [--supported list.txt] [--supported32 list.txt] program.exe...\n");
         return 2;
     }
     set_directory(path);
@@ -427,7 +454,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    pe::Status st = pe::parse(file, size, &g_image);
+    pe::Status st = parse_either(file, size, &g_image);
     const pe::Image& img = g_image;
     printf("file            %s (%llu bytes)\n", path, static_cast<unsigned long long>(size));
     if (st != pe::Status::Ok) {
@@ -435,7 +462,7 @@ int main(int argc, char** argv) {
         free(file);
         return 1;
     }
-    printf("kind            %s, %s\n", img.is_dll ? "DLL" : "program", subsystem_text(img.subsystem));
+    printf("kind            %s-bit %s, %s\n", g_narrow ? "32" : "64", img.is_dll ? "DLL" : "program", subsystem_text(img.subsystem));
     printf("image base      0x%llx\n", static_cast<unsigned long long>(img.image_base));
     printf("entry           rva 0x%x\n", img.entry_rva);
     printf("image size      0x%x (headers 0x%x, section align 0x%x, file align 0x%x)\n", img.size_of_image, img.size_of_headers, img.section_alignment, img.file_alignment);
@@ -458,11 +485,12 @@ int main(int argc, char** argv) {
         free(file);
         return 1;
     }
-    const u64 test_base = 0x200000000ull;
+    const u64 test_base = new_home();
     u32 applied = 0;
     pe::Status rs = pe::relocate(img, image, test_base, &applied);
     bool relocatable = rs == pe::Status::Ok;
     if (relocatable) printf("relocated       %u entries applied at 0x%llx%s\n", applied, static_cast<unsigned long long>(test_base), img.has_relocations ? "" : " (position independent, nothing to patch)");
+    else if (fits_where_it_is(img)) printf("relocated       not possible, and not needed: its own place is free\n");
     else printf("relocated       REFUSED: %s (Aphelion cannot map this image at its preferred base)\n", pe::status_name(rs));
 
     pe::Tls tls{};
@@ -480,13 +508,13 @@ int main(int argc, char** argv) {
         free(file);
         return 1;
     }
-    if (supported_path && !load_supported(supported_path)) {
-        dprintf(2, "peinfo: cannot read %s\n", supported_path);
+    if (!load_supported()) {
         free(image);
         free(file);
         return 2;
     }
 
+    const char* supported_path = g_lists[g_narrow];
     printf("\nimports         %u unique from %u librar%s\n", g_entry_total, report.libraries, report.libraries == 1 ? "y" : "ies");
     if (g_entry_total > g_entry_count) printf("                (only the first %u are listed)\n", g_entry_count);
     u32 missing = 0;
@@ -515,11 +543,12 @@ int main(int argc, char** argv) {
             else printf("    %s%s\n", mark, g_entries[j].name);
         }
     }
+    const bool placed = relocatable || fits_where_it_is(img);
     printf("\nverdict         ");
-    if (!relocatable) printf("parses, but cannot run: it is fixed at a preferred base outside the user window\n");
+    if (!placed) printf("parses, but cannot run: it is fixed at a preferred base outside the user window\n");
     else if (supported_path) printf("loader accepts the image; %u import(s) not provided by the executor\n", missing);
     else printf("loader accepts the image\n");
     free(image);
     free(file);
-    return relocatable && missing == 0 ? 0 : 1;
+    return placed && missing == 0 ? 0 : 1;
 }

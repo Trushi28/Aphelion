@@ -8,6 +8,7 @@
 extern "C" void __asan_unpoison_memory_region(const volatile void* at, usize bytes);
 #endif
 
+#ifndef __i386__
 asm(R"(
 .text
 .macro PEHOST_STORE base, off
@@ -228,6 +229,7 @@ extern "C" const u8 pehost_fault_return[];
 extern "C" const u8 pehost_invoke_return[];
 extern "C" const u8 pehost_consolidate_return[];
 extern "C" const u8 pehost_cleanup_return[];
+#endif
 
 namespace pehost::seh {
 
@@ -279,6 +281,14 @@ constexpr u32 PARAMETERS = 15;
 constexpr u64 HANDLER_ROOM = 0x5000;
 constexpr u64 RED_ZONE = 128;
 
+#ifdef __i386__
+}
+
+#include "seh32.hpp"
+
+namespace pehost::seh {
+#else
+
 constexpr u32 RAX = 0;
 constexpr u32 RSP = 4;
 
@@ -305,10 +315,10 @@ struct Record {
     u32 code;
     u32 flags;
     Record* next;
-    u64 address;
+    uptr address;
     u32 count;
     u32 padding;
-    u64 information[PARAMETERS];
+    uptr information[PARAMETERS];
 };
 
 static_assert(sizeof(Record) == 152);
@@ -368,19 +378,20 @@ using Filter = i32(PEHOST_WINAPI*)(Pointers*);
 
 extern "C" {
 PEHOST_WINAPI void RtlCaptureContextEntry(pehost::seh::Context*);
-PEHOST_WINAPI void RaiseExceptionEntry(u32, u32, u32, const u64*);
-PEHOST_WINAPI void RtlUnwindExEntry(u64, u64, pehost::seh::Record*, u64, pehost::seh::Context*, void*);
-PEHOST_WINAPI void _CxxThrowExceptionEntry(u64, u64);
-PEHOST_WINAPI void RtlUnwindEntry(u64, u64, pehost::seh::Record*, u64);
+PEHOST_WINAPI void RaiseExceptionEntry(u32, u32, u32, const uptr*);
+PEHOST_WINAPI void RtlUnwindExEntry(uptr, uptr, pehost::seh::Record*, uptr, pehost::seh::Context*, void*);
+PEHOST_WINAPI void _CxxThrowExceptionEntry(uptr, uptr);
+PEHOST_WINAPI void RtlUnwindEntry(uptr, uptr, pehost::seh::Record*, uptr);
 PEHOST_WINAPI u16 RtlCaptureStackBackTraceEntry(u32, u32, void**, u32*);
-PEHOST_WINAPI i32 SetJumpEntry(pehost::seh::JumpBuffer*, u64);
-PEHOST_WINAPI u32 pehost_invoke_handler(pehost::seh::Record*, u64, pehost::seh::Context*, pehost::seh::Dispatch*, void*);
-PEHOST_WINAPI u64 pehost_consolidate(u64, pehost::seh::Record*, pehost::seh::Context*);
-PEHOST_WINAPI u64 pehost_call_cleanup(u64, u64, u64, u64);
+PEHOST_WINAPI i32 SetJumpEntry(pehost::seh::JumpBuffer*, uptr);
+PEHOST_WINAPI u32 pehost_invoke_handler(pehost::seh::Record*, uptr, pehost::seh::Context*, pehost::seh::Dispatch*, void*);
+PEHOST_WINAPI uptr pehost_consolidate(uptr, pehost::seh::Record*, pehost::seh::Context*);
+PEHOST_WINAPI uptr pehost_call_cleanup(uptr, uptr, uptr, uptr);
 [[noreturn]] void pehost_restore(const pehost::seh::Context*);
 }
 
 namespace pehost::seh {
+#endif
 
 struct Image {
     u64 base;
@@ -414,6 +425,13 @@ inline T image_read(const Image& image, u64 rva) {
     return in_image(image, rva, sizeof(T)) ? dwarf::peek<T>(image.base + rva) : T{};
 }
 
+#ifdef __i386__
+}
+
+#include "chain32.hpp"
+
+namespace pehost::seh {
+#else
 inline const Function* function_at(const Image& image, u64 pc) {
     u64 pe_at = image_read<u32>(image, 0x3C);
     if (image_read<u32>(image, pe_at) != 0x4550 || image_read<u16>(image, pe_at + 24) != 0x20B) return nullptr;
@@ -728,7 +746,7 @@ struct Labels {
     static bool at(u64 rip, const u8* label) { return rip == reinterpret_cast<u64>(label); }
 };
 
-PEHOST_WINAPI inline u64 catch_entry(Record* rec) { return catch_block(rec); }
+PEHOST_WINAPI inline uptr catch_entry(Record* rec) { return catch_block(rec); }
 
 inline Place settle(Walk& w, const dwarf::Memory& stack, bool unwinding, const Record* rec, Image* image) {
     for (;;) {
@@ -787,6 +805,8 @@ inline Place settle(Walk& w, const dwarf::Memory& stack, bool unwinding, const R
     }
 }
 
+#endif
+
 inline void drop(sync::Lock& l, u32 floor) {
     if (l.depth <= floor) return;
     if (sync::g_sync.multi && l.owner != sync::self_key()) return;
@@ -803,6 +823,7 @@ inline void drop_locks() {
     for (u32 i = 0; i < sync::STREAM_LOCKS; ++i) drop(sync::g_sync.streams[i], 0);
 }
 
+#ifndef __i386__
 [[noreturn]] inline void resume(Context& c) {
     c.eflags = static_cast<u32>(trapabi::clean_flags(c.eflags));
     c.mxcsr &= 0xFFFF;
@@ -844,6 +865,8 @@ inline void drop_locks() {
     if (rec && rec->code == STATUS_CONSOLIDATE && rec->count >= 1) c.rip = pehost_consolidate(rec->information[0], rec, &c);
     resume(c);
 }
+
+#endif
 
 constexpr u32 MAX_VECTORED = 32;
 
@@ -930,6 +953,7 @@ inline bool ask_unhandled(Record* rec, Context* c) {
     detail::stop("a program continued after an exception that cannot be continued", code);
 }
 
+#ifndef __i386__
 inline bool dispatch(Record* rec, Context* original, bool interrupted) {
     if (rec->code == CODE_CXX) ++thread_state().processing;
     dwarf::Memory stack = stack_of_thread();
@@ -1062,14 +1086,17 @@ inline void dispatch_or_stop(Record* rec, Context* c) {
     restore(w.context, rec);
 }
 
-inline bool operand_is_zero(const Context& c) {
+#endif
+
+template <class C>
+inline bool operand_is_zero(const C& c) {
     u64 at = c.rip;
     u8 rex = 0;
     bool narrow = false;
     for (u32 i = 0; i < 4; ++i, ++at) {
         u8 b = dwarf::peek<u8>(at);
         if (b == 0x66) narrow = true;
-        else if ((b & 0xF0) == 0x40) rex = b;
+        else if (WIDE && (b & 0xF0) == 0x40) rex = b;
         else if (b != 0xF2 && b != 0xF3 && b != 0x3E) break;
     }
     u8 op = dwarf::peek<u8>(at);
@@ -1096,12 +1123,13 @@ inline bool operand_is_zero(const Context& c) {
             address += c.general[base];
         }
     } else if ((modrm & 7) == 5 && modrm >> 6 == 0) {
-        address = next + 4 + static_cast<u64>(static_cast<i64>(dwarf::peek<i32>(next)));
+        address = (WIDE ? next + 4 : 0) + static_cast<u64>(static_cast<i64>(dwarf::peek<i32>(next)));
     } else {
         address = c.general[rm];
     }
     if (modrm >> 6 == 1) address += static_cast<u64>(static_cast<i64>(dwarf::peek<i8>(next)));
     if (modrm >> 6 == 2) address += static_cast<u64>(static_cast<i64>(dwarf::peek<i32>(next)));
+    if (!WIDE) address &= 0xFFFFFFFFull;
     for (u32 i = 0; i < bytes; ++i) {
         if (dwarf::peek<u8>(address + i) != 0) return false;
     }
@@ -1110,7 +1138,7 @@ inline bool operand_is_zero(const Context& c) {
 
 inline bool privileged(u64 at) {
     u8 op = dwarf::peek<u8>(at);
-    for (u32 i = 0; i < 4 && ((op & 0xF0) == 0x40 || op == 0x66 || op == 0xF2 || op == 0xF3); ++i) op = dwarf::peek<u8>(++at);
+    for (u32 i = 0; i < 4 && ((WIDE && (op & 0xF0) == 0x40) || op == 0x66 || op == 0xF2 || op == 0xF3); ++i) op = dwarf::peek<u8>(++at);
     if (op == 0xF4 || op == 0xFA || op == 0xFB || (op >= 0xE4 && op <= 0xE7) || (op >= 0xEC && op <= 0xEF) || (op >= 0x6C && op <= 0x6F)) return true;
     if (op != 0x0F) return false;
     u8 second = dwarf::peek<u8>(at + 1);
@@ -1131,7 +1159,8 @@ constexpr u64 VECTOR_GUARD = 0x200;
 constexpr u64 INTERRUPT_BREAKPOINT = 0x1A;
 constexpr u64 INTERRUPT_FASTFAIL = 0x14A;
 
-inline void describe_fault(const trapabi::Record& t, const Context& c, Record* out) {
+template <class C>
+inline void describe_fault(const trapabi::Record& t, const C& c, Record* out) {
     *out = Record{};
     out->address = c.rip;
     auto access = [&](u64 kind, u64 where) {
@@ -1177,13 +1206,14 @@ inline void describe_fault(const trapabi::Record& t, const Context& c, Record* o
     }
 }
 
-constexpr u64 FAULT_FRAME = 0x40 + sizeof(Context) + sizeof(Record) + 8;
-
 inline bool settle_memory(trapabi::Record& t, const Teb* teb) {
     memory::Fault f = memory::fault(t, teb ? teb->host_slot : 0);
     if (f == memory::Fault::Guard) t.vector = VECTOR_GUARD;
     return f == memory::Fault::Resume;
 }
+
+#ifndef __i386__
+constexpr u64 FAULT_FRAME = 0x40 + sizeof(Context) + sizeof(Record) + 8;
 
 inline bool prepare_fault(const trapabi::Record& t, const u8* floating, const Teb* teb, u64* new_rsp, const char** why, u32* code) {
     u64 top = (t.rsp - RED_ZONE) & ~15ull;
@@ -1225,7 +1255,7 @@ inline bool prepare_fault(const trapabi::Record& t, const u8* floating, const Te
 
 extern "C" {
 
-PEHOST_WINAPI void pehost_throw(pehost::seh::Context* c, u64 object, u64 info);
+PEHOST_WINAPI void pehost_throw(pehost::seh::Context* c, uptr object, uptr info);
 
 PEHOST_WINAPI __attribute__((used)) inline void pehost_raise(pehost::seh::Context* c, u32 code, u32 flags, u32 count, const u64* information) {
     using namespace pehost::seh;
@@ -1287,6 +1317,11 @@ PEHOST_WINAPI __attribute__((used)) inline u16 pehost_backtrace(pehost::seh::Con
 }
 
 }
+#else
+}
+
+#include "dispatch32.hpp"
+#endif
 
 namespace pehost::seh {
 
@@ -1299,6 +1334,7 @@ inline void reset() {
 
 namespace pehost::win32 {
 
+#ifndef __i386__
 PEHOST_WINAPI inline void RtlRestoreContext(seh::Context* c, seh::Record* rec) {
     seh::Context copy = *c;
     seh::restore(copy, rec);
@@ -1321,6 +1357,8 @@ PEHOST_WINAPI inline void* RtlVirtualUnwind(u32 want, u64 base, u64 pc, const se
     if (frame) *frame = u.frame;
     return u.handler;
 }
+
+#endif
 
 PEHOST_WINAPI inline i32 UnhandledExceptionFilter(seh::Pointers* p) {
     void* filter = g_world.unhandled_filter;
@@ -1353,12 +1391,12 @@ inline u32 remove_vectored(u64 token, bool resumes) {
     return 0;
 }
 
-PEHOST_WINAPI inline u64 AddVectoredExceptionHandler(u32 first, void* handler) { return add_vectored(first, handler, false); }
+PEHOST_WINAPI inline uptr AddVectoredExceptionHandler(u32 first, void* handler) { return add_vectored(first, handler, false); }
 
-PEHOST_WINAPI inline u32 RemoveVectoredExceptionHandler(u64 token) { return remove_vectored(token, false); }
+PEHOST_WINAPI inline u32 RemoveVectoredExceptionHandler(uptr token) { return remove_vectored(token, false); }
 
-PEHOST_WINAPI inline u64 AddVectoredContinueHandler(u32 first, void* handler) { return add_vectored(first, handler, true); }
+PEHOST_WINAPI inline uptr AddVectoredContinueHandler(u32 first, void* handler) { return add_vectored(first, handler, true); }
 
-PEHOST_WINAPI inline u32 RemoveVectoredContinueHandler(u64 token) { return remove_vectored(token, true); }
+PEHOST_WINAPI inline u32 RemoveVectoredContinueHandler(uptr token) { return remove_vectored(token, true); }
 
 }

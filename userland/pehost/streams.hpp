@@ -53,7 +53,8 @@ struct File {
     char* tmpfname;
 };
 
-static_assert(sizeof(File) == 48 && __builtin_offsetof(File, base) == 16 && __builtin_offsetof(File, flag) == 24);
+static_assert(sizeof(void*) == 4 || (sizeof(File) == 48 && __builtin_offsetof(File, base) == 16 && __builtin_offsetof(File, flag) == 24));
+static_assert(sizeof(void*) == 8 || (sizeof(File) == 32 && __builtin_offsetof(File, base) == 8 && __builtin_offsetof(File, flag) == 12));
 
 enum class Activity : u8 { Idle, Reading, Writing };
 
@@ -619,7 +620,7 @@ inline void reset_streams() {
     for (u32 i = 0; i < STANDARD_STREAMS; ++i) g_iob[i].file = static_cast<i32>(i);
 }
 
-PEHOST_WINAPI inline File* _fsopen(const char* name, const char* mode, i32 share) {
+PEHOST_CDECL inline File* _fsopen(const char* name, const char* mode, i32 share) {
     if (!name) {
         errno_ref() = ERR_INVAL;
         return nullptr;
@@ -627,7 +628,7 @@ PEHOST_WINAPI inline File* _fsopen(const char* name, const char* mode, i32 share
     return detail::open_stream(mode, share, [&](const detail::Mode& m) { return win32::CreateFileA(name, m.access, 3, nullptr, m.disposition, m.flags, 0); });
 }
 
-PEHOST_WINAPI inline File* _wfsopen(const u16* name, const u16* mode, i32 share) {
+PEHOST_CDECL inline File* _wfsopen(const u16* name, const u16* mode, i32 share) {
     char narrow[32];
     u32 n = 0;
     if (name && mode) {
@@ -644,11 +645,11 @@ PEHOST_WINAPI inline File* _wfsopen(const u16* name, const u16* mode, i32 share)
     return detail::open_stream(narrow, share, [&](const detail::Mode& m) { return win32::CreateFileW(name, m.access, 3, nullptr, m.disposition, m.flags, 0); });
 }
 
-PEHOST_WINAPI inline File* fopen(const char* name, const char* mode) { return _fsopen(name, mode, 0x40); }
+PEHOST_CDECL inline File* fopen(const char* name, const char* mode) { return _fsopen(name, mode, 0x40); }
 
-PEHOST_WINAPI inline File* _wfopen(const u16* name, const u16* mode) { return _wfsopen(name, mode, 0x40); }
+PEHOST_CDECL inline File* _wfopen(const u16* name, const u16* mode) { return _wfsopen(name, mode, 0x40); }
 
-PEHOST_WINAPI inline i32 fopen_s(File** out, const char* name, const char* mode) {
+PEHOST_CDECL inline i32 fopen_s(File** out, const char* name, const char* mode) {
     if (!out) {
         errno_ref() = ERR_INVAL;
         return ERR_INVAL;
@@ -657,7 +658,7 @@ PEHOST_WINAPI inline i32 fopen_s(File** out, const char* name, const char* mode)
     return *out ? 0 : errno_ref();
 }
 
-PEHOST_WINAPI inline i32 fclose(File* fp) {
+PEHOST_CDECL inline i32 fclose(File* fp) {
     detail::Held h(fp);
     if (!h) return EOF_VALUE;
     if (h.index < static_cast<i32>(STANDARD_STREAMS)) return 0;
@@ -669,14 +670,14 @@ PEHOST_WINAPI inline i32 fclose(File* fp) {
     return ok ? 0 : EOF_VALUE;
 }
 
-PEHOST_WINAPI inline i32 fflush(File* fp) {
+PEHOST_CDECL inline i32 fflush(File* fp) {
     if (!fp) return detail::flush_all();
     detail::Held h(fp);
     if (!h) return EOF_VALUE;
     return h.flush() ? 0 : EOF_VALUE;
 }
 
-PEHOST_WINAPI inline u64 fread(void* to, u64 size, u64 count, File* fp) {
+PEHOST_CDECL inline uptr fread(void* to, uptr size, uptr count, File* fp) {
     if (size == 0 || count == 0) return 0;
     if (!to || count > ~0ull / size) {
         errno_ref() = ERR_INVAL;
@@ -686,7 +687,7 @@ PEHOST_WINAPI inline u64 fread(void* to, u64 size, u64 count, File* fp) {
     return h ? h.get_many(static_cast<char*>(to), size * count) / size : 0;
 }
 
-PEHOST_WINAPI inline u64 fwrite(const void* data, u64 size, u64 count, File* fp) {
+PEHOST_CDECL inline uptr fwrite(const void* data, uptr size, uptr count, File* fp) {
     detail::Held h(fp);
     if (!h || size == 0 || count == 0) return 0;
     if (h.index == 0) {
@@ -700,14 +701,14 @@ PEHOST_WINAPI inline u64 fwrite(const void* data, u64 size, u64 count, File* fp)
     return h.put_many(static_cast<const char*>(data), size * count) ? count : 0;
 }
 
-PEHOST_WINAPI inline i32 fgetc(File* fp) {
+PEHOST_CDECL inline i32 fgetc(File* fp) {
     detail::Held h(fp);
     return h ? h.get() : EOF_VALUE;
 }
 
-PEHOST_WINAPI inline i32 getchar() { return fgetc(&g_iob[0]); }
+PEHOST_CDECL inline i32 getchar() { return fgetc(&g_iob[0]); }
 
-PEHOST_WINAPI inline char* fgets(char* to, i32 size, File* fp) {
+PEHOST_CDECL inline char* fgets(char* to, i32 size, File* fp) {
     if (!to || size <= 0) {
         errno_ref() = ERR_INVAL;
         return nullptr;
@@ -728,25 +729,25 @@ PEHOST_WINAPI inline char* fgets(char* to, i32 size, File* fp) {
     return to;
 }
 
-PEHOST_WINAPI inline i32 ungetc(i32 c, File* fp) {
+PEHOST_CDECL inline i32 ungetc(i32 c, File* fp) {
     if (c == EOF_VALUE) return EOF_VALUE;
     detail::Held h(fp);
     return h && h.unget(static_cast<char>(c)) ? static_cast<u8>(c) : EOF_VALUE;
 }
 
-PEHOST_WINAPI inline i32 fputc(i32 c, File* fp) {
+PEHOST_CDECL inline i32 fputc(i32 c, File* fp) {
     detail::Held h(fp);
     if (!h) return EOF_VALUE;
     char ch = static_cast<char>(c);
     return h.put_many(&ch, 1) ? static_cast<u8>(ch) : EOF_VALUE;
 }
 
-PEHOST_WINAPI inline i32 fputs(const char* s, File* fp) {
+PEHOST_CDECL inline i32 fputs(const char* s, File* fp) {
     detail::Held h(fp);
     return h && h.put_many(s, detail::length_of(s)) ? 0 : EOF_VALUE;
 }
 
-PEHOST_WINAPI inline u16 fgetwc(File* fp) {
+PEHOST_CDECL inline u16 fgetwc(File* fp) {
     detail::Held h(fp);
     if (!h) return WIDE_EOF;
     i32 low = h.get();
@@ -756,7 +757,7 @@ PEHOST_WINAPI inline u16 fgetwc(File* fp) {
     return high == EOF_VALUE ? WIDE_EOF : static_cast<u16>(low | high << 8);
 }
 
-PEHOST_WINAPI inline u16 ungetwc(u16 c, File* fp) {
+PEHOST_CDECL inline u16 ungetwc(u16 c, File* fp) {
     if (c == WIDE_EOF) return WIDE_EOF;
     detail::Held h(fp);
     if (!h) return WIDE_EOF;
@@ -777,7 +778,7 @@ PEHOST_WINAPI inline u16 ungetwc(u16 c, File* fp) {
     return h.unget(static_cast<char>(c >> 8)) && h.unget(static_cast<char>(c)) ? c : WIDE_EOF;
 }
 
-PEHOST_WINAPI inline u16 fputwc(u16 c, File* fp) {
+PEHOST_CDECL inline u16 fputwc(u16 c, File* fp) {
     detail::Held h(fp);
     if (!h) return WIDE_EOF;
     char both[2] = { static_cast<char>(c), static_cast<char>(c >> 8) };
@@ -790,26 +791,26 @@ PEHOST_WINAPI inline u16 fputwc(u16 c, File* fp) {
     return h.put_many(both, 1) ? c : WIDE_EOF;
 }
 
-PEHOST_WINAPI inline i32 _fseeki64(File* fp, i64 offset, i32 whence) {
+PEHOST_CDECL inline i32 _fseeki64(File* fp, i64 offset, i32 whence) {
     detail::Held h(fp);
     return h && h.seek(offset, whence) ? 0 : -1;
 }
 
-PEHOST_WINAPI inline i32 fseek(File* fp, i32 offset, i32 whence) { return _fseeki64(fp, offset, whence); }
+PEHOST_CDECL inline i32 fseek(File* fp, i32 offset, i32 whence) { return _fseeki64(fp, offset, whence); }
 
-PEHOST_WINAPI inline i64 _ftelli64(File* fp) {
+PEHOST_CDECL inline i64 _ftelli64(File* fp) {
     detail::Held h(fp);
     return h ? h.tell() : -1;
 }
 
-PEHOST_WINAPI inline i32 ftell(File* fp) {
+PEHOST_CDECL inline i32 ftell(File* fp) {
     i64 at = _ftelli64(fp);
     if (at <= 0x7FFFFFFF) return static_cast<i32>(at);
     errno_ref() = ERR_INVAL;
     return -1;
 }
 
-PEHOST_WINAPI inline i32 fgetpos(File* fp, i64* position) {
+PEHOST_CDECL inline i32 fgetpos(File* fp, i64* position) {
     if (!position) {
         errno_ref() = ERR_INVAL;
         return -1;
@@ -818,7 +819,7 @@ PEHOST_WINAPI inline i32 fgetpos(File* fp, i64* position) {
     return *position < 0 ? -1 : 0;
 }
 
-PEHOST_WINAPI inline i32 fsetpos(File* fp, const i64* position) {
+PEHOST_CDECL inline i32 fsetpos(File* fp, const i64* position) {
     if (!position) {
         errno_ref() = ERR_INVAL;
         return -1;
@@ -826,20 +827,20 @@ PEHOST_WINAPI inline i32 fsetpos(File* fp, const i64* position) {
     return _fseeki64(fp, *position, 0);
 }
 
-PEHOST_WINAPI inline void rewind(File* fp) {
+PEHOST_CDECL inline void rewind(File* fp) {
     detail::Held h(fp);
     if (!h) return;
     h.seek(0, 0);
     fp->flag &= ~(FILE_AT_END | FILE_ERROR);
 }
 
-PEHOST_WINAPI inline i32 feof(File* fp) { return fp->flag & FILE_AT_END; }
+PEHOST_CDECL inline i32 feof(File* fp) { return fp->flag & FILE_AT_END; }
 
-PEHOST_WINAPI inline i32 ferror(File* fp) { return fp->flag & FILE_ERROR; }
+PEHOST_CDECL inline i32 ferror(File* fp) { return fp->flag & FILE_ERROR; }
 
-PEHOST_WINAPI inline void clearerr(File* fp) { fp->flag &= ~(FILE_AT_END | FILE_ERROR); }
+PEHOST_CDECL inline void clearerr(File* fp) { fp->flag &= ~(FILE_AT_END | FILE_ERROR); }
 
-PEHOST_WINAPI inline i32 setvbuf(File* fp, char* buffer, i32 mode, u64 size) {
+PEHOST_CDECL inline i32 setvbuf(File* fp, char* buffer, i32 mode, uptr size) {
     detail::Held h(fp);
     if (!h) return -1;
     bool buffered = (mode == IO_FULL_BUFFER || mode == IO_LINE_BUFFER) && size >= 2 && size <= 0x7FFFFFFF;
@@ -871,17 +872,17 @@ PEHOST_WINAPI inline i32 setvbuf(File* fp, char* buffer, i32 mode, u64 size) {
     return 0;
 }
 
-PEHOST_WINAPI inline void _lock_file(File* fp) {
+PEHOST_CDECL inline void _lock_file(File* fp) {
     i32 i = detail::index_of(fp);
     if (i >= 0) sync::acquire(sync::g_sync.streams[i]);
 }
 
-PEHOST_WINAPI inline void _unlock_file(File* fp) {
+PEHOST_CDECL inline void _unlock_file(File* fp) {
     i32 i = detail::index_of(fp);
     if (i >= 0) sync::release(sync::g_sync.streams[i]);
 }
 
-PEHOST_WINAPI inline i32 _get_stream_buffer_pointers(File* fp, char*** base, char*** pointer, i32** count) {
+PEHOST_CDECL inline i32 _get_stream_buffer_pointers(File* fp, char*** base, char*** pointer, i32** count) {
     if (!fp) {
         errno_ref() = ERR_INVAL;
         return ERR_INVAL;

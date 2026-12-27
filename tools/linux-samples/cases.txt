@@ -3,6 +3,13 @@ suite-dynamic
 suite-pie
 cxx-dynamic
 cxx-static
+suite32-static
+suite32-dynamic
+suite32-pie
+cxx32-dynamic
+cxx32-static
+suite32-static start suite-static start suite32-dynamic start suite-dynamic exit
+suite-dynamic start suite32-dynamic start suite32-static start suite-dynamic exit
 cat words.txt
 sort words.txt
 sort -rn nums.txt
@@ -57,6 +64,7 @@ make -f t.mk
 make -f t.mk clean
 ninja --version
 go-hello
+go32-hello
 rust-hello
 terminal ls
 terminal ls -d --color=auto tmp

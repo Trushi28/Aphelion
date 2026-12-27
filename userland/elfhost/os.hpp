@@ -50,6 +50,7 @@ i64 thread_join(u64 tid);
 u32 thread_id();
 i64 set_fs(u64 base);
 i64 set_gs(u64 base);
+i64 set_narrow(u64 base);
 [[noreturn]] void enter(trapabi::Record* record, const u8* floating);
 [[noreturn]] void exit(i64 status);
 

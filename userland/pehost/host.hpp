@@ -19,27 +19,33 @@ constexpr u64 MAX_TLS_ALIGN = 4096;
 constexpr u64 SUPPORT_HEAD = 0x4000;
 constexpr u32 TLS_SLOTS = 64;
 constexpr u32 REASON_PROCESS_ATTACH = 1;
+constexpr bool WIDE = sizeof(void*) == 8;
+constexpr u16 MACHINE = sizeof(void*) == 8 ? pe::MACHINE_AMD64 : pe::MACHINE_I386;
 
 struct Teb {
-    u64 exception_list;
-    u64 stack_base;
-    u64 stack_limit;
-    u64 sub_system_tib;
-    u64 fiber_data;
-    u64 arbitrary_user_pointer;
-    u64 self;
-    u64 environment_pointer;
-    u64 client_process;
-    u64 client_thread;
-    u64 active_rpc_handle;
-    u64 tls_pointer;
-    u64 peb;
+    uptr exception_list;
+    uptr stack_base;
+    uptr stack_limit;
+    uptr sub_system_tib;
+    uptr fiber_data;
+    uptr arbitrary_user_pointer;
+    uptr self;
+    uptr environment_pointer;
+    uptr client_process;
+    uptr client_thread;
+    uptr active_rpc_handle;
+    uptr tls_pointer;
+    uptr peb;
     u32 last_error;
     u32 crt_errno;
-    u64 host_slot;
-    u64 fls_data;
+    uptr host_slot;
+    uptr fls_data;
+#ifdef __i386__
+    u8 gap[0xE10 - 0x44];
+#else
     u8 gap[0x1480 - 0x80];
-    u64 tls_slots[TLS_SLOTS];
+#endif
+    uptr tls_slots[TLS_SLOTS];
 };
 
 struct Peb {
@@ -47,15 +53,21 @@ struct Peb {
     u8 read_image_file_exec_options;
     u8 being_debugged;
     u8 bit_field;
-    u32 padding;
-    u64 mutant;
-    u64 image_base_address;
-    u64 ldr;
-    u64 process_parameters;
-    u64 sub_system_data;
-    u64 process_heap;
+    uptr mutant;
+    uptr image_base_address;
+    uptr ldr;
+    uptr process_parameters;
+    uptr sub_system_data;
+    uptr process_heap;
 };
 
+#ifdef __i386__
+static_assert(__builtin_offsetof(Teb, stack_base) == 0x04 && __builtin_offsetof(Teb, self) == 0x18 && __builtin_offsetof(Teb, client_process) == 0x20);
+static_assert(__builtin_offsetof(Teb, tls_pointer) == 0x2C && __builtin_offsetof(Teb, peb) == 0x30 && __builtin_offsetof(Teb, last_error) == 0x34);
+static_assert(__builtin_offsetof(Teb, tls_slots) == 0xE10);
+static_assert(__builtin_offsetof(Peb, being_debugged) == 0x02 && __builtin_offsetof(Peb, image_base_address) == 0x08);
+static_assert(__builtin_offsetof(Peb, process_parameters) == 0x10 && __builtin_offsetof(Peb, process_heap) == 0x18);
+#else
 static_assert(__builtin_offsetof(Teb, stack_base) == 0x08 && __builtin_offsetof(Teb, stack_limit) == 0x10);
 static_assert(__builtin_offsetof(Teb, self) == 0x30 && __builtin_offsetof(Teb, client_process) == 0x40);
 static_assert(__builtin_offsetof(Teb, tls_pointer) == 0x58 && __builtin_offsetof(Teb, peb) == 0x60);
@@ -64,6 +76,7 @@ static_assert(__builtin_offsetof(Teb, host_slot) == 0x70 && __builtin_offsetof(T
 static_assert(__builtin_offsetof(Peb, being_debugged) == 0x02 && __builtin_offsetof(Peb, image_base_address) == 0x10);
 static_assert(__builtin_offsetof(Peb, process_parameters) == 0x20 && __builtin_offsetof(Peb, process_heap) == 0x30);
 static_assert(__builtin_offsetof(Teb, tls_slots) == 0x1480);
+#endif
 static_assert(sizeof(Teb) <= 2 * PAGE && sizeof(Peb) < PAGE);
 
 struct Prepared {
@@ -128,13 +141,16 @@ i64 load(P& p, const u8* file, usize size, const ImportTable& imports, Prepared*
     for (usize i = 0; i < sizeof(*out); ++i) raw[i] = 0;
     modules::reset(&imports);
     memory::reset();
-    pe::Status st = pe::parse(file, size, &out->image);
+    pe::Status st = pe::parse(file, size, &out->image, MACHINE);
     if (st != pe::Status::Ok) return refuse(p, STATUS_INVALID_IMAGE_FORMAT, "image refused", pe::status_name(st));
     const pe::Image& img = out->image;
     if (img.is_dll) return refuse(p, STATUS_INVALID_IMAGE_FORMAT, "image refused", "a DLL cannot be started as a program");
-    if (!img.relocatable) return refuse(p, STATUS_CONFLICTING_ADDRESSES, "image refused", "it must load at its preferred base, which user space cannot map");
+    if (!img.relocatable && !img.narrow) return refuse(p, STATUS_CONFLICTING_ADDRESSES, "image refused", "it must load at its preferred base, which user space cannot map");
 
-    u8* base = p.reserve(img.size_of_image, true);
+    u8* base = nullptr;
+    if constexpr (sizeof(void*) == 4) base = p.reserve_at(img.image_base, img.size_of_image);
+    if (!base && !img.relocatable) return refuse(p, STATUS_CONFLICTING_ADDRESSES, "image refused", "the only address it can live at is taken");
+    if (!base) base = p.reserve(img.size_of_image, true);
     if (!base) return refuse(p, STATUS_NO_MEMORY, "no memory for the image");
     out->base = base;
     st = pe::map(img, file, size, base, img.size_of_image);
@@ -186,7 +202,7 @@ i64 load(P& p, const u8* file, usize size, const ImportTable& imports, Prepared*
 
     Teb* teb = reinterpret_cast<Teb*>(support);
     Peb* peb = reinterpret_cast<Peb*>(support + 2 * PAGE);
-    u64* tls_array = reinterpret_cast<u64*>(support + 3 * PAGE);
+    uptr* tls_array = reinterpret_cast<uptr*>(support + 3 * PAGE);
     u8* tls_block = support + SUPPORT_HEAD;
     modules::install_tls(tls_array);
     if (out->tls.present) {
@@ -200,6 +216,7 @@ i64 load(P& p, const u8* file, usize size, const ImportTable& imports, Prepared*
     teb->stack_base = reinterpret_cast<u64>(stack + stack_bytes);
     teb->stack_limit = reinterpret_cast<u64>(stack);
     teb->self = reinterpret_cast<u64>(teb);
+    if (sizeof(void*) == 4) teb->exception_list = 0xFFFFFFFFu;
     teb->client_process = 1;
     teb->client_thread = p.thread_id();
     teb->tls_pointer = reinterpret_cast<u64>(tls_array);

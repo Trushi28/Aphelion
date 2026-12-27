@@ -79,6 +79,21 @@ static int child(int argc, char **argv) {
     DWORD got, wrote;
     const char *what = argv[1];
     if (!strcmp(what, "exit")) return (int)strtoul(argv[2], NULL, 0);
+    if (!strcmp(what, "start")) {
+        STARTUPINFOA start = { sizeof start };
+        PROCESS_INFORMATION made;
+        DWORD code = 97;
+        char line[256] = "";
+        for (int i = 2; i < argc && strlen(line) + strlen(argv[i]) + 2 < sizeof line; i++) strcat(strcat(line, argv[i]), i + 1 < argc ? " " : "");
+        if (!CreateProcessA(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &start, &made)) {
+            printf("%d bits could not start %s: %lu\n", (int)sizeof(void *) * 8, line, GetLastError());
+            return 98;
+        }
+        WaitForSingleObject(made.hProcess, INFINITE);
+        GetExitCodeProcess(made.hProcess, &code);
+        printf("%d bits saw %s end with %lu\n", (int)sizeof(void *) * 8, argv[2], code);
+        return (int)code + 1;
+    }
     if (!strcmp(what, "say")) {
         put(out, "to output\n");
         put(err, "to errors\n");

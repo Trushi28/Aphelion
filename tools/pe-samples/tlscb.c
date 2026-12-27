@@ -1,4 +1,9 @@
-typedef unsigned long long u64;
+#ifdef _M_IX86
+typedef unsigned int word;
+__asm__(".globl __tls_array\n__tls_array = 0x2C\n");
+#else
+typedef unsigned long long word;
+#endif
 __declspec(dllimport) void __stdcall ExitProcess(unsigned);
 extern char __ImageBase;
 unsigned _tls_index = 0;
@@ -24,9 +29,9 @@ void __stdcall second_callback(void* module, unsigned reason, void* reserved) {
     if (reason == 1) second_attach += 100;
 }
 
-const u64 callbacks[3] = { (u64)first_callback, (u64)second_callback, 0 };
-typedef struct { u64 start, end, index, callbacks; unsigned zero, chars; } TLSDIR;
-__attribute__((section(".rdata$T"))) const TLSDIR _tls_used = {(u64)&_tls_start, (u64)&_tls_end, (u64)&_tls_index, (u64)callbacks, 0, 0};
+const word callbacks[3] = { (word)first_callback, (word)second_callback, 0 };
+typedef struct { word start, end, index, callbacks; unsigned zero, chars; } TLSDIR;
+__attribute__((section(".rdata$T"))) const TLSDIR _tls_used = {(word)&_tls_start, (word)&_tls_end, (word)&_tls_index, (word)callbacks, 0, 0};
 
 void mainCRTStartup(void) {
     unsigned code = 0;

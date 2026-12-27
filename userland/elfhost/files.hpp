@@ -211,7 +211,21 @@ inline Place place_of(const Path& path) {
     return p;
 }
 
-inline bool library_place(const Path& path, Place* out) {
+inline i64 open_native(const Place& p, u64 rights, u64* out);
+
+inline bool narrow_library(const char* name, Place* out) {
+    char text[PATH_CAP] = "lib32/";
+    u32 n = 6;
+    while (*name && n + 1 < PATH_CAP) text[n++] = *name++;
+    text[n] = 0;
+    u64 handle = 0;
+    place_rest(out, text);
+    if (*name || open_native(*out, RIGHT_READ, &handle) != 0) return false;
+    os::handle_close(handle);
+    return true;
+}
+
+inline bool library_place(const Path& path, Place* out, bool narrow = mem::g.narrow) {
     static const char* const folders[] = { "bin", "usr/bin", "usr/local/bin", "sbin", "usr/sbin" };
     static const char* const prefixes[] = { "lib/x86_64-linux-gnu", "usr/lib/x86_64-linux-gnu", "lib64", "usr/lib64", "usr/lib", "lib" };
     if (g_library == 0) return false;
@@ -231,12 +245,14 @@ inline bool library_place(const Path& path, Place* out) {
         place_rest(out, path.text + 4);
         return true;
     }
-    for (const char* prefix : prefixes) {
+    static const char* const narrow_prefixes[] = { "lib/i386-linux-gnu", "usr/lib/i386-linux-gnu", "lib32", "usr/lib32", "usr/lib", "lib" };
+    for (const char* prefix : narrow ? narrow_prefixes : prefixes) {
         const char* inside = after_prefix(path.text, prefix);
         if (!inside || !*inside) continue;
         *out = Place{};
         out->dir = g_library;
         out->library = true;
+        if (narrow && narrow_library(inside, out)) return true;
         place_rest(out, inside);
         return true;
     }
@@ -250,6 +266,12 @@ inline u64 identity_of(const Place& p) {
     for (u32 i = 0; i < p.length; ++i) mix(static_cast<u8>(p.rest[i]));
     h = (h ^ (h >> 32)) & 0x7FFFFFFFFFFFFFFFull;
     return h ? h : 1;
+}
+
+inline u64 shown_identity(u64 identity) {
+    if (!mem::g.narrow || identity <= 0xFFFFFFFF) return identity;
+    const u32 folded = static_cast<u32>(identity ^ identity >> 32);
+    return folded ? folded : 1;
 }
 
 inline i64 open_native(const Place& p, u64 rights, u64* out) {
@@ -329,7 +351,7 @@ inline bool scratch_made(const Path& path) {
     return g_work && os::file_create(g_work, SCRATCH, text_length(SCRATCH), 0, fileabi::CREATE_DIRECTORY, &unused) == 0;
 }
 
-inline i64 look(const Path& path, Place* place, Info* info) {
+inline i64 look(const Path& path, Place* place, Info* info, bool narrow = mem::g.narrow) {
     *place = place_of(path);
     if (place->special != Kind::Free) {
         describe_device(place->special, info);
@@ -339,7 +361,7 @@ inline i64 look(const Path& path, Place* place, Info* info) {
     i64 e = open_native(*place, RIGHT_READ, &handle);
     if (e == ENOENT) {
         Place other;
-        if (library_place(path, &other) && open_native(other, RIGHT_READ, &handle) == 0) {
+        if (library_place(path, &other, narrow) && open_native(other, RIGHT_READ, &handle) == 0) {
             *place = other;
             e = 0;
         }
@@ -963,7 +985,7 @@ inline i64 rename_path(const Path& from, const Path& to, bool replace) {
 inline void fill_stat(const Info& info, Stat* out) {
     *out = Stat{};
     out->device = 1;
-    out->inode = info.identity;
+    out->inode = shown_identity(info.identity);
     out->links = info.links;
     out->mode = info.mode;
     out->uid = out->gid = USER_ID;
@@ -982,7 +1004,7 @@ inline void fill_statx(const Info& info, Statx* out) {
     out->links = info.links;
     out->uid = out->gid = USER_ID;
     out->mode = static_cast<u16>(info.mode);
-    out->inode = info.identity;
+    out->inode = shown_identity(info.identity);
     out->size = info.size;
     out->blocks = (info.size + 511) / 512;
     out->accessed = out->changed = out->modified = StatxTime{ static_cast<i64>(info.mtime_ms / 1000), static_cast<u32>(info.mtime_ms % 1000 * 1000000), 0 };

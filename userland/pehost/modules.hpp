@@ -51,7 +51,7 @@ struct State {
     u8 order[MAX_MODULES];
     u32 order_count;
     bool tls_taken[TLS_LIMIT];
-    u64* tls_array;
+    uptr* tls_array;
     bool (*tls_add)(u32 index, const u8* source, u32 template_bytes, u64 total_bytes);
     void (*tls_drop)(u32 index);
     const ImportTable* builtins;
@@ -292,7 +292,7 @@ inline i32 load_image(const char* spelled, const char* key, const ImportTable* b
     u32 tls_index = 0;
     i32 result = -1;
     do {
-        if (pe::parse(file, size, &img) != pe::Status::Ok || !img.is_dll || !img.relocatable) {
+        if (pe::parse(file, size, &img, sizeof(void*) == 8 ? pe::MACHINE_AMD64 : pe::MACHINE_I386) != pe::Status::Ok || !img.is_dll || !img.relocatable) {
             *error = ERROR_BAD_IMAGE;
             break;
         }
@@ -487,7 +487,7 @@ inline bool disable_thread_calls(u64 handle) {
     return true;
 }
 
-inline void install_tls(u64* tls_array) {
+inline void install_tls(uptr* tls_array) {
     g_state.tls_array = tls_array;
     for (u32 i = 0; i < MAX_MODULES; ++i) {
         const Module& m = g_state.items[i];

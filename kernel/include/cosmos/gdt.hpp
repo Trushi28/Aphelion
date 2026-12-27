@@ -61,7 +61,7 @@ void note_slot(u32 slot);
 
 constexpr u16 KCODE_SEL = 0x08;
 constexpr u16 KDATA_SEL = 0x10;
-constexpr u16 TSS_SEL   = 0x28;
+constexpr u16 TSS_SEL   = 0x30;
 
 constexpr int IST_DOUBLE_FAULT = 1;
 constexpr int IST_NMI          = 2;

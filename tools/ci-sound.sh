@@ -16,6 +16,7 @@ DIR="$(mktemp -d)"
 trap 'if [ -n "${KEEP:-}" ]; then echo "kept: $DIR"; else rm -rf "$DIR"; fi' EXIT
 
 gcc -O2 -w -static tools/linux-samples/dsp.c -o "$DIR/dsp"
+case "$WANTED" in all | *linux32*) gcc -m32 -O2 -w -static tools/linux-samples/dsp.c -o "$DIR/dsp32" ;; esac
 
 cat >"$DIR/session.py" <<'PY'
 import array, math, os, random, re, select, shutil, socket, struct, subprocess, sys, time, wave
@@ -226,14 +227,17 @@ elif name == "forms":
         check(part > 0.85, f"{n} sounds at {hertz} hertz ({part:.2f} of it)")
     check(len(starts) == 6, f"six sounds came out ({len(starts)})")
     check(loud[-1] - starts[-1] < 48000 * 10, f"hush cut the last one off after {(loud[-1] - starts[-1]) / 48000:.1f} seconds")
-elif name in ("windows", "linux"):
+elif name in ("windows", "narrow", "linux", "linux32"):
     file, word, path, parts = {
         "windows": ("song.exe", "song", "tools/pe-samples/bin/song.exe", (("three pieces in a row", 1, 57600, 1), ("a loop of twenty rounds", 5, 960, 20), ("a wave file", 77, 19200, 1))),
+        "narrow": ("song32.exe", "song", "tools/pe-samples/bin32/song.exe", (("three pieces in a row", 1, 57600, 1), ("a loop of twenty rounds", 5, 960, 20), ("a wave file", 77, 19200, 1))),
         "linux": ("dsp", "dsp", os.path.join(root, "dsp"), (("a second in odd pieces", 11, 96000, 1), ("what a child plays", 22, 19200, 1), ("what is left at the end of the program", 33, 19200, 1))),
+        "linux32": ("dsp32", "dsp", os.path.join(root, "dsp32"), (("a second in odd pieces", 11, 96000, 1), ("what a child plays", 22, 19200, 1), ("what is left at the end of the program", 33, 19200, 1))),
     }[name]
+    what = {"windows": "Windows", "narrow": "32-bit Windows", "linux": "Linux", "linux32": "32-bit Linux"}[name]
     m = Machine([(file, path)], WAV)
     m.see(file, "the desk is up", 30)
-    m.say(file, word + r" done failures=\d+", f"a {name.capitalize()} program that plays sound runs to its end", 25)
+    m.say(file, word + r" done failures=\d+", f"a {what} program that plays sound runs to its end", 25)
     said = m.glass.show()
     if not check(word + " done failures=0" in said and "FAIL" not in said, "and is content with all it saw"):
         print(said)
@@ -292,7 +296,7 @@ elif name == "mute":
 sys.exit(0 if all(results) else 1)
 PY
 
-case "$WANTED" in all) SESSIONS="exact heckled forms windows linux record mute" ;; *) SESSIONS="$WANTED" ;; esac
+case "$WANTED" in all) SESSIONS="exact heckled forms windows narrow linux linux32 record mute" ;; *) SESSIONS="$WANTED" ;; esac
 export DIR ISO STELLARFS HECKLER ACCEL CORES
 printf '%s\n' $SESSIONS | xargs -P "$JOBS" -I{} sh -c 'python3 "$DIR/session.py" {} "$DIR" "$ISO" "$STELLARFS" "$HECKLER" "$ACCEL" "$CORES" >"$DIR/{}.txt" 2>&1 || : >"$DIR/{}.bad"'
 BAD=0

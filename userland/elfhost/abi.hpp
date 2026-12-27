@@ -129,6 +129,20 @@ struct Timespec {
     i64 nanoseconds;
 };
 
+struct MaskAt {
+    u64 at;
+    u64 bytes;
+};
+
+struct Moments {
+    i64 accessed;
+    i64 modified;
+};
+
+struct Ticks {
+    u64 part[4];
+};
+
 struct Stat {
     u64 device;
     u64 inode;

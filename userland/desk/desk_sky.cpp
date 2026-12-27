@@ -143,7 +143,7 @@ nebula::Status place(Sky& sky, const Found& f, u8 group, bool app, const Seen& s
         const nebula::Status st = sky.realm->info(f.node, &info);
         if (st != nebula::Status::Ok) return nebula::Status::Ok;
         const Sort sort = sort_of(sky, f, info, known);
-        if (app && (sort != Sort::Program || same(f.name, "pehost") || same(f.name, "elfhost") || same(f.name, "machhost"))) return nebula::Status::Ok;
+        if (app && (sort != Sort::Program || same(f.name, "pehost") || same(f.name, "pehost32") || same(f.name, "elfhost") || same(f.name, "machhost"))) return nebula::Status::Ok;
         if (sky.count == MAX_THINGS || !grow(sky.thing, sky.capacity, sky.count + 1, MAX_THINGS)) {
             sky.cut_short = true;
             return nebula::Status::Ok;

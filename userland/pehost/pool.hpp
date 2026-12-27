@@ -31,7 +31,6 @@ struct Item {
 
 struct Environment {
     u32 version;
-    u32 padding;
     void* pool;
     void* cleanup_group;
     void* cancel;
@@ -320,7 +319,7 @@ PEHOST_WINAPI inline void SetThreadpoolTimer(void* timer, const i64* due, u32 pe
     if (more) pool::start_thread();
 }
 
-PEHOST_WINAPI inline void SetThreadpoolWait(void* wait, u64 handle, const i64* timeout) {
+PEHOST_WINAPI inline void SetThreadpoolWait(void* wait, uptr handle, const i64* timeout) {
     bool more;
     {
         sync::Host guard;
@@ -350,9 +349,9 @@ PEHOST_WINAPI inline void CloseThreadpoolTimer(void* timer) { pool::close(timer,
 
 PEHOST_WINAPI inline void CloseThreadpoolWait(void* wait) { pool::close(wait, pool::Kind::Wait); }
 
-PEHOST_WINAPI inline void FreeLibraryWhenCallbackReturns(pool::Instance* instance, u64 module) { instance->module = module; }
+PEHOST_WINAPI inline void FreeLibraryWhenCallbackReturns(pool::Instance* instance, uptr module) { instance->module = module; }
 
-PEHOST_WINAPI inline void SetEventWhenCallbackReturns(pool::Instance* instance, u64 event) { instance->event = event; }
+PEHOST_WINAPI inline void SetEventWhenCallbackReturns(pool::Instance* instance, uptr event) { instance->event = event; }
 
 }
 

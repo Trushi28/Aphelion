@@ -101,6 +101,16 @@ static void valid_tests() {
     build(&e);
     w64(e.b + PH1 + 16, userabi::HIGH_DATA_BASE);
     expect(run(e, e.size, &n) == S::DataAddress, "and so is the reverse");
+    build(&e);
+    w64(e.b + 24, userabi::NARROW_CODE_BASE + 0x10);
+    w64(e.b + PH0 + 16, userabi::NARROW_CODE_BASE);
+    expect(run(e, e.size, &n) == S::DataAddress, "code at the narrow base with data at the usual one is refused");
+    w64(e.b + PH1 + 16, userabi::HIGH_DATA_BASE);
+    expect(run(e, e.size, &n) == S::DataAddress, "and with data at the high one");
+    w64(e.b + PH1 + 16, userabi::NARROW_DATA_BASE);
+    expect(run(e, e.size, &n) == S::Ok && apx::parse(g_out, n).status == apx::Status::Ok && apx::parse(g_out, n).header.flags == apx::FLAG_NARROW, "a program at the narrow base is marked as such");
+    g_out[8] = static_cast<u8>(apx::FLAG_NARROW | apx::FLAG_HIGH);
+    expect(apx::parse(g_out, n).status == apx::Status::BadFlags, "a program cannot be both");
 
     build(&e);
     w64(e.b + PH1 + 32, 0);
@@ -132,12 +142,63 @@ static void valid_tests() {
     expect(run(big, big.size, &n, 100) == S::PackFailed, "an output buffer that is too small is reported");
 }
 
+static void phdr32(u8* p, u32 flags, u32 off, u32 vaddr, u32 filesz, u32 memsz) {
+    const u32 words[8] = { 1, off, vaddr, vaddr, filesz, memsz, flags, 4096 };
+    for (u32 i = 0; i < 8; ++i) w32(p + i * 4, words[i]);
+}
+
+static void build32(Elf* e) {
+    build(e);
+    for (u32 i = 4; i < CODE_OFF && i < 256; ++i) e->b[i] = 0;
+    u8* f = e->b;
+    f[4] = 1; f[5] = 1; f[6] = 1;
+    w16(f + 16, 2);
+    w16(f + 18, 3);
+    w32(f + 24, static_cast<u32>(userabi::NARROW_CODE_BASE) + 0x10);
+    w32(f + 28, 52);
+    w16(f + 42, 32);
+    w16(f + 44, 2);
+    phdr32(f + 52, 5, CODE_OFF, static_cast<u32>(userabi::NARROW_CODE_BASE), CODE_LEN, CODE_LEN);
+    phdr32(f + 84, 6, DATA_OFF, static_cast<u32>(userabi::NARROW_DATA_BASE), DATA_LEN, DATA_MEM);
+}
+
+static void narrow_tests() {
+    static Elf e;
+    usize n = 0;
+    build32(&e);
+    expect(run(e, e.size, &n) == S::Ok, "a 32-bit ELF at the narrow base converts");
+    apx::Parsed p = apx::parse(g_out, n);
+    expect(p.status == apx::Status::Ok && p.header.flags == apx::FLAG_NARROW && p.header.code_bytes == CODE_LEN && p.header.entry_offset == 0x10 && p.header.data_bytes == DATA_LEN && p.header.data_pages == 2,
+           "with its sizes and entry, and marked as narrow");
+    expect(same(g_out + p.header.code_offset, e.b + CODE_OFF, CODE_LEN) && same(g_out + p.header.data_offset, e.b + DATA_OFF, DATA_LEN), "and its bytes unchanged");
+    w16(e.b + 18, 62);
+    expect(run(e, e.size, &n) == S::NotX86_64, "a 32-bit file for the 64-bit processor is refused");
+    build32(&e);
+    w32(e.b + 24, static_cast<u32>(userabi::CODE_BASE) + 0x10);
+    w32(e.b + 52 + 8, static_cast<u32>(userabi::CODE_BASE));
+    w32(e.b + 84 + 8, static_cast<u32>(userabi::DATA_BASE));
+    expect(run(e, e.size, &n) == S::CodeAddress, "a 32-bit program at the usual base is refused");
+    build32(&e);
+    w16(e.b + 42, 31);
+    expect(run(e, e.size, &n) == S::BadProgramHeaders, "program headers that are too small are refused");
+    bool clean = true;
+    for (u32 i = 0; i < 200000; ++i) {
+        build32(&e);
+        for (u32 k = 0; k < 1 + i % 3; ++k) e.b[4 + (i * 2654435761u >> (8 + k)) % 112] = static_cast<u8>(i * 40503u >> k);
+        const S s = run(e, e.size, &n);
+        if (s == S::Ok && apx::parse(g_out, n).status != apx::Status::Ok) clean = false;
+        if (s != S::Ok && n != 0) clean = false;
+    }
+    expect(clean, "damaged 32-bit files never become an image that does not parse");
+}
+
 static void reject_tests() {
     static Elf e;
     struct Case { const char* what; u32 at; u64 value; u32 width; S want; };
     const Case cases[] = {
         { "bad magic", 0, 0x7E, 1, S::NotElf },
-        { "ELF32", 4, 1, 1, S::NotElf64 },
+        { "an unknown word size", 4, 3, 1, S::NotElf64 },
+        { "a 32-bit ELF for the 64-bit processor", 4, 1, 1, S::NotX86_64 },
         { "big-endian", 5, 2, 1, S::NotLittleEndian },
         { "relocatable object", 16, 1, 2, S::NotExecutable },
         { "shared object", 16, 3, 2, S::NotExecutable },
@@ -176,7 +237,7 @@ static void reject_tests() {
         if (!ok) printf("    %s: got %s, wanted %s\n", c.what, apxpack::status_name(got), apxpack::status_name(c.want));
         all = all && ok;
     }
-    expect(all, "twenty-six kinds of malformed ELF each produce the status that names the problem");
+    expect(all, "twenty-seven kinds of malformed ELF each produce the status that names the problem");
 
     build(&e);
     phdr(e.b + PH2, 1, 6, DATA_OFF, userabi::DATA_BASE, DATA_LEN, DATA_MEM);
@@ -381,6 +442,7 @@ static void boundary_tests() {
 
 int main(int argc, char** argv) {
     valid_tests();
+    narrow_tests();
     reject_tests();
     truncation_tests();
     boundary_tests();

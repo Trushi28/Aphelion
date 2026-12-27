@@ -9,6 +9,7 @@
 #include <cosmos/elf.hpp>
 #include <cosmos/macho.hpp>
 #include <cosmos/apx.hpp>
+#include <cosmos/pe.hpp>
 #include <cosmos/userabi.hpp>
 #include <cosmos/lens_text.hpp>
 #include <cosmos/kheap.hpp>
@@ -22,6 +23,8 @@ extern "C" const u8 apx_echo_start[];
 extern "C" const u8 apx_echo_end[];
 extern "C" const u8 apx_pehost_start[];
 extern "C" const u8 apx_pehost_end[];
+extern "C" const u8 apx_pehost32_start[];
+extern "C" const u8 apx_pehost32_end[];
 extern "C" const u8 apx_elfhost_start[];
 extern "C" const u8 apx_elfhost_end[];
 extern "C" const u8 apx_sysfuzz_start[];
@@ -94,6 +97,12 @@ extern "C" const u8 pe_argv_start[];
 extern "C" const u8 pe_argv_end[];
 extern "C" const u8 pe_files_start[];
 extern "C" const u8 pe_files_end[];
+extern "C" const u8 pe32_argv_start[];
+extern "C" const u8 pe32_argv_end[];
+extern "C" const u8 pe32_procs_start[];
+extern "C" const u8 pe32_procs_end[];
+extern "C" const u8 pe32_typing_start[];
+extern "C" const u8 pe32_typing_end[];
 extern "C" const u8 pe_threads_start[];
 extern "C" const u8 pe_threads_end[];
 extern "C" const u8 pe_except_start[];
@@ -106,6 +115,8 @@ extern "C" const u8 elf_linux_start[];
 extern "C" const u8 elf_linux_end[];
 extern "C" const u8 elf_linuxpie_start[];
 extern "C" const u8 elf_linuxpie_end[];
+extern "C" const u8 elf_linux32_start[];
+extern "C" const u8 elf_linux32_end[];
 extern "C" const u8 mac_suite_start[];
 extern "C" const u8 mac_suite_end[];
 extern "C" const u8 mac_base_start[];
@@ -143,6 +154,7 @@ const Entry ENTRIES[] = {
     { "hello", apx_hello_start, apx_hello_end },
     { "echo", apx_echo_start, apx_echo_end },
     { "pehost", apx_pehost_start, apx_pehost_end },
+    { "pehost32", apx_pehost32_start, apx_pehost32_end },
     { "elfhost", apx_elfhost_start, apx_elfhost_end },
     { "sysfuzz", apx_sysfuzz_start, apx_sysfuzz_end },
     { "moons", apx_moons_start, apx_moons_end },
@@ -166,6 +178,7 @@ const Entry ENTRIES[] = {
     { "offer", apx_offer_start, apx_offer_end },
     { "linux.elf", elf_linux_start, elf_linux_end },
     { "linuxpie.elf", elf_linuxpie_start, elf_linuxpie_end },
+    { "linux32.elf", elf_linux32_start, elf_linux32_end },
     { "macos", mac_suite_start, mac_suite_end },
     { "libbase.dylib", mac_base_start, mac_base_end },
     { "libextra.dylib", mac_extra_start, mac_extra_end },
@@ -186,6 +199,9 @@ const Entry ENTRIES[] = {
     { "argv.exe", pe_argv_start, pe_argv_end },
     { "files.exe", pe_files_start, pe_files_end },
     { "threads.exe", pe_threads_start, pe_threads_end },
+    { "argv32.exe", pe32_argv_start, pe32_argv_end },
+    { "procs32.exe", pe32_procs_start, pe32_procs_end },
+    { "typing32.exe", pe32_typing_start, pe32_typing_end },
     { "thrdll.dll", pe_thrdll_start, pe_thrdll_end },
     { "except.exe", pe_except_start, pe_except_end },
     { "gnucxx.exe", pe_gnucxx_start, pe_gnucxx_end },
@@ -384,8 +400,11 @@ void with_suffix(const char* name, char* out) {
     }
 }
 
+constexpr const char* WINDOWS_HOST = "pehost";
+constexpr const char* NARROW_HOST = "pehost32";
+
 const char* host_of(const u8* magic, usize have) {
-    if (have >= 2 && magic[0] == 'M' && magic[1] == 'Z') return "pehost";
+    if (have >= 2 && magic[0] == 'M' && magic[1] == 'Z') return WINDOWS_HOST;
     if (elf::looks_like(magic, have) || macho::looks_like(magic, have)) return "elfhost";
     return nullptr;
 }
@@ -406,6 +425,11 @@ bool probe_program(lens::Domain& d, lens::Lens dir, const char* name, char* cano
         u8 magic[8] = {};
         lens::Result<usize> got = lens::read(d, probe.value(), 0, lens::Bytes(magic, sizeof(magic)));
         *host = got.ok() ? host_of(magic, got.value()) : nullptr;
+        if (*host && magic[0] == 'M' && pe::narrow_program([&](u64 at, u8* to, usize n) {
+                lens::Result<usize> r = lens::read(d, probe.value(), at, lens::Bytes(to, n));
+                return r.ok() ? r.value() : 0;
+            }))
+            *host = NARROW_HOST;
         return true;
     }
     return false;
@@ -643,6 +667,11 @@ Report run(const Request& request) {
         if (host.ok() && prog.ok() && own.ok()) {
             begin.program = prog.value();
             begin.host = own.value();
+            const char* other = host_name == WINDOWS_HOST ? NARROW_HOST : host_name == NARROW_HOST ? WINDOWS_HOST : nullptr;
+            if (other) {
+                lens::Result<lens::Lens> partner = lens::open_at(session.domain(), apps, other, lens::Right::Read | lens::Right::Execute | lens::Right::Delegate);
+                if (partner.ok()) begin.partner = partner.value();
+            }
             launched = host.value();
             label = host_name;
         }

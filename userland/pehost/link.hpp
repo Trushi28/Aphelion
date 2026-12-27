@@ -5,7 +5,21 @@
 #include <cosmos/pe_modules.hpp>
 #include "../include/voice.hpp"
 
+#ifdef __i386__
+#define PEHOST_WINAPI __attribute__((stdcall))
+#define PEHOST_CDECL __attribute__((cdecl))
+#define PEHOST_VA_LIST __builtin_va_list
+#define PEHOST_VA_START __builtin_va_start
+#define PEHOST_VA_COPY __builtin_va_copy
+#define PEHOST_VA_END __builtin_va_end
+#else
 #define PEHOST_WINAPI __attribute__((ms_abi))
+#define PEHOST_CDECL __attribute__((ms_abi))
+#define PEHOST_VA_LIST __builtin_ms_va_list
+#define PEHOST_VA_START __builtin_ms_va_start
+#define PEHOST_VA_COPY __builtin_ms_va_copy
+#define PEHOST_VA_END __builtin_ms_va_end
+#endif
 
 namespace pehost {
 

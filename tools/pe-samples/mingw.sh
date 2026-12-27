@@ -2,6 +2,7 @@
 set -e
 cd "$(dirname "$0")"
 CC="${MINGW_CC:-x86_64-w64-mingw32-gcc} -Wl,--no-insert-timestamp"
+case "$CC" in i686*) PLAIN=-Wl,--kill-at ;; *) PLAIN= ;; esac
 if printf "" | $CC -mcrtdll=msvcrt-os -E - >/dev/null 2>&1; then CC="$CC -mcrtdll=msvcrt-os"; fi
 OUT="${1:-../../build/pe-mingw}"
 PEINFO="${PEINFO:-../../build/peinfo}"
@@ -16,6 +17,7 @@ int main(void) {
 C
 
 cat > "$OUT/crt.c" <<'C'
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +38,58 @@ static void check(int ok, const char *what) {
 
 static void first_handler(void) { printf("exit handler 1\n"); }
 static void second_handler(void) { printf("exit handler 2\n"); }
+
+#ifdef __i386__
+static double on_the_stack(void *f, const double *values, int count, long long *whole) {
+    double result = 0;
+    int low, high;
+    if (count == 2) {
+        __asm__ volatile("fldl (%1)\n\tfldl 8(%1)\n\tcall *%2\n\tfstpl %0" : "=m"(result) : "S"(values), "D"(f) : "eax", "ecx", "edx", "cc", "memory");
+    } else if (!whole) {
+        __asm__ volatile("fldl (%1)\n\tcall *%2\n\tfstpl %0" : "=m"(result) : "S"(values), "D"(f) : "eax", "ecx", "edx", "cc", "memory");
+    } else {
+        __asm__ volatile("fldl (%2)\n\tcall *%3" : "=a"(low), "=d"(high) : "S"(values), "D"(f) : "ecx", "cc", "memory");
+        *whole = (long long)high << 32 | (unsigned)low;
+    }
+    return result;
+}
+
+static void old_functions(void) {
+    static const struct { const char *name; int count; double in[2], out; } sums[] = {
+        { "_CIsqrt", 1, { 2.25 }, 1.5 }, { "_CIexp", 1, { 0 }, 1 }, { "_CIlog", 1, { 1 }, 0 }, { "_CIlog10", 1, { 1000 }, 3 }, { "_CIpow", 2, { 2, 10 }, 1024 }, { "_CIfmod", 2, { 7.5, 2 }, 1.5 },
+    };
+    static const struct { double in; long long out; } cuts[] = { { 1.9, 1 }, { -1.9, -1 }, { 0.5, 0 }, { 2.5, 2 }, { 3.5, 3 }, { 123456789012.75, 123456789012LL }, { -5e9, -5000000000LL } };
+    HMODULE crt = GetModuleHandleA("msvcrt.dll");
+    void *const cut = (void *)GetProcAddress(crt, "_ftol");
+    int(__cdecl *seconds)(int *) = (void *)GetProcAddress(crt, "time");
+    int(__cdecl *made)(struct tm *) = (void *)GetProcAddress(crt, "mktime");
+    struct tm *(__cdecl *split)(const int *) = (void *)GetProcAddress(crt, "gmtime");
+    double(__cdecl *apart)(int, int) = (void *)GetProcAddress(crt, "difftime");
+    FILE *(__cdecl *files)(void) = (void *)GetProcAddress(crt, "__p__iob");
+    unsigned short before, after;
+    int i, then = 1000000000;
+    for (i = 0; i < (int)(sizeof sums / sizeof sums[0]); i++) {
+        void *f = (void *)GetProcAddress(crt, sums[i].name);
+        check(f && on_the_stack(f, sums[i].in, sums[i].count, NULL) == sums[i].out, sums[i].name);
+    }
+    __asm__ volatile("fnstcw %0" : "=m"(before));
+    for (i = 0; cut && i < (int)(sizeof cuts / sizeof cuts[0]); i++) {
+        long long whole = 0;
+        on_the_stack(cut, &cuts[i].in, 1, &whole);
+        check(whole == cuts[i].out, "_ftol cuts towards zero");
+    }
+    __asm__ volatile("fnstcw %0" : "=m"(after));
+    check(cut && before == after, "_ftol leaves the rounding as it was");
+    check(seconds && made && split && apart && files, "the clock functions of old programs");
+    if (seconds && made && split && apart && files) {
+        struct tm t = *split(&then);
+        int now[2] = { 0, 0x5A5A5A5A };
+        check(t.tm_year == 101 && t.tm_mon == 8 && t.tm_mday == 9 && t.tm_hour == 1 && t.tm_min == 46 && t.tm_sec == 40 && made(&t) == then, "a moment in 2001 is taken apart and put together");
+        check(seconds(now) == now[0] && now[0] > 1600000000 && now[1] == 0x5A5A5A5A && apart(now[0], then) == (double)(now[0] - then), "the time is four bytes");
+        check(files() + 1 == stdout, "the three streams are where old programs look");
+    }
+}
+#endif
 
 int main(int argc, char **argv) {
     char text[96];
@@ -128,6 +182,9 @@ int main(int argc, char **argv) {
     check(n == 12 && (unsigned char)narrow[1] == 0xC3, "WideCharToMultiByte encodes it back");
     check(WideCharToMultiByte(CP_UTF8, 0, wide, -1, narrow, 4, NULL, NULL) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "a short output buffer is reported");
 
+#ifdef __i386__
+    old_functions();
+#endif
     printf("done failures=%d\n", failures);
     return failures ? 100 + failures : 7;
 }
@@ -788,7 +845,7 @@ int main(void) {
         {
             FILETIME when = { 0xE6A2C000u, 0x01D5A9C0u }, none = { 0, 0 }, seen;
             FILE_BASIC_INFO other = basic;
-            check(SetFileTime(h, NULL, NULL, &when) && GetFileTime(h, NULL, NULL, &seen) && seen.dwHighDateTime == when.dwHighDateTime && seen.dwLowDateTime / 10000 * 10000 == when.dwLowDateTime / 10000 * 10000, "its last write time is set");
+            check(SetFileTime(h, NULL, NULL, &when) && GetFileTime(h, NULL, NULL, &seen) && (((ULONGLONG)seen.dwHighDateTime << 32 | seen.dwLowDateTime) / 10000) == (((ULONGLONG)when.dwHighDateTime << 32 | when.dwLowDateTime) / 10000), "its last write time is set");
             check(SetFileTime(h, &none, &none, &none) && SetFileTime(h, NULL, NULL, NULL) && GetFileTime(h, NULL, NULL, &seen) && seen.dwHighDateTime == when.dwHighDateTime, "a zero time leaves it alone");
             other.LastWriteTime.QuadPart = 132000000000000000LL;
             check(SetFileInformationByHandle(h, FileBasicInfo, &other, sizeof(other)) && GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)) && basic.LastWriteTime.QuadPart == other.LastWriteTime.QuadPart, "and set through its basic information");
@@ -1278,11 +1335,11 @@ int main(void) {
         HMODULE dll = LoadLibraryA("thrdll.dll");
         int (*attaches)(void) = dll ? (int (*)(void))GetProcAddress(dll, "thread_attaches") : NULL;
         int (*detaches)(void) = dll ? (int (*)(void))GetProcAddress(dll, "thread_detaches") : NULL;
-        int (*local)(int) = dll ? (int (*)(int))GetProcAddress(dll, "dll_local") : NULL;
+        DWORD (WINAPI *local)(LPVOID) = dll ? (DWORD (WINAPI *)(LPVOID))GetProcAddress(dll, "dll_local") : NULL;
         check(dll != NULL && attaches && detaches && local, "a DLL with thread notifications and a thread-local variable loads");
         if (attaches && detaches && local) {
             int before = attaches();
-            check(local(5) == 105 && local(1) == 106, "its thread-local variable starts at 100 for the main thread");
+            check(local((LPVOID)5) == 105 && local((LPVOID)1) == 106, "its thread-local variable starts at 100 for the main thread");
             h = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)local, (LPVOID)7, 0, NULL);
             WaitForSingleObject(h, 5000);
             GetExitCodeThread(h, &code);
@@ -1291,7 +1348,7 @@ int main(void) {
             check(attaches() == before + 1, "DLL_THREAD_ATTACH reached the DLL once for the new thread");
             for (i = 0; i < 100 && detaches() < 1; i++) Sleep(10);
             check(detaches() == 1, "DLL_THREAD_DETACH reached it when the thread ended");
-            check(local(1) == 107, "the main thread's copy was not disturbed");
+            check(local((LPVOID)1) == 107, "the main thread's copy was not disturbed");
         }
     }
 
@@ -1391,8 +1448,13 @@ extern "C" __declspec(dllimport) void __cdecl _initterm(step *, step *);
 
 static LONG CALLBACK fix(EXCEPTION_POINTERS *p) {
     if (p->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return EXCEPTION_CONTINUE_SEARCH;
+#ifdef __i386__
+    p->ContextRecord->Eip += 2;
+    p->ContextRecord->Eax = 99;
+#else
     p->ContextRecord->Rip += 2;
     p->ContextRecord->Rax = 99;
+#endif
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
@@ -1415,6 +1477,7 @@ int main() {
     turns++;
     if (v == 0) leap(3);
     check(v == 3 && turns == 2, "setjmp and longjmp");
+#ifndef __i386__
     int got = 0;
     step list[] = { cdecl_throw };
     try {
@@ -1423,8 +1486,9 @@ int main() {
         got = x;
     }
     check(got == 55, "an exception through a C runtime callback");
+#endif
     PVOID h = AddVectoredExceptionHandler(1, fix);
-    unsigned long long r = 1;
+    size_t r = 1;
     __asm__ volatile("ud2" : "+a"(r));
     check(r == 99 && RemoveVectoredExceptionHandler(h), "a vectored handler steps over an instruction");
     HANDLE t[3];
@@ -1579,7 +1643,11 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *p) {
             return VirtualAlloc((void *)((ULONG_PTR)at & ~(ULONG_PTR)4095), 4096, MEM_COMMIT, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
         }
         if (recover_at) {
+#ifdef __i386__
+            p->ContextRecord->Eip = (DWORD)recover_at;
+#else
             p->ContextRecord->Rip = (DWORD64)recover_at;
+#endif
             recover_at = NULL;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -1591,9 +1659,10 @@ static void reservations(void) {
     MEMORY_BASIC_INFORMATION q;
     SIZE_T i;
     int zero = 1, kept = 1;
-    BYTE *p = VirtualAlloc(NULL, (SIZE_T)8 << 30, MEM_RESERVE, PAGE_READWRITE);
-    check(p != NULL && ((ULONG_PTR)p & 0xFFFF) == 0, "8 GiB of addresses are reserved on a 64 KiB boundary");
-    check(VirtualQuery(p + 12345, &q, sizeof q) == sizeof q && q.State == MEM_RESERVE && q.AllocationBase == p && q.RegionSize >= ((SIZE_T)8 << 30) - 16384 && q.Type == MEM_PRIVATE, "and reported as reserved");
+    const SIZE_T large = sizeof(void *) == 8 ? (SIZE_T)8 << (sizeof(void *) * 4 - 2) : (SIZE_T)512 << 20;
+    BYTE *p = VirtualAlloc(NULL, large, MEM_RESERVE, PAGE_READWRITE);
+    check(p != NULL && ((ULONG_PTR)p & 0xFFFF) == 0, sizeof(void *) == 4 ? "512 MiB of addresses are reserved on a 64 KiB boundary" : "8 GiB of addresses are reserved on a 64 KiB boundary");
+    check(VirtualQuery(p + 12345, &q, sizeof q) == sizeof q && q.State == MEM_RESERVE && q.AllocationBase == p && q.RegionSize >= large - 16384 && q.Type == MEM_PRIVATE, "and reported as reserved");
     check(VirtualAlloc(p + 0x5000, 0x3000, MEM_COMMIT, PAGE_READWRITE) == p + 0x5000, "part of it is committed");
     for (i = 0; i < 0x3000; i++) zero = zero && p[0x5000 + i] == 0;
     memset(p + 0x5000, 0x5A, 0x3000);
@@ -1763,7 +1832,7 @@ static void machine(void) {
     LONGLONG early, late, least, most;
     int i, forward = 1, fine = 0, steady = 1;
     GetSystemInfo(&info);
-    check(info.dwPageSize == 4096 && info.dwAllocationGranularity == 65536 && info.dwNumberOfProcessors >= 1 && info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64, "the system information describes this machine");
+    check(info.dwPageSize == 4096 && info.dwAllocationGranularity == 65536 && info.dwNumberOfProcessors >= 1 && info.wProcessorArchitecture == (sizeof(void *) == 8 ? PROCESSOR_ARCHITECTURE_AMD64 : PROCESSOR_ARCHITECTURE_INTEL), "the system information describes this machine");
     status.dwLength = sizeof status;
     check(GlobalMemoryStatusEx(&status) && status.ullTotalPhys >= 64u << 20 && status.ullAvailPhys <= status.ullTotalPhys, "the memory status is filled in");
     GetSystemTimePreciseAsFileTime(&last);
@@ -1874,7 +1943,7 @@ $CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 "$OUT/sysio.c" -o "$OUT/sysio.exe"
 $CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 "$OUT/files.c" -o "$OUT/files.exe"
 $CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 "$OUT/argv.c" -o "$OUT/argv.exe"
 "${MINGW_CXX:-x86_64-w64-mingw32-g++}" -Wl,--no-insert-timestamp -O1 -s -D__USE_MINGW_ANSI_STDIO=0 -static "$OUT/gnucxx.cpp" -o "$OUT/gnucxx.exe"
-$CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 -static-libgcc -shared "$OUT/thrdll.c" -o "$OUT/thrdll.dll"
+$CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 -static-libgcc -shared $PLAIN "$OUT/thrdll.c" -o "$OUT/thrdll.dll"
 $CC -O1 -s -D__USE_MINGW_ANSI_STDIO=0 "$OUT/threads.c" -o "$OUT/threads.exe"
 $CC -O1 -s -shared "$OUT/dlldata.c" "$OUT/dlldata.def" -o "$OUT/dlldata.dll"
 $CC -O1 -s -shared "$OUT/dlllate.c" "$OUT/dlllate.def" -o "$OUT/dlllate.dll"

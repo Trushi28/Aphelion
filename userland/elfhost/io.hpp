@@ -200,11 +200,15 @@ inline i64 at_offset(Thread& t, i64 fd, u64 buffer, u64 bytes, i64 offset, bool 
 template <typename Each>
 i64 each_vector(u64 list, u64 count, Each each) {
     if (count > MAX_VECTORS) return EINVAL;
-    if (!mem::readable(list, count * sizeof(Vector))) return EFAULT;
+    if (!mem::readable(list, count * mem::bytes_of<Vector>())) return EFAULT;
+    Vector v;
+    for (u64 i = 0; i < count; ++i) {
+        if (!mem::get(list + i * mem::bytes_of<Vector>(), &v)) return EFAULT;
+        if (static_cast<i64>(v.bytes) < 0) return EINVAL;
+    }
     i64 total = 0;
     for (u64 i = 0; i < count; ++i) {
-        Vector v;
-        if (!mem::get(list + i * sizeof(Vector), &v)) return total ? total : EFAULT;
+        if (!mem::get(list + i * mem::bytes_of<Vector>(), &v)) return total ? total : EFAULT;
         if (static_cast<i64>(v.bytes) < 0) return total ? total : EINVAL;
         if (v.bytes == 0) continue;
         i64 n = each(v.base, v.bytes, total);
@@ -288,7 +292,7 @@ inline i64 list_directory(File& f, u64 to, u64 bytes) {
         }
         if (!mem::writable(to + done, need)) return done ? static_cast<i64>(done) : EFAULT;
         u64 identity = index == 0 ? f.identity : fs::neighbour(f, index == 1 ? nullptr : entry.name, name);
-        DirEntry head{ identity, static_cast<i64>(index + 1), static_cast<u16>(need), static_cast<u8>(entry.kind == fileabi::KIND_DIRECTORY ? 4 : 8) };
+        DirEntry head{ fs::shown_identity(identity), static_cast<i64>(index + 1), static_cast<u16>(need), static_cast<u8>(entry.kind == fileabi::KIND_DIRECTORY ? 4 : 8) };
         u8* out = reinterpret_cast<u8*>(to + done);
         __builtin_memset(out, 0, need);
         __builtin_memcpy(out, &head, sizeof(head));

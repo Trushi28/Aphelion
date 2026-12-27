@@ -3,7 +3,7 @@
 
 namespace pehost::fmt {
 
-using VaList = __builtin_ms_va_list;
+using VaList = PEHOST_VA_LIST;
 
 enum class Style : u8 { Legacy, Universal };
 

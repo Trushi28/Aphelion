@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include <cosmos/apx.hpp>
 #include <cosmos/handleabi.hpp>
 #include <cosmos/cpu.hpp>
 #include <cosmos/serial.hpp>
@@ -160,8 +161,9 @@ bool build(Process* p, const Image& img) {
     p->space = constellation::create_space();
     if (!p->space) return false;
     u32 code_pages = static_cast<u32>((img.code_bytes + PAGE - 1) / PAGE);
-    const u64 code_base = img.high ? userabi::HIGH_CODE_BASE : userabi::CODE_BASE;
-    if (img.high) p->regions.open_low();
+    const u64 code_base = apx::code_base(img.placement);
+    if (img.placement & apx::FLAG_HIGH) p->regions.open_low();
+    if (img.placement & apx::FLAG_NARROW) p->regions.open_narrow(userabi::NARROW_WINDOW, userabi::NARROW_CODE_BASE);
     if (!map_fresh(p, code_base, code_pages, 0, img.code, img.code_bytes)) return false;
     if (img.data_pages &&
         !map_fresh(p, code_base + userabi::DATA_DISTANCE, img.data_pages, constellation::WRITABLE | constellation::NO_EXECUTE, img.data, img.data_bytes))

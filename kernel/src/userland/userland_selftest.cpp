@@ -33,6 +33,54 @@ extern "C" const u8 pe_files_start[];
 extern "C" const u8 pe_files_end[];
 extern "C" const u8 apx_pehost_start[];
 extern "C" const u8 apx_pehost_end[];
+extern "C" const u8 apx_pehost32_start[];
+extern "C" const u8 apx_pehost32_end[];
+extern "C" const u8 pe32_console_start[];
+extern "C" const u8 pe32_console_end[];
+extern "C" const u8 pe32_fixed_start[];
+extern "C" const u8 pe32_fixed_end[];
+extern "C" const u8 pe32_teb_start[];
+extern "C" const u8 pe32_teb_end[];
+extern "C" const u8 pe32_tlscb_start[];
+extern "C" const u8 pe32_tlscb_end[];
+extern "C" const u8 pe32_stdio_start[];
+extern "C" const u8 pe32_stdio_end[];
+extern "C" const u8 pe32_crt_start[];
+extern "C" const u8 pe32_crt_end[];
+extern "C" const u8 pe32_ucrt_start[];
+extern "C" const u8 pe32_ucrt_end[];
+extern "C" const u8 pe32_dllmath_start[];
+extern "C" const u8 pe32_dllmath_end[];
+extern "C" const u8 pe32_dllchain_start[];
+extern "C" const u8 pe32_dllchain_end[];
+extern "C" const u8 pe32_dllplug_start[];
+extern "C" const u8 pe32_dllplug_end[];
+extern "C" const u8 pe32_dllfail_start[];
+extern "C" const u8 pe32_dllfail_end[];
+extern "C" const u8 pe32_dyn_start[];
+extern "C" const u8 pe32_dyn_end[];
+extern "C" const u8 pe32_sysio_start[];
+extern "C" const u8 pe32_sysio_end[];
+extern "C" const u8 pe32_argv_start[];
+extern "C" const u8 pe32_argv_end[];
+extern "C" const u8 pe32_files_start[];
+extern "C" const u8 pe32_files_end[];
+extern "C" const u8 pe32_threads_start[];
+extern "C" const u8 pe32_threads_end[];
+extern "C" const u8 pe32_thrdll_start[];
+extern "C" const u8 pe32_thrdll_end[];
+extern "C" const u8 pe32_except_start[];
+extern "C" const u8 pe32_except_end[];
+extern "C" const u8 pe32_gnucxx_start[];
+extern "C" const u8 pe32_gnucxx_end[];
+extern "C" const u8 pe32_memory_start[];
+extern "C" const u8 pe32_memory_end[];
+extern "C" const u8 pe32_procs_start[];
+extern "C" const u8 pe32_procs_end[];
+extern "C" const u8 pe32_dlldata_start[];
+extern "C" const u8 pe32_dlldata_end[];
+extern "C" const u8 pe32_dlllate_start[];
+extern "C" const u8 pe32_dlllate_end[];
 extern "C" const u8 apx_sysfuzz_start[];
 extern "C" const u8 apx_sysfuzz_end[];
 extern "C" const u8 pe_console_start[];
@@ -73,6 +121,8 @@ extern "C" const u8 elf_linux_start[];
 extern "C" const u8 elf_linux_end[];
 extern "C" const u8 elf_linuxpie_start[];
 extern "C" const u8 elf_linuxpie_end[];
+extern "C" const u8 elf_linux32_start[];
+extern "C" const u8 elf_linux32_end[];
 extern "C" const u8 mac_suite_start[];
 extern "C" const u8 mac_suite_end[];
 extern "C" const u8 mac_base_start[];
@@ -811,14 +861,14 @@ bool run_started(lens::Table& K, lens::Lens root, lens::Lens apps, const Started
     return good;
 }
 
-bool run_hosted(lens::Table& K, lens::Lens root, lens::Lens apps, const char* host_name, const char* name, i32 want) {
+bool run_hosted(lens::Table& K, lens::Lens root, lens::Lens apps, const char* host_name, const char* name, i32 want, const char* library_name = "h3-selftest/apps") {
     const char* argv[] = { name };
     Startup startup;
     startup.argv = argv;
     startup.argc = 1;
     lens::Result<lens::Lens> host = lens::open_at(K.domain, apps, host_name, lens::Right::Read | lens::Right::Execute);
     lens::Result<lens::Lens> prog = lens::open_at(K.domain, apps, name, lens::Right::Read | lens::Right::Delegate);
-    lens::Result<lens::Lens> library = lens::open_at(K.domain, root, "h3-selftest/apps", lens::Right::Read | lens::Right::Enumerate | lens::Right::Execute | lens::Right::Delegate);
+    lens::Result<lens::Lens> library = lens::open_at(K.domain, root, library_name, lens::Right::Read | lens::Right::Enumerate | lens::Right::Execute | lens::Right::Delegate);
     (void)lens::remove_tree(K.domain, root, "h3-selftest/pework");
     bool made = lens::mkdir(K.domain, root, "h3-selftest/pework").ok();
     lens::Result<lens::Lens> work = made ? lens::open_at(K.domain, root, "h3-selftest/pework", lens::RIGHTS_READ_WRITE | lens::Right::Execute | lens::Right::Delegate) : lens::Result<lens::Lens>::fail(lens::Status::NotFound);
@@ -848,6 +898,68 @@ bool run_hosted(lens::Table& K, lens::Lens root, lens::Lens apps, const char* ho
     (void)lens::remove_tree(K.domain, root, "h3-selftest/pework");
     if (host.ok()) (void)lens::close(K.domain, host.value());
     return good;
+}
+
+bool put_narrow(lens::Domain& d, lens::Lens dir) {
+    return put_blob(d, dir, "pehost32", apx_pehost32_start, apx_pehost32_end) &&
+               put_blob(d, dir, "console.exe", pe32_console_start, pe32_console_end) &&
+               put_blob(d, dir, "fixed.exe", pe32_fixed_start, pe32_fixed_end) &&
+               put_blob(d, dir, "teb.exe", pe32_teb_start, pe32_teb_end) &&
+               put_blob(d, dir, "tlscb.exe", pe32_tlscb_start, pe32_tlscb_end) &&
+               put_blob(d, dir, "stdio.exe", pe32_stdio_start, pe32_stdio_end) &&
+               put_blob(d, dir, "crt.exe", pe32_crt_start, pe32_crt_end) &&
+               put_blob(d, dir, "ucrt.exe", pe32_ucrt_start, pe32_ucrt_end) &&
+               put_blob(d, dir, "dllmath.dll", pe32_dllmath_start, pe32_dllmath_end) &&
+               put_blob(d, dir, "dllchain.dll", pe32_dllchain_start, pe32_dllchain_end) &&
+               put_blob(d, dir, "dllplug.dll", pe32_dllplug_start, pe32_dllplug_end) &&
+               put_blob(d, dir, "dllfail.dll", pe32_dllfail_start, pe32_dllfail_end) &&
+               put_blob(d, dir, "dyn.exe", pe32_dyn_start, pe32_dyn_end) &&
+               put_blob(d, dir, "sysio.exe", pe32_sysio_start, pe32_sysio_end) &&
+               put_blob(d, dir, "argv.exe", pe32_argv_start, pe32_argv_end) &&
+               put_blob(d, dir, "files.exe", pe32_files_start, pe32_files_end) &&
+               put_blob(d, dir, "threads.exe", pe32_threads_start, pe32_threads_end) &&
+               put_blob(d, dir, "thrdll.dll", pe32_thrdll_start, pe32_thrdll_end) &&
+               put_blob(d, dir, "except.exe", pe32_except_start, pe32_except_end) &&
+               put_blob(d, dir, "gnucxx.exe", pe32_gnucxx_start, pe32_gnucxx_end) &&
+               put_blob(d, dir, "memory.exe", pe32_memory_start, pe32_memory_end) &&
+               put_blob(d, dir, "procs.exe", pe32_procs_start, pe32_procs_end) &&
+               put_blob(d, dir, "dlldata.dll", pe32_dlldata_start, pe32_dlldata_end) &&
+               put_blob(d, dir, "dlllate.dll", pe32_dlllate_start, pe32_dlllate_end);
+}
+
+bool run_narrow(lens::Table& K, lens::Lens root) {
+    constexpr const char* PLACE = "h3-selftest/apps32";
+    struct {
+        const char* name;
+        i32 want;
+    } const programs[] = {
+        { "console.exe", 9 },
+        { "fixed.exe", 9 },
+        { "teb.exe", 0 },
+        { "tlscb.exe", 0 },
+        { "stdio.exe", 0 },
+        { "crt.exe", 7 },
+        { "ucrt.exe", 7 },
+        { "dyn.exe", 7 },
+        { "sysio.exe", 6 },
+        { "files.exe", 4 },
+        { "threads.exe", 0 },
+        { "except.exe", 12 },
+        { "gnucxx.exe", static_cast<i32>(0xC0000005u) },
+        { "memory.exe", 14 },
+        { "procs.exe", 21 },
+        { "dllmath.dll", static_cast<i32>(0xC000007Bu) },
+        { "pehost32", static_cast<i32>(0xC000007Bu) },
+    };
+    bool ok = lens::mkdir(K.domain, root, PLACE).ok();
+    lens::Result<lens::Lens> dir = lens::open_at(K.domain, root, PLACE, lens::Rights::all());
+    ok = ok && dir.ok() && put_narrow(K.domain, dir.value());
+    if (!ok) serial::writeln("[userland] could not write the 32-bit programs");
+    for (const auto& p : programs)
+        if (dir.ok()) ok = run_hosted(K, root, dir.value(), "pehost32", p.name, p.want, PLACE) && ok;
+    if (dir.ok()) (void)lens::close(K.domain, dir.value());
+    (void)lens::remove_tree(K.domain, root, PLACE);
+    return ok;
 }
 
 bool run_pe(lens::Table& K, lens::Lens root, lens::Lens apps, const char* name, i32 want) { return run_hosted(K, root, apps, "pehost", name, want); }
@@ -884,6 +996,7 @@ bool run_files() {
                put_blob(K.domain, apps, "elfhost", apx_elfhost_start, apx_elfhost_end) &&
                put_blob(K.domain, apps, "linux.elf", elf_linux_start, elf_linux_end) &&
                put_blob(K.domain, apps, "linuxpie.elf", elf_linuxpie_start, elf_linuxpie_end) &&
+               put_blob(K.domain, apps, "linux32.elf", elf_linux32_start, elf_linux32_end) &&
                put_blob(K.domain, apps, "macos", mac_suite_start, mac_suite_end) &&
                put_blob(K.domain, apps, "libbase.dylib", mac_base_start, mac_base_end) &&
                put_blob(K.domain, apps, "libextra.dylib", mac_extra_start, mac_extra_end) &&
@@ -1005,11 +1118,13 @@ bool run_files() {
         pe = run_pe(K, root, apps, "dllmath.dll", static_cast<i32>(0xC000007Bu)) && pe;
         pe = run_pe(K, root, apps, "short", static_cast<i32>(0xC000007Bu)) && pe;
         pe = run_pe(K, root, apps, "hello", static_cast<i32>(0xC000007Bu)) && pe;
+        pe = run_narrow(K, root) && pe;
         ok = pe && ok;
     }
     {
         bool elf = run_hosted(K, root, apps, "elfhost", "linux.elf", 11);
         elf = run_hosted(K, root, apps, "elfhost", "linuxpie.elf", 11) && elf;
+        elf = run_hosted(K, root, apps, "elfhost", "linux32.elf", 11) && elf;
         elf = run_hosted(K, root, apps, "elfhost", "macos", 0) && elf;
         elf = run_hosted(K, root, apps, "elfhost", "plugin.dylib", 127) && elf;
         elf = run_hosted(K, root, apps, "elfhost", "short", 126) && elf;

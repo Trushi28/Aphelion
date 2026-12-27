@@ -2265,7 +2265,10 @@ void trap_worker(u64 index) {
     sys::thread_exit(wrong ? 1 : 0);
 }
 
+i32 narrow();
+
 i32 traps(u64 variant) {
+    if (variant == 3) return narrow();
     if (!guest_code() || !trap_areas()) return 1;
     TrapArea* area = reinterpret_cast<TrapArea*>(trap_area_at(0));
     GuestCall guest = reinterpret_cast<GuestCall>(GUEST);
@@ -2343,6 +2346,221 @@ i32 traps(u64 variant) {
     return 43;
 }
 
+constexpr i32 NARROW_STATUS = 83;
+constexpr u32 NARROW_WATCHERS = 3;
+constexpr u32 NARROW_TRAPS = 7;
+constexpr u32 NARROW_STACK = 4096;
+
+struct NarrowWatch {
+    u32 fs_word, gs_word, stop, wrong, rounds;
+};
+
+struct NarrowSeen {
+    u64 vector, error, address, code, rip, rsp;
+    u8 opcode;
+};
+
+extern "C" u32 fuzz_narrow_go(void (*program)(), u8* stack_top, void* argument);
+extern "C" void fuzz_narrow_traps();
+extern "C" void fuzz_narrow_watch();
+extern "C" void fuzz_selectors(u64 ds, u64 es, u64 fs, u64 gs);
+extern "C" u64 fuzz_selectors_now();
+
+asm(R"(
+.pushsection .text
+.globl fuzz_narrow_go
+fuzz_narrow_go:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, (%rsi)
+    movq %rsi, %rsp
+    pushq $0x2B
+    pushq %rdi
+    lretq
+fuzz_narrow_back:
+    movl %esp, %esp
+    movq (%rsp), %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    movl %eax, %eax
+    ret
+.globl fuzz_selectors
+fuzz_selectors:
+    movl %edi, %ds
+    movl %esi, %es
+    movl %edx, %fs
+    movl %ecx, %gs
+    ret
+.globl fuzz_selectors_now
+fuzz_selectors_now:
+    movl %gs, %eax
+    shlq $16, %rax
+    movl %fs, %ecx
+    orq %rcx, %rax
+    shlq $16, %rax
+    movl %es, %ecx
+    orq %rcx, %rax
+    shlq $16, %rax
+    movl %ds, %ecx
+    orq %rcx, %rax
+    ret
+.code32
+.globl fuzz_narrow_traps
+fuzz_narrow_traps:
+    movl $0x11111111, %ebx
+    movl $0x82222222, %esi
+    movl $0xC3333333, %edi
+    movl $0xF4444444, %ebp
+    ud2
+    .byte 0x0F, 0x05
+    .byte 0x0F, 0x34
+    int $0x80
+    int3
+    movl $0x63, %eax
+    movl %eax, %gs
+    movl 0x1238, %eax
+    movl %eax, (%edx)
+    movl %ebx, 4(%edx)
+    movl %esi, 8(%edx)
+    movl %edi, 12(%edx)
+    movl %ebp, 16(%edx)
+    movl %esp, 20(%edx)
+    ljmp $0x23, $fuzz_narrow_back
+.globl fuzz_narrow_watch
+fuzz_narrow_watch:
+1:  movl %fs:0, %eax
+    cmpl (%edx), %eax
+    jne 3f
+    movl %gs:0, %eax
+    cmpl 4(%edx), %eax
+    jne 3f
+    movl %ds, %eax
+    movl %es, %ecx
+    andl %ecx, %eax
+    movl %fs, %ecx
+    andl %ecx, %eax
+    movl %gs, %ecx
+    andl %ecx, %eax
+    cmpl $0x1B, %eax
+    jne 3f
+    pushl %es
+    popl %es
+    incl 16(%edx)
+2:  cmpl $0, 8(%edx)
+    je 1b
+    ljmp $0x23, $fuzz_narrow_back
+3:  incl 12(%edx)
+    jmp 2b
+.code64
+.popsection
+)");
+
+alignas(16) u8 g_narrow_stack[NARROW_WATCHERS + 1][NARROW_STACK];
+u32 g_narrow_words[NARROW_WATCHERS + 1][2];
+NarrowWatch g_narrow_watch[NARROW_WATCHERS];
+NarrowSeen g_narrow_seen[NARROW_TRAPS + 1];
+u32 g_narrow_count = 0;
+
+u8* narrow_top(u32 index) { return g_narrow_stack[index] + NARROW_STACK - 16; }
+
+[[noreturn]] void narrow_entry(TrapArea* area) {
+    trapabi::Record& r = area->record;
+    const u8* at = reinterpret_cast<const u8*>(r.rip);
+    if (g_narrow_count > NARROW_TRAPS || r.kind != trapabi::KIND_FAULT || r.rip >= LOW_LIMIT) sys::exit(93);
+    g_narrow_seen[g_narrow_count++] = { r.vector, r.error, r.address, r.code, r.rip, r.rsp, at[0] == 0x0F ? at[1] : at[0] };
+    r.rip += at[0] == 0xCC ? 1 : at[0] == 0xA1 ? 5 : 2;
+    if (r.vector == 14) r.rax = 0xFA17;
+    sys::trap_return(&r);
+    sys::exit(94);
+}
+
+bool narrow_segments(u32 index) {
+    fuzz_selectors(0x1B, 0x1B, 0x1B, 0x1B);
+    return sys::call(SYS_SET_FS_BASE, reinterpret_cast<u64>(&g_narrow_words[index][0])) == 0 && sys::call(SYS_SET_GS_BASE, reinterpret_cast<u64>(&g_narrow_words[index][1])) == 0;
+}
+
+void narrow_watcher(u64 index) {
+    if (!narrow_segments(static_cast<u32>(index))) sys::thread_exit(1);
+    fuzz_narrow_go(&fuzz_narrow_watch, narrow_top(static_cast<u32>(index)), &g_narrow_watch[index]);
+    sys::thread_exit(0);
+}
+
+i32 narrow() {
+    constexpr u64 SPAN_NS = 200000000;
+    if (!trap_areas()) return 1;
+    TrapArea* area = reinterpret_cast<TrapArea*>(trap_area_at(0));
+    if (sys::trap_host(reinterpret_cast<u64>(&narrow_entry), CODE_BASE, HOST_BYTES, trapabi::WANT_ALL) != 0) return 2;
+    if (!narrow_segments(NARROW_WATCHERS)) return 3;
+    static u32 left[6];
+    fuzz_narrow_go(&fuzz_narrow_traps, narrow_top(NARROW_WATCHERS), left);
+    if (left[0] != 0xFA17 || left[1] != 0x11111111 || left[2] != 0x82222222 || left[3] != 0xC3333333 || left[4] != 0xF4444444 || left[5] != reinterpret_cast<u64>(narrow_top(NARROW_WATCHERS))) return 4;
+    static const u8 opcodes[NARROW_TRAPS] = { 0x0B, 0x05, 0x34, 0xCD, 0xCC, 0x8E, 0xA1 };
+    static const u64 vectors[NARROW_TRAPS] = { 6, 6, 13, 13, 13, 13, 14 };
+    static const u64 errors[NARROW_TRAPS] = { 0, 0, 0, 0x402, 0x1A, 0x60, 4 };
+    if (g_narrow_count != NARROW_TRAPS) return 5;
+    for (u32 i = 0; i < NARROW_TRAPS; ++i) {
+        const NarrowSeen& s = g_narrow_seen[i];
+        const bool sysenter = s.opcode == 0x34 && (s.vector == 6 || s.vector == 13);
+        if (s.opcode != opcodes[i] || (s.vector != vectors[i] && !sysenter) || s.error != errors[i] || s.code != SELECTOR_USER_CODE32 || s.rsp != reinterpret_cast<u64>(narrow_top(NARROW_WATCHERS))) return 10 + static_cast<i32>(i);
+    }
+    if (g_narrow_seen[NARROW_TRAPS - 1].address != 0x1238) return 6;
+
+    const u64 codes[] = { 0x08, 0x10, 0x1B, 0x20, 0x28, 0x33, 0x2B | 0x10000 };
+    for (u64 code : codes) {
+        trapabi::Record bad = area->record;
+        bad.code = code;
+        if (sys::trap_return(&bad) != ERR_INVAL) return 20;
+    }
+    trapabi::Record bad = area->record;
+    bad.rip = LOW_LIMIT + 0x1000;
+    if (sys::trap_return(&bad) != ERR_INVAL) return 21;
+    bad = area->record;
+    bad.rsp = LOW_LIMIT;
+    if (sys::trap_return(&bad) != ERR_INVAL) return 22;
+    bad = area->record;
+    bad.reserved = 1;
+    if (sys::trap_return(&bad) != ERR_INVAL) return 23;
+
+    i64 tids[NARROW_WATCHERS];
+    for (u32 i = 0; i < NARROW_WATCHERS; ++i) {
+        g_narrow_words[i][0] = 0xF5000000u + i;
+        g_narrow_words[i][1] = 0x65000000u + i;
+        g_narrow_watch[i] = { g_narrow_words[i][0], g_narrow_words[i][1], 0, 0, 0 };
+    }
+    u64 stacks = 0;
+    if (sys::vmo_create(NARROW_WATCHERS * 2, &stacks) != 0 || sys::vm_map(stacks, THREAD_STACKS, 0, NARROW_WATCHERS * 2, 3) != static_cast<i64>(THREAD_STACKS)) return 24;
+    for (u32 i = 0; i < NARROW_WATCHERS; ++i) tids[i] = sys::thread_create(&narrow_watcher, THREAD_STACKS + (i + 1) * 8192 - 8, i);
+    const u64 until = sys::clock_ns() + SPAN_NS;
+    bool kept = true;
+    static const u64 sets[][4] = { { 0, 0, 0, 0 }, { 0x1B, 0, 0x1B, 0 }, { 0x2B, 0x23, 0, 0x1B }, { 3, 2, 1, 0x18 } };
+    for (u32 round = 0; sys::clock_ns() < until; ++round) {
+        const u64* s = sets[round % 4];
+        fuzz_selectors(s[0], s[1], s[2], s[3]);
+        sys::call(SYS_SET_GS_BASE, 0x7000 + round);
+        sys::yield();
+        const u64 now = fuzz_selectors_now();
+        for (u32 k = 0; k < 4; ++k) {
+            const u64 one = now >> (16 * k) & 0xFFFF;
+            kept = kept && (one == s[k] || (s[k] < 4 && one == 0));
+        }
+        kept = kept && sys::call(SYS_GET_GS_BASE) == 0x7000 + round;
+    }
+    for (NarrowWatch& w : g_narrow_watch) __atomic_store_n(&w.stop, 1u, __ATOMIC_RELEASE);
+    for (i64 tid : tids)
+        if (tid <= 0 || sys::thread_join(static_cast<u64>(tid)) != 0) return 25;
+    for (const NarrowWatch& w : g_narrow_watch)
+        if (w.wrong != 0 || w.rounds == 0) return 26;
+    return kept ? NARROW_STATUS : 27;
+}
+
 void hostile_flags() {
     constexpr u64 SPAN_NS = 150000000;
     u64 before[64], after[64];
@@ -2365,12 +2583,13 @@ void trap_model() {
         check(false, "the fuzzer can open its own file for the trap tests");
         return;
     }
-    const char* variants[] = { "0", "1", "2" };
-    const i64 want[] = { TRAPS_STATUS, fault_status(6), fault_status(14) };
+    const char* variants[] = { "0", "1", "2", "3" };
+    const i64 want[] = { TRAPS_STATUS, fault_status(6), fault_status(14), NARROW_STATUS };
     const char* what[] = { "faults and system calls of a guest reach its host and return with every register in place",
                            "a guest's system call on a thread with no trap area ends the process instead of running",
-                           "a fault inside the trap handler ends the process" };
-    for (u32 i = 0; i < 3; ++i) {
+                           "a fault inside the trap handler ends the process",
+                           "32-bit code runs beside 64-bit code, keeps its segments, and reaches its host with every fault" };
+    for (u32 i = 0; i < 4; ++i) {
         u64 h = 0;
         i64 st = -1;
         bool good = start_self(self, "traps", variants[i], &h) == 0 && process_exit_status(h, &st) && st == want[i];

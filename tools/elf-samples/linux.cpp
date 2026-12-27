@@ -5,9 +5,21 @@ using i64 = long;
 
 namespace {
 
-constexpr i64 READ = 0, WRITE = 1, CLOSE = 3, LSEEK = 8, MMAP = 9, MPROTECT = 10, MUNMAP = 11, SIGACTION = 13, PIPE = 22, EXECVE = 59, EXIT = 60, WAIT4 = 61, UNLINK = 87,
+#ifdef __i386__
+constexpr i64 READ = 3, WRITE = 4, CLOSE = 6, LSEEK = 19, MMAP = 192, MPROTECT = 125, MUNMAP = 91, SIGACTION = 174, PIPE = 42, WAIT4 = 114, UNLINK = 10,
+              GETTID = 224, TKILL = 238, FUTEX = 240, EXIT_GROUP = 252, OPENAT = 295;
+constexpr u32 NEXT_IN_CONTEXT = 5 + 14;
+
+i64 call(i64 nr, u64 a = 0, u64 b = 0, u64 c = 0, u64 d = 0, u64 e = 0, u64 f = 0) {
+    u64 last[2] = { static_cast<u64>(nr), f };
+    i64 result;
+    asm volatile("pushl %%ebp\n\tmovl 4(%%eax), %%ebp\n\tmovl (%%eax), %%eax\n\tint $0x80\n\tpopl %%ebp" : "=a"(result) : "0"(last), "b"(a), "c"(b), "d"(c), "S"(d), "D"(e) : "memory");
+    return result;
+}
+#else
+constexpr i64 READ = 0, WRITE = 1, CLOSE = 3, LSEEK = 8, MMAP = 9, MPROTECT = 10, MUNMAP = 11, SIGACTION = 13, PIPE = 22, WAIT4 = 61, UNLINK = 87,
               GETTID = 186, TKILL = 200, FUTEX = 202, EXIT_GROUP = 231, OPENAT = 257;
-constexpr i64 HERE = -100;
+constexpr u32 NEXT_IN_CONTEXT = 5 + 16;
 
 i64 call(i64 nr, u64 a = 0, u64 b = 0, u64 c = 0, u64 d = 0, u64 e = 0, u64 f = 0) {
     i64 result;
@@ -17,6 +29,8 @@ i64 call(i64 nr, u64 a = 0, u64 b = 0, u64 c = 0, u64 d = 0, u64 e = 0, u64 f = 
     asm volatile("syscall" : "=a"(result) : "a"(nr), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
     return result;
 }
+#endif
+constexpr i64 HERE = -100;
 
 template <typename T>
 u64 at(T* p) { return reinterpret_cast<u64>(p); }
@@ -56,18 +70,77 @@ struct Action {
     void (*handler)(int, u64*, u64*);
     u64 flags;
     void (*restorer)();
-    u64 mask;
+    unsigned long long mask;
 };
 
 void on_signal(int number, u64*, u64* context) {
     g_signals = g_signals + 1;
-    if (number == 11) context[5 + 16] += 2;
+    if (number == 11) context[NEXT_IN_CONTEXT] += 2;
 }
 
 extern "C" void come_back();
 extern "C" i64 start_thread(u64 flags, void* stack, volatile u32* parent, volatile u32* child, void (*entry)());
 extern "C" i64 start_child(void* stack, const char* path, const char* const* argv);
 extern "C" void read_nothing(u64 address);
+#ifdef __i386__
+asm(R"(
+.text
+come_back:
+    movl $173, %eax
+    int $0x80
+start_thread:
+    pushl %ebp
+    pushl %ebx
+    pushl %esi
+    pushl %edi
+    movl 20(%esp), %ebx
+    movl 24(%esp), %ecx
+    movl 28(%esp), %edx
+    movl 32(%esp), %edi
+    movl 36(%esp), %ebp
+    xorl %esi, %esi
+    movl $120, %eax
+    int $0x80
+    testl %eax, %eax
+    jnz 1f
+    call *%ebp
+    xorl %ebx, %ebx
+    movl $1, %eax
+    int $0x80
+start_child:
+    pushl %ebp
+    pushl %ebx
+    pushl %esi
+    pushl %edi
+    movl $0x4111, %ebx
+    movl 20(%esp), %ecx
+    movl 24(%esp), %ebp
+    movl 28(%esp), %edi
+    xorl %edx, %edx
+    xorl %esi, %esi
+    movl $120, %eax
+    int $0x80
+    testl %eax, %eax
+    jnz 1f
+    movl %ebp, %ebx
+    movl %edi, %ecx
+    xorl %edx, %edx
+    movl $11, %eax
+    int $0x80
+    movl $99, %ebx
+    movl $1, %eax
+    int $0x80
+1:  popl %edi
+    popl %esi
+    popl %ebx
+    popl %ebp
+    ret
+read_nothing:
+    movl 4(%esp), %ecx
+    movb (%ecx), %al
+    ret
+)");
+#else
 asm(R"(
 .text
 come_back:
@@ -115,6 +188,7 @@ read_nothing:
     movb (%rdi), %al
     ret
 )");
+#endif
 
 void in_thread() {
     g_seen = 77;
@@ -168,6 +242,9 @@ void children() {
 
 extern "C" __attribute__((visibility("hidden"))) u8 __ehdr_start[];
 
+#ifdef __i386__
+static void settle_addresses() {}
+#else
 static __attribute__((noinline)) void settle_addresses() {
     constexpr u64 TABLE = 7, BYTES = 8, RELATIVE = 8;
     u64 table = 0, bytes = 0;
@@ -181,6 +258,7 @@ static __attribute__((noinline)) void settle_addresses() {
     for (u64* r = reinterpret_cast<u64*>(base + table); bytes; bytes -= 24, r += 3)
         if (r[1] == RELATIVE) *reinterpret_cast<u64*>(base + r[0]) = base + r[2];
 }
+#endif
 
 static __attribute__((noinline)) void run_checks(u64* stack) {
     char** argv = reinterpret_cast<char**>(stack + 1);
@@ -200,6 +278,18 @@ extern "C" __attribute__((used)) void sample_main(u64* stack) {
     run_checks(stack);
 }
 
+#ifdef __i386__
+asm(R"(
+.globl _start
+_start:
+    xorl %ebp, %ebp
+    movl %esp, %eax
+    andl $-16, %esp
+    subl $12, %esp
+    pushl %eax
+    call sample_main
+)");
+#else
 asm(R"(
 .globl _start
 _start:
@@ -208,3 +298,4 @@ _start:
     andq $-16, %rsp
     call sample_main
 )");
+#endif

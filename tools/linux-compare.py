@@ -35,13 +35,19 @@ for _, case, _ in cases:
 missing = sorted({c.split()[0] for _, c, _ in cases} - set(wanted))
 
 
+def narrow(path):
+    with open(path, "rb") as f:
+        return f.read(5) == b"\x7fELF\x01"
+
+
 def needed(path):
     found = {}
+    folder = "lib32/" if narrow(path) else ""
     text = subprocess.run(["ldd", path], capture_output=True, text=True).stdout
     for line in text.splitlines():
         m = re.match(r"\s*(?:(\S+) => )?(/\S+) \(0x", line)
         if m:
-            found[os.path.basename(m[1] or m[2])] = os.path.realpath(m[2])
+            found[folder + os.path.basename(m[1] or m[2])] = os.path.realpath(m[2])
     return found
 
 
@@ -53,9 +59,10 @@ else:
         libraries.update(needed(os.path.join(programs, name)))
     if libraries:
         name = "libgcc_s.so.1"
-        path = subprocess.run(["gcc", "-print-file-name=" + name], capture_output=True, text=True).stdout.strip()
-        if os.path.isabs(path):
-            libraries[name] = os.path.realpath(path)
+        for folder, size in (("", "-m64"), ("lib32/", "-m32")):
+            path = subprocess.run(["gcc", size, "-print-file-name=" + name], capture_output=True, text=True).stdout.strip()
+            if os.path.isabs(path) and narrow(path) == (size == "-m32"):
+                libraries[folder + name] = os.path.realpath(path)
 
 here = os.path.join(work, "here")
 os.makedirs(os.path.join(here, "tmp"))
@@ -80,6 +87,8 @@ copies = {}
 for name in wanted:
     copies[name] = os.path.join(programs, name)
 copies.update(libraries)
+if any(name.startswith("lib32/") for name in copies):
+    fs("mkdir", "/p/lib32")
 for name, path in copies.items():
     fs("put", "/p/" + name, path)
 for name in sorted(n for n in os.listdir(here) if n != "tmp"):
@@ -148,6 +157,8 @@ def command(line, pattern, limit):
 SHELL = rb"\xe2\x96\xb8 \x1b\[0m"
 if not until(SHELL, 0, 60 if accel == "kvm" else 240):
     stop("FAIL no shell prompt", 1)
+if any(name.startswith("lib32/") for name in copies):
+    command("plant ram:/apps/lib32", rb".*?" + SHELL, 20)
 for name in copies:
     m = command("twin disk:/p/%s ram:/apps/%s" % (name, name), rb"(.*?)" + SHELL, 60)[1]
     if not m or b"cannot" in m[1]:

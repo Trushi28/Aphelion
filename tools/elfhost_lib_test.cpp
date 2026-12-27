@@ -1,3 +1,4 @@
+#include <initializer_list>
 #include <cosmos/types.hpp>
 #include <cosmos/blockdev.hpp>
 #include <cosmos/clock.hpp>
@@ -568,6 +569,7 @@ void thread_exit() { throw Ended{ 0 }; }
 u32 thread_id() { return 1; }
 i64 set_fs(u64) { return 0; }
 i64 set_gs(u64) { return 0; }
+i64 set_narrow(u64) { return 0; }
 void enter(trapabi::Record*, const u8*) { throw Ended{ -1 }; }
 void exit(i64 status) { throw Ended{ status }; }
 Image image() { return {}; }
@@ -1518,7 +1520,7 @@ i64 load_image(lx::exec::Loaded* out, const char** why) {
     os::file_write(file, 0, g_image, FILE_BYTES);
     os::handle_close(file);
     os::file_open(lx::fs::g_work, "prog", 4, 1, &file);
-    i64 e = lx::exec::load_file(file, 0x320000000000ull, out, why);
+    i64 e = lx::exec::load_file(file, true, out, why);
     os::handle_close(file);
     return e;
 }
@@ -2630,12 +2632,21 @@ bool prepare(const char* folder) {
 
 #include "elfhost_town.inc"
 #include "elfhost_net_test.inc"
+#include "elfhost_narrow_test.inc"
 
 int main(int argc, char** argv) {
     setbuf(stdout, nullptr);
     if (argc < 2 || !prepare(argv[1])) return 2;
     u64 first = argc > 2 ? strtoul(argv[2], nullptr, 10) : 1;
     u32 runs = argc > 3 ? static_cast<u32>(strtoul(argv[3], nullptr, 10)) : 250;
+    if (argc > 4 && lx::same_text(argv[4], "i386")) {
+        net_open(true);
+        narrow_sockets();
+        net_open(false);
+        narrow_checks();
+        printf("elfhost: %u checks, %d failed\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
+    }
     path_checks();
     many("files", file_run, first, runs, 300);
     expect(shared_well, "files could always be shared");
@@ -2646,6 +2657,7 @@ int main(int argc, char** argv) {
     many("pairs of sockets", pair_run, first, runs, 300);
     many("sockets", net_run, first, runs, 300);
     net_checks();
+    narrow_sockets();
     net_open(false);
     many("terminals", terminal_run, first, runs, 200);
     terminal_checks();
@@ -2659,6 +2671,7 @@ int main(int argc, char** argv) {
     signal_checks();
     futex_checks();
     load_checks();
+    narrow_checks();
     printf("elfhost: %u checks, %d failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

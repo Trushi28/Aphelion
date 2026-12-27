@@ -167,6 +167,7 @@ kernel32.dll!GetNumberOfConsoleInputEvents
 kernel32.dll!GetOEMCP
 kernel32.dll!GetOverlappedResult
 kernel32.dll!GetProcAddress
+kernel32.dll!GetProcessAffinityMask
 kernel32.dll!GetProcessHeap
 kernel32.dll!GetProcessId
 kernel32.dll!GetQueuedCompletionStatus
@@ -183,6 +184,7 @@ kernel32.dll!GetSystemTimePreciseAsFileTime
 kernel32.dll!GetSystemTimes stub
 kernel32.dll!GetTempPathA
 kernel32.dll!GetTempPathW
+kernel32.dll!GetThreadContext
 kernel32.dll!GetThreadId
 kernel32.dll!GetThreadPriority
 kernel32.dll!GetTickCount
@@ -312,8 +314,10 @@ kernel32.dll!SetFilePointerEx
 kernel32.dll!SetFileTime
 kernel32.dll!SetHandleInformation
 kernel32.dll!SetLastError
+kernel32.dll!SetProcessAffinityMask
 kernel32.dll!SetStdHandle
 kernel32.dll!SetThreadAffinityMask
+kernel32.dll!SetThreadContext
 kernel32.dll!SetThreadDescription
 kernel32.dll!SetThreadPriority
 kernel32.dll!SetThreadpoolTimer
@@ -386,6 +390,7 @@ msvcrt.dll!__setusermatherr
 msvcrt.dll!_aligned_free
 msvcrt.dll!_aligned_malloc
 msvcrt.dll!_amsg_exit
+msvcrt.dll!_assert
 msvcrt.dll!_atoi64
 msvcrt.dll!_beginthread
 msvcrt.dll!_beginthreadex
@@ -429,6 +434,7 @@ msvcrt.dll!_setjmp
 msvcrt.dll!_setjmpex
 msvcrt.dll!_setmode
 msvcrt.dll!_snprintf
+msvcrt.dll!_strdup
 msvcrt.dll!_stricmp
 msvcrt.dll!_strnicmp
 msvcrt.dll!_time64
@@ -492,6 +498,7 @@ msvcrt.dll!log10
 msvcrt.dll!longjmp
 msvcrt.dll!malloc
 msvcrt.dll!mbrtowc
+msvcrt.dll!mbsrtowcs
 msvcrt.dll!memchr
 msvcrt.dll!memcmp
 msvcrt.dll!memcpy
@@ -595,6 +602,7 @@ ucrtbase.dll!__timezone
 ucrtbase.dll!__tzname
 ucrtbase.dll!_aligned_free
 ucrtbase.dll!_aligned_malloc
+ucrtbase.dll!_assert
 ucrtbase.dll!_atoi64
 ucrtbase.dll!_beginthread
 ucrtbase.dll!_beginthreadex
@@ -664,6 +672,7 @@ ucrtbase.dll!_set_invalid_parameter_handler
 ucrtbase.dll!_set_new_handler
 ucrtbase.dll!_set_new_mode
 ucrtbase.dll!_setmode
+ucrtbase.dll!_strdup
 ucrtbase.dll!_stricmp
 ucrtbase.dll!_strnicmp
 ucrtbase.dll!_time64
@@ -743,6 +752,7 @@ ucrtbase.dll!log2
 ucrtbase.dll!longjmp
 ucrtbase.dll!malloc
 ucrtbase.dll!mbrtowc
+ucrtbase.dll!mbsrtowcs
 ucrtbase.dll!memchr
 ucrtbase.dll!memcmp
 ucrtbase.dll!memcpy

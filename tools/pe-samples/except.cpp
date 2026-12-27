@@ -4,30 +4,46 @@ typedef unsigned int u32;
 typedef unsigned long long u64;
 typedef long long i64;
 
+#ifdef _M_IX86
+typedef unsigned int word;
+#define API __stdcall
+#define PAIR ".long"
+#else
+typedef u64 word;
+#define API
+#define PAIR ".quad"
+#endif
+
 extern "C" {
-__declspec(dllimport) void *GetStdHandle(u32);
-__declspec(dllimport) int WriteFile(void *, const void *, u32, u32 *, void *);
-__declspec(dllimport) __declspec(noreturn) void ExitProcess(u32);
-__declspec(dllimport) void RaiseException(u32, u32, u32, const u64 *);
-__declspec(dllimport) int VirtualProtect(void *, u64, u32, u32 *);
-__declspec(dllimport) void *AddVectoredExceptionHandler(u32, void *);
-__declspec(dllimport) u32 RemoveVectoredExceptionHandler(void *);
-__declspec(dllimport) void *SetUnhandledExceptionFilter(void *);
-__declspec(dllimport) u16 RtlCaptureStackBackTrace(u32, u32, void **, u32 *);
-__declspec(dllimport) void *CreateThread(void *, u64, void *, void *, u32, u32 *);
-__declspec(dllimport) u32 WaitForSingleObject(void *, u32);
-__declspec(dllimport) int CloseHandle(void *);
+__declspec(dllimport) void *API GetStdHandle(u32);
+__declspec(dllimport) int API WriteFile(void *, const void *, u32, u32 *, void *);
+__declspec(dllimport) __declspec(noreturn) void API ExitProcess(u32);
+__declspec(dllimport) void API RaiseException(u32, u32, u32, const word *);
+__declspec(dllimport) int API VirtualProtect(void *, word, u32, u32 *);
+__declspec(dllimport) void *API AddVectoredExceptionHandler(u32, void *);
+__declspec(dllimport) u32 API RemoveVectoredExceptionHandler(void *);
+__declspec(dllimport) void *API SetUnhandledExceptionFilter(void *);
+__declspec(dllimport) u16 API RtlCaptureStackBackTrace(u32, u32, void **, u32 *);
+__declspec(dllimport) void *API CreateThread(void *, word, void *, void *, u32, u32 *);
+__declspec(dllimport) u32 API WaitForSingleObject(void *, u32);
+__declspec(dllimport) int API CloseHandle(void *);
 __declspec(dllimport) void _initterm(void **, void **);
-__declspec(dllimport) u64 strlen(const char *);
+__declspec(dllimport) word strlen(const char *);
 __declspec(dllimport) void *__current_exception();
 __declspec(dllimport) int __uncaught_exceptions();
 __declspec(dllimport) void *_set_se_translator(void *);
 __declspec(dllimport) void *signal(int, void *);
 __declspec(dllimport) int _seh_filter_exe(u32, void *);
 __declspec(dllimport) void *set_terminate(void *);
+#ifdef _M_IX86
+typedef int jmp_buf[16];
+int __cdecl _setjmp(jmp_buf);
+#define _setjmpex _setjmp
+#else
 typedef struct __declspec(align(16)) { u64 part[2]; } Slot;
 typedef Slot jmp_buf[16];
 int __cdecl _setjmpex(jmp_buf);
+#endif
 __declspec(dllimport) __declspec(noreturn) void longjmp(jmp_buf, int);
 unsigned long _exception_code();
 void *_exception_info();
@@ -38,10 +54,10 @@ int _fltused = 0;
 #pragma function(strlen)
 #pragma intrinsic(_setjmpex)
 
-__asm__(".section .rdata,\"dr\"\n.globl \"??_7type_info@@6B@\"\n.p2align 3\n\"??_7type_info@@6B@\":\n.quad 0, 0\n.text\n");
+__asm__(".section .rdata,\"dr\"\n.globl \"??_7type_info@@6B@\"\n.p2align 3\n\"??_7type_info@@6B@\":\n" PAIR " 0, 0\n.text\n");
 
 void operator delete(void *) noexcept {}
-void operator delete(void *, u64) noexcept {}
+void operator delete(void *, word) noexcept {}
 
 #define NOINLINE __declspec(noinline)
 
@@ -50,13 +66,21 @@ struct Record {
     Record *next;
     void *address;
     u32 count;
-    u64 information[15];
+    word information[15];
 };
+#ifdef _M_IX86
+struct Context {
+    u8 head[0x98];
+    u32 general[8];
+    u32 rip;
+};
+#else
 struct Context {
     u8 head[0x78];
     u64 general[16];
     u64 rip;
 };
+#endif
 struct Pointers {
     Record *record;
     Context *context;
@@ -93,8 +117,8 @@ static NOINLINE bool traced(const int *want, int n) {
 #define TRACED(...) ([] { static const int want[] = { __VA_ARGS__ }; return traced(want, (int)(sizeof(want) / sizeof(want[0]))); }())
 
 static u32 volatile zero;
-static NOINLINE u32 read_at(u64 at) { return *(volatile u32 *)at; }
-static NOINLINE void write_at(u64 at, u32 v) { *(volatile u32 *)at = v; }
+static NOINLINE u32 read_at(word at) { return *(volatile u32 *)at; }
+static NOINLINE void write_at(word at, u32 v) { *(volatile u32 *)at = v; }
 static int volatile quotient;
 static NOINLINE void divide(int a, int b) { quotient = a / b; }
 static NOINLINE void bad_instruction() { __asm__ volatile("ud2"); }
@@ -102,7 +126,7 @@ static NOINLINE void stop_here() { __asm__ volatile("int3"); }
 static NOINLINE void halt() { __asm__ volatile("hlt"); }
 
 static u32 seen_code;
-static u64 seen_kind, seen_address;
+static word seen_kind, seen_address;
 static NOINLINE int note(void *raw, int answer) {
     Pointers *p = (Pointers *)raw;
     seen_code = p->record->code;
@@ -123,8 +147,10 @@ static NOINLINE int guarded(int which) {
             case 5: stop_here(); break;
             case 6: halt(); break;
             case 7: strlen((const char *)0x30); break;
-            case 8: { u64 args[2] = { 11, 22 }; RaiseException(0xE0001234, 0, 2, args); break; }
+            case 8: { word args[2] = { 11, 22 }; RaiseException(0xE0001234, 0, 2, args); break; }
+#ifndef _M_IX86
             case 9: read_at(0x8000000000000000ull); break;
+#endif
             case 10: ((void (*)())0x40)(); break;
         }
         return 0;
@@ -143,7 +169,9 @@ static NOINLINE void faults() {
     check(guarded(6) == (int)0xC0000096, "a privileged instruction");
     check(guarded(7) == (int)0xC0000005 && seen_address == 0x30, "a bad pointer given to a library function comes back to the caller");
     check(guarded(8) == (int)0xE0001234 && seen_kind == 11 && seen_address == 22, "RaiseException brings its arguments");
+#ifndef _M_IX86
     check(guarded(9) == (int)0xC0000005 && seen_kind == 0 && seen_address == ~0ull, "an address that is not canonical");
+#endif
     check(guarded(10) == (int)0xC0000005 && seen_kind == 8 && seen_address == 0x40, "a call to nowhere");
     check(guarded(11) == 0 && seen_code == 0, "nothing happens when nothing goes wrong");
 }
@@ -185,14 +213,18 @@ static NOINLINE int skip_ud2(void *raw) {
     return -1;
 }
 
-static NOINLINE u64 ud2_with_rbx(u64 v) {
-    u64 out;
+static NOINLINE word ud2_with_rbx(word v) {
+    word out;
+#ifdef _M_IX86
+    __asm__ volatile("movl %1, %%ebx\n ud2\n movl %%ebx, %0" : "=r"(out) : "r"(v) : "ebx");
+#else
     __asm__ volatile("movq %1, %%rbx\n ud2\n movq %%rbx, %0" : "=r"(out) : "r"(v) : "rbx");
+#endif
     return out;
 }
 
-static NOINLINE u64 resumed() {
-    u64 r = 0;
+static NOINLINE word resumed() {
+    word r = 0;
     __try {
         r = ud2_with_rbx(40);
     } __except (skip_ud2(_exception_info())) {
@@ -204,7 +236,7 @@ static NOINLINE u64 resumed() {
 static NOINLINE int commit(void *raw, u8 *page) {
     Pointers *p = (Pointers *)raw;
     u32 old;
-    if (p->record->code != 0xC0000005 || p->record->information[1] != (u64)page + 8) return 0;
+    if (p->record->code != 0xC0000005 || p->record->information[1] != (word)page + 8) return 0;
     return VirtualProtect(page, 4096, 4, &old) ? -1 : 0;
 }
 
@@ -215,7 +247,7 @@ static NOINLINE void resuming() {
     check(VirtualProtect(page, 4096, 2, &old) && old == 4, "a page of data is made read-only");
     bool caught = false;
     __try {
-        write_at((u64)page + 8, 77);
+        write_at((word)page + 8, 77);
     } __except (commit(_exception_info(), page)) {
         caught = true;
     }
@@ -280,7 +312,7 @@ static NOINLINE void noncontinuable() {
     trace_count = 0;
 }
 
-static NOINLINE long vectored(Pointers *p) {
+static NOINLINE long API vectored(Pointers *p) {
     if (p->record->code == 0xE0000006) {
         mark(1);
         return -1;
@@ -593,7 +625,7 @@ static u32 __stdcall thrower(void *raw) {
     int sum = 0;
     for (int i = 0; i < 300; i++) {
         try {
-            Counted c((int)(u64)raw);
+            Counted c((int)(word)raw);
             throw c;
         } catch (Counted &c) {
             sum += c.v;
@@ -607,7 +639,7 @@ static u32 __stdcall thread_body(void *raw) {
     int sum = 0;
     for (int i = 0; i < 300; i++) {
         try {
-            if (i & 1) throw (int)(u64)raw;
+            if (i & 1) throw (int)(word)raw;
             guarded(2);
             sum += 1;
         } catch (int v) {
@@ -620,7 +652,7 @@ static u32 __stdcall thread_body(void *raw) {
 
 static NOINLINE void threads() {
     void *h[4];
-    for (u64 i = 0; i < 4; i++) h[i] = CreateThread(0, 0, (void *)thread_body, (void *)(i + 1), 0, 0);
+    for (word i = 0; i < 4; i++) h[i] = CreateThread(0, 0, (void *)thread_body, (void *)(i + 1), 0, 0);
     for (int i = 0; i < 4; i++) {
         WaitForSingleObject(h[i], 60000);
         CloseHandle(h[i]);
@@ -655,7 +687,7 @@ static void on_segv(int sig) {
     ExitProcess(failures ? 1 : 12);
 }
 
-static long unhandled(Pointers *p) {
+static long API unhandled(Pointers *p) {
     say(p->record->code == 0xC0000005 ? "unhandled filter ran\r\n" : "unhandled filter: wrong code\r\n");
     signal(11, (void *)on_segv);
     _seh_filter_exe(p->record->code, p);

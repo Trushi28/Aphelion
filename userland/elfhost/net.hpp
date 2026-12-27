@@ -65,7 +65,7 @@ struct Parts {
 
     i64 at(u32 i, Vector* out) const {
         if (!list) *out = one;
-        else if (!mem::get(list + i * sizeof(Vector), out)) return EFAULT;
+        else if (!mem::get(list + i * mem::bytes_of<Vector>(), out)) return EFAULT;
         return static_cast<i64>(out->bytes) < 0 ? EINVAL : 0;
     }
     i64 total(u64* bytes) const {
@@ -702,11 +702,11 @@ inline i64 messages(Thread& t, File& f, u64 list, u32 count, u32 flags, u64 limi
     }
     count = static_cast<u32>(least(count, MOST_MESSAGES));
     for (u32 i = 0; i < count; ++i) {
-        const u64 at = list + i * sizeof(ManyMessage);
+        const u64 at = list + i * mem::bytes_of<ManyMessage>();
         const bool later = i && !out && (flags & ONE_IS_ENOUGH);
         const i64 n = message(t, f, at, (flags & ~ONE_IS_ENOUGH) | (later ? NO_WAIT : 0), out);
         if (n < 0) return i ? static_cast<i64>(i) : n;
-        if (!mem::put(at + sizeof(Message), static_cast<u32>(n))) return EFAULT;
+        if (!mem::put(at + mem::bytes_of<Message>(), static_cast<u32>(n))) return EFAULT;
         if (os::clock_ns() >= deadline) return i + 1;
     }
     return count;
@@ -738,17 +738,19 @@ inline u32* number_of(Socket& s, u64 level, u64 name) {
     return level != 0 ? nullptr : name == 1 ? &s.set.service : name == 10 ? &s.set.discover : nullptr;
 }
 
-constexpr u64 SOCKET_LEVEL = 1, KIND = 3, ERROR = 4, SEND_ROOM = 7, READ_ROOM = 8, LINGER = 13, READ_LIMIT = 20, WRITE_LIMIT = 21, LISTENS = 30, PROTOCOL = 38, FAMILY = 39;
+constexpr u64 SOCKET_LEVEL = 1, KIND = 3, ERROR = 4, SEND_ROOM = 7, READ_ROOM = 8, LINGER = 13, READ_LIMIT = 20, WRITE_LIMIT = 21, LISTENS = 30, PROTOCOL = 38, FAMILY = 39, LARGE_READ_LIMIT = 66, LARGE_WRITE_LIMIT = 67;
 
 inline i64 set_option(File& f, u64 level, u64 name, u64 at, u32 bytes) {
     Socket& s = of(f);
     if (level == TCP && s.type != STREAM) return ENOPROTOOPT;
+    const bool large = level == SOCKET_LEVEL && (name == LARGE_READ_LIMIT || name == LARGE_WRITE_LIMIT);
+    if (large) name = name == LARGE_READ_LIMIT ? READ_LIMIT : WRITE_LIMIT;
     if (level == SOCKET_LEVEL && (name == READ_LIMIT || name == WRITE_LIMIT)) {
-        i64 time[2];
-        if (bytes < sizeof(time)) return EINVAL;
-        if (!mem::get(at, &time)) return EFAULT;
-        if (time[1] < 0 || time[1] >= 1000000) return EDOM;
-        const u64 limit = time[0] < 0 ? 1 : least(static_cast<u64>(time[0]), 1ull << 32) * 1000000000 + static_cast<u64>(time[1]) * 1000;
+        Timespec time;
+        if (bytes < (large ? sizeof(time) : mem::bytes_of<Timespec>())) return EINVAL;
+        if (!mem::get(large && mem::g.narrow ? at | shape::LARGE : at, &time)) return EFAULT;
+        if (time.nanoseconds < 0 || time.nanoseconds >= 1000000) return EDOM;
+        const u64 limit = time.seconds < 0 ? 1 : least(static_cast<u64>(time.seconds), 1ull << 32) * 1000000000 + static_cast<u64>(time.nanoseconds) * 1000;
         (name == READ_LIMIT ? s.set.read_limit : s.set.write_limit) = limit ? limit : NEVER;
         return 0;
     }
@@ -817,10 +819,19 @@ inline i64 get_option(File& f, u64 level, u64 name, u64 at, u64 length_at) {
                 bytes = 8;
                 break;
             case READ_LIMIT:
-            case WRITE_LIMIT: {
-                const u64 limit = name == READ_LIMIT ? s.set.read_limit : s.set.write_limit;
-                out.time[0] = limit == NEVER ? 0 : static_cast<i64>(limit / 1000000000);
-                out.time[1] = limit == NEVER ? 0 : static_cast<i64>(limit % 1000000000 / 1000);
+            case WRITE_LIMIT:
+            case LARGE_READ_LIMIT:
+            case LARGE_WRITE_LIMIT: {
+                const u64 limit = name == READ_LIMIT || name == LARGE_READ_LIMIT ? s.set.read_limit : s.set.write_limit;
+                const Timespec time{ limit == NEVER ? 0 : static_cast<i64>(limit / 1000000000), limit == NEVER ? 0 : static_cast<i64>(limit % 1000000000 / 1000) };
+                if (mem::g.narrow && name <= WRITE_LIMIT) {
+                    out.number[0] = static_cast<i32>(time.seconds);
+                    out.number[1] = static_cast<i32>(time.nanoseconds);
+                    bytes = 8;
+                    break;
+                }
+                out.time[0] = time.seconds;
+                out.time[1] = time.nanoseconds;
                 bytes = 16;
                 break;
             }

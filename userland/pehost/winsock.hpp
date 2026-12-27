@@ -19,7 +19,7 @@ constexpr u32 MSG_OOB = 1, MSG_PEEK = 2, MSG_WAITALL = 8;
 constexpr u32 MOST_OUTSIDE = 1472;
 constexpr u32 FD_SET_LIMIT = 4096;
 constexpr u32 ADDRESS_MARGIN = 16;
-constexpr u64 INVALID_SOCKET = ~0ull;
+constexpr uptr INVALID_SOCKET = ~static_cast<uptr>(0);
 constexpr u32 WAKES = plug::READS | plug::ENDED | plug::GONE | plug::WRONG;
 
 static_assert(IO_READABLE == handleabi::WAIT_READABLE && IO_WRITABLE == handleabi::WAIT_WRITABLE && IO_HANGUP == handleabi::WAIT_HANGUP);
@@ -59,7 +59,7 @@ struct Part {
     u32 length;
     u8* at;
 };
-static_assert(sizeof(Address) == 16 && sizeof(Part) == 16);
+static_assert(sizeof(Address) == 16 && sizeof(Part) == 2 * sizeof(void*));
 
 enum class Kind : u8 { Read, Write, Accept, Connect };
 
@@ -898,12 +898,12 @@ inline i32 host_named(const char* name, bool digits_only, names::Answer* to) {
 
 struct AddrInfo {
     i32 flags, family, type, protocol;
-    u64 length;
+    uptr length;
     void* name;
     Address* address;
     AddrInfo* next;
 };
-static_assert(sizeof(AddrInfo) == 48);
+static_assert(sizeof(AddrInfo) == (sizeof(void*) == 8 ? 48 : 32));
 
 inline void drop_info(AddrInfo* list) {
     while (list) {
@@ -976,8 +976,13 @@ struct HostEntry {
 struct ServiceEntry {
     char* name;
     char** aliases;
+#ifdef __i386__
+    i16 port;
+    char* protocol;
+#else
     char* protocol;
     i16 port;
+#endif
 };
 struct ProtocolEntry {
     char* name;
@@ -993,7 +998,7 @@ struct Books {
     ProtocolEntry protocol;
     char text[16];
 };
-static_assert(sizeof(HostEntry) == 32 && sizeof(ServiceEntry) == 32);
+static_assert(sizeof(HostEntry) == 4 * sizeof(void*) && sizeof(ServiceEntry) == 4 * sizeof(void*));
 
 inline Books* books() {
     Books*& mine = g_net.books[&sync::current() - sync::g_sync.slots];
@@ -1023,7 +1028,10 @@ inline ServiceEntry* service_entry(const names::Service* s, const char* protocol
         return nullptr;
     }
     const bool lines = protocol ? names::same(protocol, "tcp") : s->lines;
-    b->service = { const_cast<char*>(s->name), &b->none, const_cast<char*>(lines ? "tcp" : "udp"), static_cast<i16>(s->port << 8 | s->port >> 8) };
+    b->service.name = const_cast<char*>(s->name);
+    b->service.aliases = &b->none;
+    b->service.protocol = const_cast<char*>(lines ? "tcp" : "udp");
+    b->service.port = static_cast<i16>(s->port << 8 | s->port >> 8);
     return &b->service;
 }
 
@@ -1068,14 +1076,14 @@ inline i32 name_info(const Address* a, i32 bytes, char* host, u32 host_room, cha
 
 struct FdSet {
     u32 count;
-    u64 list[1];
+    uptr list[1];
 };
 struct PollEntry {
-    u64 socket;
+    uptr socket;
     i16 wanted;
     i16 got;
 };
-static_assert(sizeof(PollEntry) == 16);
+static_assert(sizeof(PollEntry) == 2 * sizeof(void*));
 
 inline i32 choose(FdSet* read, FdSet* write, FdSet* odd, u64 limit) {
     FdSet* const sets[3] = { read, write, odd };
@@ -1150,7 +1158,7 @@ inline i32 poll(PollEntry* list, u32 count, i32 milliseconds) {
             for (u32 i = 0; i < count; ++i) {
                 PollEntry& e = list[i];
                 e.got = 0;
-                if (e.socket == INVALID_SOCKET || static_cast<i64>(e.socket) < 0) continue;
+                if (e.socket == INVALID_SOCKET || static_cast<i64>(static_cast<iptr>(e.socket)) < 0) continue;
                 const i32 index = io::socket_of(e.socket);
                 if (index == io::NONE) {
                     e.got = 4;
@@ -1445,11 +1453,18 @@ inline i32 set_unblocked(Socket& s, u32 on) {
 }
 
 struct WsaData {
+#ifdef __i386__
+    u16 version, highest;
+    char description[257], status[129];
+    u16 sockets, letter;
+    char* vendor;
+#else
     u16 version, highest, sockets, letter;
     char* vendor;
     char description[257], status[129];
+#endif
 };
-static_assert(sizeof(WsaData) == 408);
+static_assert(sizeof(WsaData) == (sizeof(void*) == 8 ? 408 : 400));
 
 PEHOST_WINAPI inline i32 WSAStartup(u16 wanted, WsaData* out) {
     if (!out) return winsock::EFAULT;
@@ -1480,7 +1495,7 @@ PEHOST_WINAPI inline i32 WSACleanup() {
 PEHOST_WINAPI inline i32 WSAGetLastError() { return static_cast<i32>(last_error()); }
 PEHOST_WINAPI inline void WSASetLastError(i32 error) { set_last_error(static_cast<u32>(error)); }
 
-PEHOST_WINAPI inline u64 WSASocketW(i32 family, i32 type, i32 protocol, const winsock::Protocol* about, u32, u32 flags) {
+PEHOST_WINAPI inline uptr WSASocketW(i32 family, i32 type, i32 protocol, const winsock::Protocol* about, u32, u32 flags) {
     using namespace winsock;
     auto no = [](i32 e) {
         set_last_error(static_cast<u32>(e));
@@ -1508,10 +1523,10 @@ PEHOST_WINAPI inline u64 WSASocketW(i32 family, i32 type, i32 protocol, const wi
     }
     return handle;
 }
-PEHOST_WINAPI inline u64 WSASocketA(i32 family, i32 type, i32 protocol, const winsock::Protocol* about, u32 group, u32 flags) { return WSASocketW(family, type, protocol, about, group, flags); }
-PEHOST_WINAPI inline u64 socket(i32 family, i32 type, i32 protocol) { return WSASocketW(family, type, protocol, nullptr, 0, 1); }
+PEHOST_WINAPI inline uptr WSASocketA(i32 family, i32 type, i32 protocol, const winsock::Protocol* about, u32 group, u32 flags) { return WSASocketW(family, type, protocol, about, group, flags); }
+PEHOST_WINAPI inline uptr socket(i32 family, i32 type, i32 protocol) { return WSASocketW(family, type, protocol, nullptr, 0, 1); }
 
-PEHOST_WINAPI inline i32 closesocket(u64 handle) {
+PEHOST_WINAPI inline i32 closesocket(uptr handle) {
     {
         winsock::Use s(handle);
         if (!s) return -1;
@@ -1519,14 +1534,14 @@ PEHOST_WINAPI inline i32 closesocket(u64 handle) {
     return CloseHandle(handle) ? 0 : winsock::fail(winsock::ENOTSOCK);
 }
 
-PEHOST_WINAPI inline i32 bind(u64 handle, const void* address, i32 bytes) {
+PEHOST_WINAPI inline i32 bind(uptr handle, const void* address, i32 bytes) {
     winsock::Use s(handle);
     if (!s) return -1;
     sync::Host guard;
     return deeds::done(deeds::bind_to(*s, address, bytes));
 }
 
-PEHOST_WINAPI inline i32 listen(u64 handle, i32) {
+PEHOST_WINAPI inline i32 listen(uptr handle, i32) {
     using namespace winsock;
     Use s(handle);
     if (!s) return -1;
@@ -1540,7 +1555,7 @@ PEHOST_WINAPI inline i32 listen(u64 handle, i32) {
     return deeds::done(e);
 }
 
-PEHOST_WINAPI inline u64 accept(u64 handle, winsock::Address* from, i32* bytes) {
+PEHOST_WINAPI inline uptr accept(uptr handle, winsock::Address* from, i32* bytes) {
     using namespace winsock;
     Use s(handle);
     if (!s) return INVALID_SOCKET;
@@ -1553,13 +1568,13 @@ PEHOST_WINAPI inline u64 accept(u64 handle, winsock::Address* from, i32* bytes) 
     if (error) fail(error);
     return made;
 }
-PEHOST_WINAPI inline u64 WSAAccept(u64 handle, winsock::Address* from, i32* bytes, void* judge, u64) {
+PEHOST_WINAPI inline uptr WSAAccept(uptr handle, winsock::Address* from, i32* bytes, void* judge, uptr) {
     if (!judge) return accept(handle, from, bytes);
     winsock::fail(winsock::EOPNOTSUPP);
     return winsock::INVALID_SOCKET;
 }
 
-PEHOST_WINAPI inline i32 connect(u64 handle, const void* address, i32 bytes) {
+PEHOST_WINAPI inline i32 connect(uptr handle, const void* address, i32 bytes) {
     using namespace winsock;
     Use s(handle);
     if (!s) return -1;
@@ -1568,20 +1583,20 @@ PEHOST_WINAPI inline i32 connect(u64 handle, const void* address, i32 bytes) {
     if (const i32 e = read_address(address, bytes, &to)) return fail(e);
     return deeds::done(winsock::connect(*s, to));
 }
-PEHOST_WINAPI inline i32 WSAConnect(u64 handle, const void* address, i32 bytes, const void* say, void* hear, const void*, const void*) {
+PEHOST_WINAPI inline i32 WSAConnect(uptr handle, const void* address, i32 bytes, const void* say, void* hear, const void*, const void*) {
     return say || hear ? winsock::fail(winsock::EOPNOTSUPP) : connect(handle, address, bytes);
 }
 
-PEHOST_WINAPI inline i32 shutdown(u64 handle, i32 how) {
+PEHOST_WINAPI inline i32 shutdown(uptr handle, i32 how) {
     winsock::Use s(handle);
     if (!s) return -1;
     sync::Host guard;
     return deeds::done(deeds::stop(*s, how));
 }
-PEHOST_WINAPI inline i32 WSASendDisconnect(u64 handle, const void* say) { return say ? winsock::fail(winsock::EOPNOTSUPP) : shutdown(handle, 1); }
-PEHOST_WINAPI inline i32 WSARecvDisconnect(u64 handle, void* hear) { return hear ? winsock::fail(winsock::EOPNOTSUPP) : shutdown(handle, 0); }
+PEHOST_WINAPI inline i32 WSASendDisconnect(uptr handle, const void* say) { return say ? winsock::fail(winsock::EOPNOTSUPP) : shutdown(handle, 1); }
+PEHOST_WINAPI inline i32 WSARecvDisconnect(uptr handle, void* hear) { return hear ? winsock::fail(winsock::EOPNOTSUPP) : shutdown(handle, 0); }
 
-PEHOST_WINAPI inline i32 WSARecvFrom(u64 handle, const winsock::Part* parts, u32 count, u32* moved, u32* flags, winsock::Address* from, i32* bytes, Overlapped* ov, const void* routine) {
+PEHOST_WINAPI inline i32 WSARecvFrom(uptr handle, const winsock::Part* parts, u32 count, u32* moved, u32* flags, winsock::Address* from, i32* bytes, Overlapped* ov, const void* routine) {
     using namespace winsock;
     Use s(handle);
     if (!s) return -1;
@@ -1589,10 +1604,10 @@ PEHOST_WINAPI inline i32 WSARecvFrom(u64 handle, const winsock::Part* parts, u32
     if (routine) return fail(EOPNOTSUPP);
     return deeds::done(receive(*s, parts, count, flags, moved, from, bytes, ov));
 }
-PEHOST_WINAPI inline i32 WSARecv(u64 handle, const winsock::Part* parts, u32 count, u32* moved, u32* flags, Overlapped* ov, const void* routine) {
+PEHOST_WINAPI inline i32 WSARecv(uptr handle, const winsock::Part* parts, u32 count, u32* moved, u32* flags, Overlapped* ov, const void* routine) {
     return WSARecvFrom(handle, parts, count, moved, flags, nullptr, nullptr, ov, routine);
 }
-PEHOST_WINAPI inline i32 recvfrom(u64 handle, u8* at, i32 length, i32 flags, winsock::Address* from, i32* bytes) {
+PEHOST_WINAPI inline i32 recvfrom(uptr handle, u8* at, i32 length, i32 flags, winsock::Address* from, i32* bytes) {
     using namespace winsock;
     Use s(handle);
     if (!s) return -1;
@@ -1602,9 +1617,9 @@ PEHOST_WINAPI inline i32 recvfrom(u64 handle, u8* at, i32 length, i32 flags, win
     const i32 e = receive(*s, &part, 1, &how, &moved, from, bytes, nullptr);
     return e ? fail(e) : static_cast<i32>(moved);
 }
-PEHOST_WINAPI inline i32 recv(u64 handle, u8* at, i32 length, i32 flags) { return recvfrom(handle, at, length, flags, nullptr, nullptr); }
+PEHOST_WINAPI inline i32 recv(uptr handle, u8* at, i32 length, i32 flags) { return recvfrom(handle, at, length, flags, nullptr, nullptr); }
 
-PEHOST_WINAPI inline i32 WSASendTo(u64 handle, const winsock::Part* parts, u32 count, u32* moved, u32 flags, const void* to, i32 bytes, Overlapped* ov, const void* routine) {
+PEHOST_WINAPI inline i32 WSASendTo(uptr handle, const winsock::Part* parts, u32 count, u32* moved, u32 flags, const void* to, i32 bytes, Overlapped* ov, const void* routine) {
     using namespace winsock;
     Use s(handle);
     if (!s) return -1;
@@ -1615,16 +1630,16 @@ PEHOST_WINAPI inline i32 WSASendTo(u64 handle, const winsock::Part* parts, u32 c
         if (const i32 e = read_address(to, bytes, &place)) return fail(e);
     return deeds::done(send_all(*s, parts, count, flags, moved, aimed ? &place : nullptr, ov));
 }
-PEHOST_WINAPI inline i32 WSASend(u64 handle, const winsock::Part* parts, u32 count, u32* moved, u32 flags, Overlapped* ov, const void* routine) {
+PEHOST_WINAPI inline i32 WSASend(uptr handle, const winsock::Part* parts, u32 count, u32* moved, u32 flags, Overlapped* ov, const void* routine) {
     return WSASendTo(handle, parts, count, moved, flags, nullptr, 0, ov, routine);
 }
-PEHOST_WINAPI inline i32 sendto(u64 handle, const u8* at, i32 length, i32 flags, const void* to, i32 bytes) {
+PEHOST_WINAPI inline i32 sendto(uptr handle, const u8* at, i32 length, i32 flags, const void* to, i32 bytes) {
     if (length < 0) return winsock::fail(winsock::EFAULT);
     const winsock::Part part{ static_cast<u32>(length), const_cast<u8*>(at) };
     u32 moved = 0;
     return WSASendTo(handle, &part, 1, &moved, static_cast<u32>(flags), to, bytes, nullptr, nullptr) ? -1 : static_cast<i32>(moved);
 }
-PEHOST_WINAPI inline i32 send(u64 handle, const u8* at, i32 length, i32 flags) { return sendto(handle, at, length, flags, nullptr, 0); }
+PEHOST_WINAPI inline i32 send(uptr handle, const u8* at, i32 length, i32 flags) { return sendto(handle, at, length, flags, nullptr, 0); }
 
 struct SocketPatience {
     i32 seconds, millionths;
@@ -1637,13 +1652,13 @@ PEHOST_WINAPI inline i32 select(i32, winsock::FdSet* read, winsock::FdSet* write
 PEHOST_WINAPI inline i32 WSAPoll(winsock::PollEntry* list, u32 count, i32 milliseconds) {
     return winsock::g_net.started ? winsock::poll(list, count, milliseconds) : winsock::fail(winsock::NOTINITIALISED);
 }
-PEHOST_WINAPI inline i32 __WSAFDIsSet(u64 handle, const winsock::FdSet* set) {
+PEHOST_WINAPI inline i32 __WSAFDIsSet(uptr handle, const winsock::FdSet* set) {
     for (u32 i = 0; set && i < set->count; ++i)
         if (set->list[i] == handle) return 1;
     return 0;
 }
 
-PEHOST_WINAPI inline i32 getsockname(u64 handle, void* at, i32* bytes) {
+PEHOST_WINAPI inline i32 getsockname(uptr handle, void* at, i32* bytes) {
     using namespace winsock;
     Use s(handle);
     if (!s) return -1;
@@ -1653,7 +1668,7 @@ PEHOST_WINAPI inline i32 getsockname(u64 handle, void* at, i32* bytes) {
     if (s->plug.phase == Phase::Fresh) return fail(EINVAL);
     return deeds::done(write_address(at, bytes, s->type == LETTERS && s->plug.aimed ? s->plug.seen : s->plug.here));
 }
-PEHOST_WINAPI inline i32 getpeername(u64 handle, void* at, i32* bytes) {
+PEHOST_WINAPI inline i32 getpeername(uptr handle, void* at, i32* bytes) {
     using namespace winsock;
     Use s(handle);
     if (!s) return -1;
@@ -1664,20 +1679,20 @@ PEHOST_WINAPI inline i32 getpeername(u64 handle, void* at, i32* bytes) {
     return deeds::done(write_address(at, bytes, s->plug.there));
 }
 
-PEHOST_WINAPI inline i32 setsockopt(u64 handle, i32 level, i32 name, const void* value, i32 bytes) {
+PEHOST_WINAPI inline i32 setsockopt(uptr handle, i32 level, i32 name, const void* value, i32 bytes) {
     winsock::Use s(handle);
     if (!s) return -1;
     sync::Host guard;
     return deeds::done(deeds::set_option(*s, level, name, value, bytes));
 }
-PEHOST_WINAPI inline i32 getsockopt(u64 handle, i32 level, i32 name, void* value, i32* bytes) {
+PEHOST_WINAPI inline i32 getsockopt(uptr handle, i32 level, i32 name, void* value, i32* bytes) {
     winsock::Use s(handle);
     if (!s) return -1;
     sync::Host guard;
     return deeds::done(deeds::get_option(*s, level, name, value, bytes));
 }
 
-PEHOST_WINAPI inline i32 AcceptEx(u64 door, u64 visitor, u8* out, u32 data, u32 near_room, u32 far_room, u32* moved, Overlapped* ov) {
+PEHOST_WINAPI inline i32 AcceptEx(uptr door, uptr visitor, u8* out, u32 data, u32 near_room, u32 far_room, u32* moved, Overlapped* ov) {
     using namespace winsock;
     Use s(door), to(visitor);
     if (!s || !to) return 0;
@@ -1707,7 +1722,7 @@ PEHOST_WINAPI inline void GetAcceptExSockaddrs(u8* out, u32 data, u32 near_room,
     *near_bytes = *far_bytes = sizeof(winsock::Address);
 }
 
-PEHOST_WINAPI inline i32 ConnectEx(u64 handle, const void* address, i32 bytes, u8* first, u32 length, u32* moved, Overlapped* ov) {
+PEHOST_WINAPI inline i32 ConnectEx(uptr handle, const void* address, i32 bytes, u8* first, u32 length, u32* moved, Overlapped* ov) {
     using namespace winsock;
     Use s(handle);
     if (!s) return 0;
@@ -1738,7 +1753,7 @@ struct KeepAlive {
     u32 on, idle, between;
 };
 
-PEHOST_WINAPI inline i32 ioctlsocket(u64 handle, i32 what, u32* value) {
+PEHOST_WINAPI inline i32 ioctlsocket(uptr handle, i32 what, u32* value) {
     using namespace winsock;
     Use s(handle);
     if (!s) return -1;
@@ -1752,7 +1767,7 @@ PEHOST_WINAPI inline i32 ioctlsocket(u64 handle, i32 what, u32* value) {
     }
 }
 
-PEHOST_WINAPI inline i32 WSAIoctl(u64 handle, u32 what, const void* in, u32 in_bytes, void* out, u32 out_bytes, u32* moved, Overlapped* ov, const void* routine) {
+PEHOST_WINAPI inline i32 WSAIoctl(uptr handle, u32 what, const void* in, u32 in_bytes, void* out, u32 out_bytes, u32* moved, Overlapped* ov, const void* routine) {
     using namespace winsock;
     static constexpr struct { u8 id[16]; void* at; } EXTRAS[] = {
         { { 0xf1, 0x7d, 0x36, 0xb5, 0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92 }, nullptr },
@@ -1767,13 +1782,13 @@ PEHOST_WINAPI inline i32 WSAIoctl(u64 handle, u32 what, const void* in, u32 in_b
     if (!moved) return fail(EFAULT);
     *moved = 0;
     if (what == 0xC8000006) {
-        if (!in || in_bytes < 16 || !out || out_bytes < 8) return fail(EFAULT);
+        if (!in || in_bytes < 16 || !out || out_bytes < sizeof(void*)) return fail(EFAULT);
         for (u32 i = 0; i < 4; ++i) {
             u32 same = 0;
             while (same < 16 && EXTRAS[i].id[same] == static_cast<const u8*>(in)[same]) ++same;
             if (same < 16) continue;
             *static_cast<void**>(out) = doors[i];
-            *moved = 8;
+            *moved = sizeof(void*);
             return 0;
         }
         return fail(EINVAL);
@@ -1804,7 +1819,7 @@ PEHOST_WINAPI inline i32 WSAIoctl(u64 handle, u32 what, const void* in, u32 in_b
     }
 }
 
-PEHOST_WINAPI inline i32 SetFileCompletionNotificationModes(u64 handle, u8 modes) {
+PEHOST_WINAPI inline i32 SetFileCompletionNotificationModes(uptr handle, u8 modes) {
     sync::Host guard;
     const i32 index = io::socket_of(handle);
     if (index == io::NONE || (modes & ~3)) return io::failed(modes & ~3 ? ERROR_INVALID_PARAMETER : ERROR_NOT_SUPPORTED);
@@ -1812,7 +1827,7 @@ PEHOST_WINAPI inline i32 SetFileCompletionNotificationModes(u64 handle, u8 modes
     return 1;
 }
 
-PEHOST_WINAPI inline i32 WSAGetOverlappedResult(u64 handle, Overlapped* ov, u32* moved, i32 wait, u32* flags) {
+PEHOST_WINAPI inline i32 WSAGetOverlappedResult(uptr handle, Overlapped* ov, u32* moved, i32 wait, u32* flags) {
     using namespace winsock;
     if (!ov || !moved || !flags) return fail(EFAULT) + 1;
     for (;;) {
@@ -1832,13 +1847,13 @@ PEHOST_WINAPI inline i32 WSAGetOverlappedResult(u64 handle, Overlapped* ov, u32*
     }
 }
 
-PEHOST_WINAPI inline u64 WSACreateEvent() { return CreateEventW(nullptr, 1, 0, nullptr); }
-PEHOST_WINAPI inline i32 WSACloseEvent(u64 event) { return CloseHandle(event); }
-PEHOST_WINAPI inline i32 WSASetEvent(u64 event) { return SetEvent(event); }
-PEHOST_WINAPI inline i32 WSAResetEvent(u64 event) { return ResetEvent(event); }
-PEHOST_WINAPI inline u32 WSAWaitForMultipleEvents(u32 count, const u64* events, i32 all, u32 milliseconds, i32 alertable) { return WaitForMultipleObjectsEx(count, events, all, milliseconds, alertable); }
+PEHOST_WINAPI inline uptr WSACreateEvent() { return CreateEventW(nullptr, 1, 0, nullptr); }
+PEHOST_WINAPI inline i32 WSACloseEvent(uptr event) { return CloseHandle(event); }
+PEHOST_WINAPI inline i32 WSASetEvent(uptr event) { return SetEvent(event); }
+PEHOST_WINAPI inline i32 WSAResetEvent(uptr event) { return ResetEvent(event); }
+PEHOST_WINAPI inline u32 WSAWaitForMultipleEvents(u32 count, const uptr* events, i32 all, u32 milliseconds, i32 alertable) { return WaitForMultipleObjectsEx(count, events, all, milliseconds, alertable); }
 
-PEHOST_WINAPI inline i32 WSAEventSelect(u64 handle, u64 event, i32 wanted) {
+PEHOST_WINAPI inline i32 WSAEventSelect(uptr handle, uptr event, i32 wanted) {
     using namespace winsock;
     Use s(handle);
     if (!s) return -1;
@@ -1866,7 +1881,7 @@ struct NetworkEvents {
     u32 happened;
     i32 code[winsock::FD_KINDS];
 };
-PEHOST_WINAPI inline i32 WSAEnumNetworkEvents(u64 handle, u64 event, NetworkEvents* out) {
+PEHOST_WINAPI inline i32 WSAEnumNetworkEvents(uptr handle, uptr event, NetworkEvents* out) {
     using namespace winsock;
     Use s(handle);
     if (!s) return -1;
@@ -1918,8 +1933,8 @@ const Char* show_address(i32 family, const void* address, Char* to, u64 room) {
     if (!deeds::give_text(text, to, room)) return fail(ERROR_INVALID_PARAMETER), nullptr;
     return to;
 }
-PEHOST_WINAPI inline const char* inet_ntop(i32 family, const void* address, char* to, u64 room) { return show_address(family, address, to, room); }
-PEHOST_WINAPI inline const u16* InetNtopW(i32 family, const void* address, u16* to, u64 room) { return show_address(family, address, to, room); }
+PEHOST_WINAPI inline const char* inet_ntop(i32 family, const void* address, char* to, uptr room) { return show_address(family, address, to, room); }
+PEHOST_WINAPI inline const u16* InetNtopW(i32 family, const void* address, u16* to, uptr room) { return show_address(family, address, to, room); }
 
 PEHOST_WINAPI inline i32 WSAAddressToStringA(const void* address, u32 bytes, const void*, char* to, u32* room) { return deeds::done(deeds::give_address(address, bytes, to, room)); }
 PEHOST_WINAPI inline i32 WSAAddressToStringW(const void* address, u32 bytes, const void*, u16* to, u32* room) { return deeds::done(deeds::give_address(address, bytes, to, room)); }

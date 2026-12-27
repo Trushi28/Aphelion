@@ -14,9 +14,13 @@ constexpr u64 MAX_DATA_BYTES = static_cast<u64>(userabi::MAX_DATA_PAGES) * PAGE;
 constexpr u64 MAX_FILE_BYTES = HEADER_BYTES + MAX_CODE_BYTES + MAX_DATA_BYTES;
 constexpr u32 SECTION_ALIGN = 16;
 constexpr u32 FLAG_HIGH = 1;
-constexpr u32 FLAG_MASK = FLAG_HIGH;
+constexpr u32 FLAG_NARROW = 2;
+constexpr u32 FLAG_MASK = FLAG_HIGH | FLAG_NARROW;
 
-constexpr u64 code_base(u32 flags) { return (flags & FLAG_HIGH) ? userabi::HIGH_CODE_BASE : userabi::CODE_BASE; }
+constexpr u64 code_base(u32 flags) {
+    if (flags & FLAG_NARROW) return userabi::NARROW_CODE_BASE;
+    return (flags & FLAG_HIGH) ? userabi::HIGH_CODE_BASE : userabi::CODE_BASE;
+}
 
 enum class Status : u8 {
     Ok = 0,
@@ -114,7 +118,7 @@ struct Parsed {
 constexpr bool range_ok(u64 off, u64 len, u64 total) { return off <= total && len <= total - off; }
 
 constexpr Status check_header(const Header& h, u64 file_size) {
-    if ((h.flags & ~FLAG_MASK) != 0) return Status::BadFlags;
+    if ((h.flags & ~FLAG_MASK) != 0 || h.flags == FLAG_MASK) return Status::BadFlags;
     if (h.code_bytes == 0) return Status::BadCodeRange;
     if (h.code_bytes > MAX_CODE_BYTES) return Status::CodeTooLarge;
     if (h.data_pages > userabi::MAX_DATA_PAGES) return Status::TooManyDataPages;

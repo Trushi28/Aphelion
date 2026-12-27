@@ -123,6 +123,10 @@ void thread_exit() { sys::thread_exit(0); }
 u32 thread_id() { return static_cast<u32>(sys::gettid()); }
 i64 set_fs(u64 base) { return sys::set_fs_base(base); }
 i64 set_gs(u64 base) { return sys::set_gs_base(base); }
+i64 set_narrow(u64 base) {
+    asm volatile("movl %0, %%ds\n\tmovl %0, %%es\n\tmovl %0, %%gs" : : "r"(static_cast<u32>(userabi::SELECTOR_USER_DATA)));
+    return sys::set_gs_base(base);
+}
 void exit(i64 status) { sys::exit(status); }
 
 void enter(trapabi::Record* record, const u8* floating) {

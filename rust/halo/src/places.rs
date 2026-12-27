@@ -6,8 +6,8 @@ const ELF: u32 = 0x464C_457F;
 const MACH: u32 = 0xFEED_FACF;
 
 /// Programs that work for others and are nothing to open.
-pub const HELPERS: [&str; 26] = [
-    "halo", "desk", "music", "settings", "helm", "scroll", "visit", "moons", "chorus", "comet", "cornea", "sextant", "sysfuzz", "pehost", "elfhost", "machhost", "hear", "record", "bring", "knock", "offer", "echo", "teb.exe", "tlscb.exe", "crt.exe", "ucrt.exe",
+pub const HELPERS: [&str; 30] = [
+    "halo", "desk", "music", "settings", "helm", "scroll", "visit", "moons", "chorus", "comet", "cornea", "sextant", "sysfuzz", "pehost", "pehost32", "argv32.exe", "procs32.exe", "typing32.exe", "elfhost", "machhost", "hear", "record", "bring", "knock", "offer", "echo", "teb.exe", "tlscb.exe", "crt.exe", "ucrt.exe",
 ];
 const SONGS: [&str; 2] = [".wav", ".tune"];
 const PICTURES: [&str; 7] = [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".ppm", ".webp"];

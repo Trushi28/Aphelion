@@ -1,5 +1,6 @@
 #include <cosmos/gdt.hpp>
 #include <cosmos/cpu.hpp>
+#include <cosmos/userabi.hpp>
 #include <cosmos/vmm.hpp>
 
 namespace gdt {
@@ -10,6 +11,7 @@ struct PACKED Table {
     Entry kdata;
     Entry udata;
     Entry ucode;
+    Entry ucode32;
     TssEntry tss;
 };
 
@@ -18,6 +20,9 @@ struct alignas(16) CoreState {
     Tss tss;
     CoreLocal local;
 };
+
+static_assert(__builtin_offsetof(Table, udata) == (userabi::SELECTOR_USER_DATA & ~7ull) && __builtin_offsetof(Table, ucode) == (userabi::SELECTOR_USER_CODE & ~7ull));
+static_assert(__builtin_offsetof(Table, ucode32) == (userabi::SELECTOR_USER_CODE32 & ~7ull) && __builtin_offsetof(Table, tss) == TSS_SEL);
 
 struct Seen { u64 gdt_base, tss_base, ist1, ist2, ist3; };
 
@@ -79,6 +84,7 @@ void init(u32 core) {
     set_entry(c.gdt.kdata, 0, 0xFFFFF, 0x92, 0xC0);
     set_entry(c.gdt.udata, 0, 0xFFFFF, 0xF2, 0xC0);
     set_entry(c.gdt.ucode, 0, 0xFFFFF, 0xFA, 0xA0);
+    set_entry(c.gdt.ucode32, 0, 0xFFFFF, 0xFA, 0xC0);
 
     __builtin_memset(&c.tss, 0, sizeof(c.tss));
     __builtin_memset(&c.local, 0, sizeof(c.local));

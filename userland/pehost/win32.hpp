@@ -24,9 +24,9 @@ constexpr u32 STD_ERROR = 0xFFFFFFF4u;
 constexpr u64 HANDLE_STDIN = 4;
 constexpr u64 HANDLE_STDOUT = 8;
 constexpr u64 HANDLE_STDERR = 12;
-constexpr u64 INVALID_HANDLE = ~0ull;
-constexpr u64 CURRENT_PROCESS = ~0ull;
-constexpr u64 CURRENT_THREAD = ~1ull;
+constexpr uptr INVALID_HANDLE = ~static_cast<uptr>(0);
+constexpr uptr CURRENT_PROCESS = ~static_cast<uptr>(0);
+constexpr uptr CURRENT_THREAD = ~static_cast<uptr>(1);
 constexpr u32 TLS_OUT_OF_INDEXES = 0xFFFFFFFFu;
 constexpr u32 HEAP_ZERO_MEMORY = 8;
 constexpr u32 HEAP_REALLOC_IN_PLACE_ONLY = 16;
@@ -42,36 +42,39 @@ constexpr u32 MAX_MODULE_PATH = 260;
 constexpr u32 MAX_COMMAND_LINE = 32768;
 
 struct CriticalSection {
-    u64 debug_info;
+    uptr debug_info;
     i32 lock_count;
     i32 recursion_count;
-    u64 owning_thread;
-    u64 lock_semaphore;
-    u64 spin_count;
+    uptr owning_thread;
+    uptr lock_semaphore;
+    uptr spin_count;
 };
 
-static_assert(sizeof(CriticalSection) == 40);
+static_assert(sizeof(CriticalSection) == (sizeof(void*) == 8 ? 40 : 24));
 
 struct MemoryBasicInformation {
-    u64 base_address;
-    u64 allocation_base;
+    uptr base_address;
+    uptr allocation_base;
     u32 allocation_protect;
+#ifndef __i386__
     u16 partition_id;
     u16 pad;
-    u64 region_size;
+#endif
+    uptr region_size;
     u32 state;
     u32 protect;
     u32 type;
+#ifndef __i386__
     u32 pad2;
+#endif
 };
 
-static_assert(sizeof(MemoryBasicInformation) == 48);
+static_assert(sizeof(MemoryBasicInformation) == (sizeof(void*) == 8 ? 48 : 28));
 
 struct UnicodeString {
     u16 length;
     u16 maximum;
-    u32 padding;
-    u64 buffer;
+    uptr buffer;
 };
 
 struct ProcessParameters {
@@ -79,25 +82,31 @@ struct ProcessParameters {
     u32 length;
     u32 flags;
     u32 debug_flags;
-    u64 console_handle;
+    uptr console_handle;
     u32 console_flags;
-    u32 padding;
-    u64 standard_input;
-    u64 standard_output;
-    u64 standard_error;
+    uptr standard_input;
+    uptr standard_output;
+    uptr standard_error;
     UnicodeString current_directory;
-    u64 current_directory_handle;
+    uptr current_directory_handle;
     UnicodeString dll_path;
     UnicodeString image_path_name;
     UnicodeString command_line;
-    u64 environment;
+    uptr environment;
 };
 
+#ifdef __i386__
+static_assert(sizeof(UnicodeString) == 8);
+static_assert(__builtin_offsetof(ProcessParameters, standard_input) == 0x18 && __builtin_offsetof(ProcessParameters, current_directory) == 0x24);
+static_assert(__builtin_offsetof(ProcessParameters, dll_path) == 0x30 && __builtin_offsetof(ProcessParameters, image_path_name) == 0x38);
+static_assert(__builtin_offsetof(ProcessParameters, command_line) == 0x40 && __builtin_offsetof(ProcessParameters, environment) == 0x48);
+#else
 static_assert(sizeof(UnicodeString) == 16);
 static_assert(__builtin_offsetof(ProcessParameters, flags) == 0x08 && __builtin_offsetof(ProcessParameters, standard_input) == 0x20);
 static_assert(__builtin_offsetof(ProcessParameters, current_directory) == 0x38 && __builtin_offsetof(ProcessParameters, dll_path) == 0x50);
 static_assert(__builtin_offsetof(ProcessParameters, image_path_name) == 0x60 && __builtin_offsetof(ProcessParameters, command_line) == 0x70);
 static_assert(__builtin_offsetof(ProcessParameters, environment) == 0x80);
+#endif
 
 namespace io {
 
@@ -156,7 +165,11 @@ inline bool code_page_ok(u32 cp) { return cp == CODEPAGE_ACP || cp == CODEPAGE_O
 
 inline Teb* current_teb() {
     Teb* t;
+#ifdef __i386__
+    asm volatile("movl %%fs:0x18, %0" : "=r"(t));
+#else
     asm volatile("movq %%gs:0x30, %0" : "=r"(t));
+#endif
     return t;
 }
 
@@ -206,11 +219,17 @@ inline u64 module_token(const char* name) {
 
 }
 
-inline void set_last_error(u32 code) { asm volatile("movl %0, %%gs:0x68" : : "r"(code) : "memory"); }
+#ifdef __i386__
+#define PEHOST_LAST_ERROR "%%fs:0x34"
+#else
+#define PEHOST_LAST_ERROR "%%gs:0x68"
+#endif
+
+inline void set_last_error(u32 code) { asm volatile("movl %0, " PEHOST_LAST_ERROR : : "r"(code) : "memory"); }
 
 inline u32 last_error() {
     u32 code;
-    asm volatile("movl %%gs:0x68, %0" : "=r"(code));
+    asm volatile("movl " PEHOST_LAST_ERROR ", %0" : "=r"(code));
     return code;
 }
 
@@ -257,8 +276,8 @@ inline void attach(Prepared& run, const ImportTable* imports, const Config& conf
     if (run.teb) {
         sync::Slot& main_slot = sync::g_sync.slots[0];
         main_slot.teb = run.teb;
-        main_slot.tls_array = reinterpret_cast<u64*>(run.teb->tls_pointer);
-        main_slot.fls = reinterpret_cast<u64*>(run.teb->fls_data);
+        main_slot.tls_array = reinterpret_cast<uptr*>(run.teb->tls_pointer);
+        main_slot.fls = reinterpret_cast<uptr*>(run.teb->fls_data);
         main_slot.support = run.support;
         main_slot.stack = run.stack_base;
         main_slot.stack_bytes = run.stack_bytes;
@@ -294,12 +313,12 @@ inline void attach(Prepared& run, const ImportTable* imports, const Config& conf
     w.standard[1] = pp.standard_output = HANDLE_STDOUT;
     w.standard[2] = pp.standard_error = HANDLE_STDERR;
     for (bool& i : w.standard_inherit) i = true;
-    pp.current_directory = UnicodeString{ 2, 4, 0, reinterpret_cast<u64>(w.root_wide) };
-    pp.dll_path = UnicodeString{ 0, 2, 0, reinterpret_cast<u64>(w.empty_environment) };
+    pp.current_directory = UnicodeString{ 2, 4, reinterpret_cast<uptr>(w.root_wide) };
+    pp.dll_path = UnicodeString{ 0, 2, reinterpret_cast<uptr>(w.empty_environment) };
     u16 image_units = static_cast<u16>(module_wide > 0 ? module_wide : 0);
-    pp.image_path_name = UnicodeString{ static_cast<u16>(image_units * 2), static_cast<u16>(MAX_MODULE_PATH * 2), 0, reinterpret_cast<u64>(w.module_path_wide) };
+    pp.image_path_name = UnicodeString{ static_cast<u16>(image_units * 2), static_cast<u16>(MAX_MODULE_PATH * 2), reinterpret_cast<uptr>(w.module_path_wide) };
     u16 command_units = static_cast<u16>(wide > 0 ? wide : 0);
-    pp.command_line = UnicodeString{ static_cast<u16>(command_units * 2), static_cast<u16>(command_units * 2 + 2), 0, reinterpret_cast<u64>(w.command_line_wide) };
+    pp.command_line = UnicodeString{ static_cast<u16>(command_units * 2), static_cast<u16>(command_units * 2 + 2), reinterpret_cast<uptr>(w.command_line_wide) };
     pp.environment = reinterpret_cast<u64>(w.empty_environment);
     run.peb->process_parameters = reinterpret_cast<u64>(&pp);
     run.peb->process_heap = reinterpret_cast<u64>(&w.heap);
@@ -334,7 +353,7 @@ PEHOST_WINAPI inline void ExitProcess(u32 code) {
     for (;;) asm volatile("ud2");
 }
 
-PEHOST_WINAPI inline u64 GetStdHandle(u32 which) {
+PEHOST_WINAPI inline uptr GetStdHandle(u32 which) {
     switch (which) {
         case STD_INPUT: return g_world.standard[0];
         case STD_OUTPUT: return g_world.standard[1];
@@ -345,9 +364,9 @@ PEHOST_WINAPI inline u64 GetStdHandle(u32 which) {
     }
 }
 
-inline i32 write_file_handle(u64 handle, const void* data, u32 length, u32* written, void* overlapped);
+inline i32 write_file_handle(uptr handle, const void* data, u32 length, u32* written, void* overlapped);
 
-PEHOST_WINAPI inline i32 WriteFile(u64 handle, const void* data, u32 length, u32* written, void* overlapped) {
+PEHOST_WINAPI inline i32 WriteFile(uptr handle, const void* data, u32 length, u32* written, void* overlapped) {
     if (written) *written = 0;
     if (handle != HANDLE_STDOUT && handle != HANDLE_STDERR) {
         if (handle == HANDLE_STDIN || handle == INVALID_HANDLE) {
@@ -372,9 +391,9 @@ PEHOST_WINAPI inline u32 GetLastError() { return last_error(); }
 
 PEHOST_WINAPI inline void SetLastError(u32 code) { set_last_error(code); }
 
-PEHOST_WINAPI inline u64 GetProcessHeap() { return reinterpret_cast<u64>(&g_world.heap); }
+PEHOST_WINAPI inline uptr GetProcessHeap() { return reinterpret_cast<u64>(&g_world.heap); }
 
-PEHOST_WINAPI inline void* HeapAlloc(u64 heap, u32 flags, u64 bytes) {
+PEHOST_WINAPI inline void* HeapAlloc(uptr heap, u32 flags, uptr bytes) {
     if (heap != GetProcessHeap()) {
         set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
@@ -392,7 +411,7 @@ PEHOST_WINAPI inline void* HeapAlloc(u64 heap, u32 flags, u64 bytes) {
     return p;
 }
 
-PEHOST_WINAPI inline i32 HeapFree(u64 heap, u32, void* p) {
+PEHOST_WINAPI inline i32 HeapFree(uptr heap, u32, void* p) {
     if (heap != GetProcessHeap()) {
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -405,7 +424,7 @@ PEHOST_WINAPI inline i32 HeapFree(u64 heap, u32, void* p) {
     return 1;
 }
 
-PEHOST_WINAPI inline void* HeapReAlloc(u64 heap, u32 flags, void* p, u64 bytes) {
+PEHOST_WINAPI inline void* HeapReAlloc(uptr heap, u32 flags, void* p, uptr bytes) {
     if (heap != GetProcessHeap()) {
         set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
@@ -432,10 +451,10 @@ PEHOST_WINAPI inline void* HeapReAlloc(u64 heap, u32 flags, void* p, u64 bytes) 
     return q;
 }
 
-PEHOST_WINAPI inline u64 HeapSize(u64 heap, u32, const void* p) {
+PEHOST_WINAPI inline uptr HeapSize(uptr heap, u32, const void* p) {
     if (heap != GetProcessHeap() || !g_world.heap.owns(p)) {
         set_last_error(heap != GetProcessHeap() ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER);
-        return ~0ull;
+        return ~static_cast<uptr>(0);
     }
     return g_world.heap.usable(p);
 }
@@ -571,7 +590,7 @@ PEHOST_WINAPI inline const char* GetCommandLineA() { return g_world.command_line
 
 PEHOST_WINAPI inline const u16* GetCommandLineW() { return g_world.command_line_wide ? g_world.command_line_wide : g_world.empty_environment; }
 
-PEHOST_WINAPI inline u64 GetModuleHandleA(const char* name) {
+PEHOST_WINAPI inline uptr GetModuleHandleA(const char* name) {
     sync::Loader guard;
     if (name == nullptr) return reinterpret_cast<u64>(g_world.image);
     u64 token = detail::module_token(name);
@@ -585,7 +604,7 @@ PEHOST_WINAPI inline u64 GetModuleHandleA(const char* name) {
     return token;
 }
 
-PEHOST_WINAPI inline u64 LoadLibraryA(const char* name) {
+PEHOST_WINAPI inline uptr LoadLibraryA(const char* name) {
     sync::Loader guard;
     if (name == nullptr) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -600,7 +619,7 @@ PEHOST_WINAPI inline u64 LoadLibraryA(const char* name) {
     return handle;
 }
 
-PEHOST_WINAPI inline u64 LoadLibraryW(const u16* name) {
+PEHOST_WINAPI inline uptr LoadLibraryW(const u16* name) {
     sync::Loader guard;
     if (name == nullptr) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -622,7 +641,7 @@ PEHOST_WINAPI inline u64 LoadLibraryW(const u16* name) {
     return LoadLibraryA(narrow);
 }
 
-PEHOST_WINAPI inline i32 FreeLibrary(u64 module) {
+PEHOST_WINAPI inline i32 FreeLibrary(uptr module) {
     sync::Loader guard;
     if (detail::module_name(module) != nullptr) return 1;
     i32 found = modules::find_base(module);
@@ -635,7 +654,7 @@ PEHOST_WINAPI inline i32 FreeLibrary(u64 module) {
     return 1;
 }
 
-PEHOST_WINAPI inline u64 GetModuleHandleW(const u16* name) {
+PEHOST_WINAPI inline uptr GetModuleHandleW(const u16* name) {
     sync::Loader guard;
     if (name == nullptr) return reinterpret_cast<u64>(g_world.image);
     u32 n = 0;
@@ -654,7 +673,7 @@ PEHOST_WINAPI inline u64 GetModuleHandleW(const u16* name) {
     return GetModuleHandleA(narrow);
 }
 
-PEHOST_WINAPI inline void* GetProcAddress(u64 module, const char* name) {
+PEHOST_WINAPI inline void* GetProcAddress(uptr module, const char* name) {
     sync::Loader guard;
     bool by_ordinal = reinterpret_cast<u64>(name) < 0x10000;
     const char* dll = detail::module_name(module);
@@ -681,7 +700,7 @@ PEHOST_WINAPI inline void* GetProcAddress(u64 module, const char* name) {
     return reinterpret_cast<void*>(address);
 }
 
-PEHOST_WINAPI inline u32 GetModuleFileNameA(u64 module, char* buffer, u32 size) {
+PEHOST_WINAPI inline u32 GetModuleFileNameA(uptr module, char* buffer, u32 size) {
     sync::Loader guard;
     const char* path = g_world.module_path;
     if (module != 0 && module != reinterpret_cast<u64>(g_world.image)) {
@@ -707,9 +726,9 @@ PEHOST_WINAPI inline u32 GetModuleFileNameA(u64 module, char* buffer, u32 size) 
     return length;
 }
 
-PEHOST_WINAPI inline u64 GetCurrentProcess() { return CURRENT_PROCESS; }
+PEHOST_WINAPI inline uptr GetCurrentProcess() { return CURRENT_PROCESS; }
 
-PEHOST_WINAPI inline u64 GetCurrentThread() { return CURRENT_THREAD; }
+PEHOST_WINAPI inline uptr GetCurrentThread() { return CURRENT_THREAD; }
 
 PEHOST_WINAPI inline u32 GetCurrentProcessId() { return static_cast<u32>(detail::current_teb()->client_process); }
 
@@ -736,17 +755,24 @@ PEHOST_WINAPI inline void Sleep(u32 milliseconds) {
     }
 }
 
-PEHOST_WINAPI inline u64 VirtualQuery(const void* address, MemoryBasicInformation* info, u64 length) {
+PEHOST_WINAPI inline uptr VirtualQuery(const void* address, MemoryBasicInformation* info, uptr length) {
     memory::Shown shown;
     if (length < sizeof(MemoryBasicInformation) || info == nullptr || !memory::query(reinterpret_cast<u64>(address), &shown)) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    *info = MemoryBasicInformation{ shown.base, shown.allocation, shown.allocation_protect, 0, 0, shown.bytes, shown.state, shown.protect, shown.type, 0 };
+    *info = MemoryBasicInformation{};
+    info->base_address = shown.base;
+    info->allocation_base = shown.allocation;
+    info->allocation_protect = shown.allocation_protect;
+    info->region_size = shown.bytes;
+    info->state = shown.state;
+    info->protect = shown.protect;
+    info->type = shown.type;
     return sizeof(MemoryBasicInformation);
 }
 
-PEHOST_WINAPI inline i32 VirtualProtect(void* address, u64 size, u32 protect, u32* old) {
+PEHOST_WINAPI inline i32 VirtualProtect(void* address, uptr size, u32 protect, u32* old) {
     u64 at = reinterpret_cast<u64>(address);
     if (old == nullptr) {
         set_last_error(998);

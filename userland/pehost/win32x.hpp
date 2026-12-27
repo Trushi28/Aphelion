@@ -60,7 +60,7 @@ struct EnvVar {
 
 struct Extra {
     FlsSlot fls[MAX_FLS];
-    u64 fallback_fls[MAX_FLS];
+    uptr fallback_fls[MAX_FLS];
     OpenFile files[MAX_OPEN_FILES];
     char delete_paths[MAX_OPEN_FILES][256];
     EnvVar env[MAX_ENV];
@@ -95,7 +95,7 @@ inline void close(u32 index);
 
 namespace io {
 
-inline bool transfer(u64* handle, void* buffer, u32 length, u32* moved, void* overlapped, bool write, i32* result);
+inline bool transfer(uptr* handle, void* buffer, u32 length, u32* moved, void* overlapped, bool write, i32* result);
 inline bool open_special(const char* name, u32 access, const void* security, u32 disposition, u32 flags, u64* handle);
 
 }
@@ -266,13 +266,13 @@ PEHOST_WINAPI inline void GetStartupInfoW(u8* info) {
 
 PEHOST_WINAPI inline void GetStartupInfoA(u8* info) { GetStartupInfoW(info); }
 
-PEHOST_WINAPI inline u64 EncodePointer(u64 p) { return p; }
+PEHOST_WINAPI inline uptr EncodePointer(uptr p) { return p; }
 
-PEHOST_WINAPI inline u64 DecodePointer(u64 p) { return p; }
+PEHOST_WINAPI inline uptr DecodePointer(uptr p) { return p; }
 
-PEHOST_WINAPI inline void InitializeSListHead(u64* head) { head[0] = head[1] = 0; }
+PEHOST_WINAPI inline void InitializeSListHead(uptr* head) { head[0] = head[1] = 0; }
 
-PEHOST_WINAPI inline u64 InterlockedPushEntrySList(u64* head, u64* entry) {
+PEHOST_WINAPI inline uptr InterlockedPushEntrySList(uptr* head, uptr* entry) {
     u64 old = head[0];
     entry[0] = old;
     head[0] = reinterpret_cast<u64>(entry);
@@ -280,22 +280,22 @@ PEHOST_WINAPI inline u64 InterlockedPushEntrySList(u64* head, u64* entry) {
     return old;
 }
 
-PEHOST_WINAPI inline u64 InterlockedPopEntrySList(u64* head) {
+PEHOST_WINAPI inline uptr InterlockedPopEntrySList(uptr* head) {
     u64 top = head[0];
     if (top == 0) return 0;
-    head[0] = *reinterpret_cast<u64*>(top);
+    head[0] = *reinterpret_cast<uptr*>(top);
     head[1] = (head[1] & ~0xFFFFull) | ((head[1] & 0xFFFF) - 1);
     return top;
 }
 
-PEHOST_WINAPI inline u64 InterlockedFlushSList(u64* head) {
+PEHOST_WINAPI inline uptr InterlockedFlushSList(uptr* head) {
     u64 top = head[0];
     head[0] = 0;
     head[1] &= ~0xFFFFull;
     return top;
 }
 
-PEHOST_WINAPI inline u16 QueryDepthSList(const u64* head) { return static_cast<u16>(head[1] & 0xFFFF); }
+PEHOST_WINAPI inline u16 QueryDepthSList(const uptr* head) { return static_cast<u16>(head[1] & 0xFFFF); }
 
 PEHOST_WINAPI inline i32 InitializeCriticalSectionEx(CriticalSection* cs, u32, u32) {
     InitializeCriticalSection(cs);
@@ -311,11 +311,11 @@ PEHOST_WINAPI inline u32 SetCriticalSectionSpinCount(CriticalSection*, u32) { re
 
 namespace syncd {
 
-inline u64* fls_values_of(const Teb* t) { return t->fls_data ? reinterpret_cast<u64*>(t->fls_data) : g_extra.fallback_fls; }
+inline uptr* fls_values_of(const Teb* t) { return t->fls_data ? reinterpret_cast<uptr*>(t->fls_data) : g_extra.fallback_fls; }
 
-inline u32 fls_arrays(u64** out) {
+inline u32 fls_arrays(uptr** out) {
     u32 n = 0;
-    u64* mine = fls_values_of(pehost::detail::current_teb());
+    uptr* mine = fls_values_of(pehost::detail::current_teb());
     out[n++] = mine;
     for (u32 i = 0; i < sync::MAX_SLOTS; ++i) {
         const sync::Slot& s = sync::g_sync.slots[i];
@@ -326,7 +326,7 @@ inline u32 fls_arrays(u64** out) {
 
 }
 
-inline void fls_thread_exit(u64* values) {
+inline void fls_thread_exit(uptr* values) {
     for (u32 i = 0; i < MAX_FLS; ++i) {
         void (PEHOST_WINAPI* callback)(void*) = nullptr;
         u64 value = 0;
@@ -347,7 +347,7 @@ PEHOST_WINAPI inline u32 FlsAlloc(void (PEHOST_WINAPI* callback)(void*)) {
     for (u32 i = 0; i < MAX_FLS; ++i) {
         if (!g_extra.fls[i].used) {
             g_extra.fls[i] = FlsSlot{ true, callback };
-            u64* arrays[sync::MAX_SLOTS];
+            uptr* arrays[sync::MAX_SLOTS];
             u32 n = syncd::fls_arrays(arrays);
             for (u32 k = 0; k < n; ++k) arrays[k][i] = 0;
             return i;
@@ -369,7 +369,7 @@ PEHOST_WINAPI inline i32 FlsFree(u32 index) {
         }
         callback = g_extra.fls[index].callback;
         g_extra.fls[index] = FlsSlot{ false, nullptr };
-        u64* arrays[sync::MAX_SLOTS];
+        uptr* arrays[sync::MAX_SLOTS];
         u32 n = syncd::fls_arrays(arrays);
         for (u32 k = 0; k < n; ++k) {
             if (arrays[k][index]) pending[pending_count++] = arrays[k][index];
@@ -407,17 +407,28 @@ namespace syncd {
 constexpr u32 SRW_EXCLUSIVE = 1;
 constexpr u32 SRW_SHARED_UNIT = 2;
 
-inline volatile u32* srw_state(u64* lock) { return reinterpret_cast<volatile u32*>(lock); }
-inline volatile u32* srw_waiters(u64* lock) { return reinterpret_cast<volatile u32*>(lock) + 1; }
+#ifdef __i386__
+constexpr u32 WAITER_BUCKETS = 64;
+inline volatile u32 g_waiters[WAITER_BUCKETS];
 
-inline void srw_wait(u64* lock, u32 observed) {
-    sync::add(srw_waiters(lock), 1);
+inline volatile u32* waiters_of(uptr* lock) {
+    const uptr at = reinterpret_cast<uptr>(lock) >> 2;
+    return &g_waiters[(at ^ (at >> 6) ^ (at >> 12)) % WAITER_BUCKETS];
+}
+#else
+inline volatile u32* waiters_of(uptr* lock) { return reinterpret_cast<volatile u32*>(lock) + 1; }
+#endif
+
+inline volatile u32* srw_state(uptr* lock) { return reinterpret_cast<volatile u32*>(lock); }
+
+inline void srw_wait(uptr* lock, u32 observed) {
+    sync::add(waiters_of(lock), 1);
     if (sync::load(srw_state(lock)) == observed) sync::block(srw_state(lock), observed, sync::FOREVER);
-    sync::add(srw_waiters(lock), static_cast<u32>(-1));
+    sync::add(waiters_of(lock), static_cast<u32>(-1));
 }
 
-inline void srw_released(u64* lock) {
-    if (sync::load(srw_waiters(lock)) != 0) sync::wake(srw_state(lock));
+inline void srw_released(uptr* lock) {
+    if (sync::load(waiters_of(lock)) != 0) sync::wake(srw_state(lock));
 }
 
 inline bool timed_wait(volatile u32* word, u32 expected, u32 milliseconds) {
@@ -434,11 +445,11 @@ inline bool timed_wait(volatile u32* word, u32 expected, u32 milliseconds) {
 
 }
 
-PEHOST_WINAPI inline void InitializeSRWLock(u64* lock) { *lock = 0; }
+PEHOST_WINAPI inline void InitializeSRWLock(uptr* lock) { *lock = 0; }
 
-PEHOST_WINAPI inline u8 TryAcquireSRWLockExclusive(u64* lock) { return sync::cas(syncd::srw_state(lock), 0, syncd::SRW_EXCLUSIVE) ? 1 : 0; }
+PEHOST_WINAPI inline u8 TryAcquireSRWLockExclusive(uptr* lock) { return sync::cas(syncd::srw_state(lock), 0, syncd::SRW_EXCLUSIVE) ? 1 : 0; }
 
-PEHOST_WINAPI inline void AcquireSRWLockExclusive(u64* lock) {
+PEHOST_WINAPI inline void AcquireSRWLockExclusive(uptr* lock) {
     for (;;) {
         if (sync::cas(syncd::srw_state(lock), 0, syncd::SRW_EXCLUSIVE)) return;
         u32 now = sync::load(syncd::srw_state(lock));
@@ -446,12 +457,12 @@ PEHOST_WINAPI inline void AcquireSRWLockExclusive(u64* lock) {
     }
 }
 
-PEHOST_WINAPI inline void ReleaseSRWLockExclusive(u64* lock) {
+PEHOST_WINAPI inline void ReleaseSRWLockExclusive(uptr* lock) {
     sync::store(syncd::srw_state(lock), 0);
     syncd::srw_released(lock);
 }
 
-PEHOST_WINAPI inline u8 TryAcquireSRWLockShared(u64* lock) {
+PEHOST_WINAPI inline u8 TryAcquireSRWLockShared(uptr* lock) {
     for (;;) {
         u32 now = sync::load(syncd::srw_state(lock));
         if (now & syncd::SRW_EXCLUSIVE) return 0;
@@ -459,7 +470,7 @@ PEHOST_WINAPI inline u8 TryAcquireSRWLockShared(u64* lock) {
     }
 }
 
-PEHOST_WINAPI inline void AcquireSRWLockShared(u64* lock) {
+PEHOST_WINAPI inline void AcquireSRWLockShared(uptr* lock) {
     for (;;) {
         u32 now = sync::load(syncd::srw_state(lock));
         if (!(now & syncd::SRW_EXCLUSIVE)) {
@@ -470,7 +481,7 @@ PEHOST_WINAPI inline void AcquireSRWLockShared(u64* lock) {
     }
 }
 
-PEHOST_WINAPI inline void ReleaseSRWLockShared(u64* lock) {
+PEHOST_WINAPI inline void ReleaseSRWLockShared(uptr* lock) {
     for (;;) {
         u32 now = sync::load(syncd::srw_state(lock));
         if (now < syncd::SRW_SHARED_UNIT || (now & syncd::SRW_EXCLUSIVE)) return;
@@ -481,21 +492,21 @@ PEHOST_WINAPI inline void ReleaseSRWLockShared(u64* lock) {
     }
 }
 
-PEHOST_WINAPI inline void InitializeConditionVariable(u64* variable) { *variable = 0; }
+PEHOST_WINAPI inline void InitializeConditionVariable(uptr* variable) { *variable = 0; }
 
-PEHOST_WINAPI inline void WakeConditionVariable(u64* variable) {
+PEHOST_WINAPI inline void WakeConditionVariable(uptr* variable) {
     volatile u32* sequence = reinterpret_cast<volatile u32*>(variable);
-    volatile u32* waiters = sequence + 1;
+    volatile u32* waiters = syncd::waiters_of(variable);
     if (sync::load(waiters) == 0) return;
     sync::add(sequence, 1);
     sync::wake(sequence);
 }
 
-PEHOST_WINAPI inline void WakeAllConditionVariable(u64* variable) { WakeConditionVariable(variable); }
+PEHOST_WINAPI inline void WakeAllConditionVariable(uptr* variable) { WakeConditionVariable(variable); }
 
-PEHOST_WINAPI inline i32 SleepConditionVariableSRW(u64* variable, u64* lock, u32 milliseconds, u32 flags) {
+PEHOST_WINAPI inline i32 SleepConditionVariableSRW(uptr* variable, uptr* lock, u32 milliseconds, u32 flags) {
     volatile u32* sequence = reinterpret_cast<volatile u32*>(variable);
-    volatile u32* waiters = sequence + 1;
+    volatile u32* waiters = syncd::waiters_of(variable);
     bool shared = (flags & 1) != 0;
     sync::add(waiters, 1);
     u32 seen = sync::load(sequence);
@@ -509,9 +520,9 @@ PEHOST_WINAPI inline i32 SleepConditionVariableSRW(u64* variable, u64* lock, u32
     return woken ? 1 : 0;
 }
 
-PEHOST_WINAPI inline i32 SleepConditionVariableCS(u64* variable, CriticalSection* cs, u32 milliseconds) {
+PEHOST_WINAPI inline i32 SleepConditionVariableCS(uptr* variable, CriticalSection* cs, u32 milliseconds) {
     volatile u32* sequence = reinterpret_cast<volatile u32*>(variable);
-    volatile u32* waiters = sequence + 1;
+    volatile u32* waiters = syncd::waiters_of(variable);
     sync::add(waiters, 1);
     u32 seen = sync::load(sequence);
     i32 depth = cs->recursion_count;
@@ -523,7 +534,7 @@ PEHOST_WINAPI inline i32 SleepConditionVariableCS(u64* variable, CriticalSection
     return woken ? 1 : 0;
 }
 
-PEHOST_WINAPI inline i32 InitOnceBeginInitialize(u64* once, u32 flags, i32* pending, void** context) {
+PEHOST_WINAPI inline i32 InitOnceBeginInitialize(uptr* once, u32 flags, i32* pending, void** context) {
     constexpr u32 ASYNC = 2, CHECK_ONLY = 1;
     volatile u32* word = reinterpret_cast<volatile u32*>(once);
     for (;;) {
@@ -531,7 +542,7 @@ PEHOST_WINAPI inline i32 InitOnceBeginInitialize(u64* once, u32 flags, i32* pend
         u32 state = now & 3;
         if (state == 2) {
             if (pending) *pending = 0;
-            if (context) *context = reinterpret_cast<void*>(*once & ~3ull);
+            if (context) *context = reinterpret_cast<void*>(*once & ~static_cast<uptr>(3));
             return 1;
         }
         if (flags & CHECK_ONLY) {
@@ -551,7 +562,7 @@ PEHOST_WINAPI inline i32 InitOnceBeginInitialize(u64* once, u32 flags, i32* pend
     }
 }
 
-PEHOST_WINAPI inline i32 InitOnceComplete(u64* once, u32 flags, void* context) {
+PEHOST_WINAPI inline i32 InitOnceComplete(uptr* once, u32 flags, void* context) {
     constexpr u32 FAILED = 4;
     volatile u32* word = reinterpret_cast<volatile u32*>(once);
     u64 value = reinterpret_cast<u64>(context);
@@ -569,7 +580,7 @@ PEHOST_WINAPI inline i32 InitOnceComplete(u64* once, u32 flags, void* context) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 InitOnceExecuteOnce(u64* once, i32 (PEHOST_WINAPI* function)(u64*, void*, void**), void* parameter, void** context) {
+PEHOST_WINAPI inline i32 InitOnceExecuteOnce(uptr* once, i32 (PEHOST_WINAPI* function)(uptr*, void*, void**), void* parameter, void** context) {
     i32 pending = 0;
     void* stored = nullptr;
     if (!InitOnceBeginInitialize(once, 0, &pending, &stored)) return 0;
@@ -588,7 +599,7 @@ PEHOST_WINAPI inline i32 InitOnceExecuteOnce(u64* once, i32 (PEHOST_WINAPI* func
     return 1;
 }
 
-PEHOST_WINAPI inline void InitOnceInitialize(u64* once) { *once = 0; }
+PEHOST_WINAPI inline void InitOnceInitialize(uptr* once) { *once = 0; }
 
 namespace syncd {
 
@@ -611,7 +622,7 @@ inline bool same_bytes(const volatile void* a, const void* b, u64 size) {
 
 }
 
-PEHOST_WINAPI inline i32 WaitOnAddress(volatile void* address, void* compare, u64 size, u32 milliseconds) {
+PEHOST_WINAPI inline i32 WaitOnAddress(volatile void* address, void* compare, uptr size, u32 milliseconds) {
     if (address == nullptr || compare == nullptr || (size != 1 && size != 2 && size != 4 && size != 8)) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -637,7 +648,7 @@ PEHOST_WINAPI inline void WakeByAddressSingle(void* address) {
 
 PEHOST_WINAPI inline void WakeByAddressAll(void* address) { WakeByAddressSingle(address); }
 
-PEHOST_WINAPI inline u64 RtlPcToFileHeader(u64 pc, u64* base) {
+PEHOST_WINAPI inline uptr RtlPcToFileHeader(uptr pc, uptr* base) {
     u64 found = 0;
     u64 image = reinterpret_cast<u64>(g_world.image);
     if (g_world.image && pc >= image && pc - image < static_cast<u64>(g_world.image_pages) * PAGE) found = image;
@@ -650,7 +661,7 @@ PEHOST_WINAPI inline u64 RtlPcToFileHeader(u64 pc, u64* base) {
     return found;
 }
 
-PEHOST_WINAPI inline u32 GetModuleFileNameW(u64 module, u16* buffer, u32 size) {
+PEHOST_WINAPI inline u32 GetModuleFileNameW(uptr module, u16* buffer, u32 size) {
     sync::Loader guard;
     char narrow[MAX_MODULE_PATH];
     u32 n = GetModuleFileNameA(module, narrow, sizeof(narrow));
@@ -674,7 +685,7 @@ PEHOST_WINAPI inline u32 GetModuleFileNameW(u64 module, u16* buffer, u32 size) {
     return count;
 }
 
-PEHOST_WINAPI inline u64 LoadLibraryExA(const char* name, u64 reserved, u32 flags) {
+PEHOST_WINAPI inline uptr LoadLibraryExA(const char* name, uptr reserved, u32 flags) {
     sync::Loader guard;
     if (reserved != 0 || (flags & (0x1 | 0x2 | 0x10 | 0x20 | 0x40)) != 0) {
         set_last_error(reserved != 0 ? ERROR_INVALID_PARAMETER : ERROR_NOT_SUPPORTED);
@@ -683,7 +694,7 @@ PEHOST_WINAPI inline u64 LoadLibraryExA(const char* name, u64 reserved, u32 flag
     return LoadLibraryA(name);
 }
 
-PEHOST_WINAPI inline u64 LoadLibraryExW(const u16* name, u64 reserved, u32 flags) {
+PEHOST_WINAPI inline uptr LoadLibraryExW(const u16* name, uptr reserved, u32 flags) {
     sync::Loader guard;
     if (reserved != 0 || (flags & (0x1 | 0x2 | 0x10 | 0x20 | 0x40)) != 0) {
         set_last_error(reserved != 0 ? ERROR_INVALID_PARAMETER : ERROR_NOT_SUPPORTED);
@@ -692,14 +703,14 @@ PEHOST_WINAPI inline u64 LoadLibraryExW(const u16* name, u64 reserved, u32 flags
     return LoadLibraryW(name);
 }
 
-PEHOST_WINAPI inline i32 GetModuleHandleExW(u32 flags, const void* what, u64* out) {
+PEHOST_WINAPI inline i32 GetModuleHandleExW(u32 flags, const void* what, uptr* out) {
     sync::Loader guard;
     if (out == nullptr || (flags & ~7u) != 0 || (flags & 3) == 3) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
     *out = 0;
-    u64 handle = 0;
+    uptr handle = 0;
     if (flags & 4) {
         u64 at = reinterpret_cast<u64>(what);
         RtlPcToFileHeader(at, &handle);
@@ -717,7 +728,7 @@ PEHOST_WINAPI inline i32 GetModuleHandleExW(u32 flags, const void* what, u64* ou
     return 1;
 }
 
-PEHOST_WINAPI inline u64 GetFileType(u64 handle) {
+PEHOST_WINAPI inline uptr GetFileType(uptr handle) {
     if (console::stream_of(handle) >= 0) return 2;
     sync::Host guard;
     const sync::Object* o = objects::is_object_handle(handle) ? objects::resolve(handle) : nullptr;
@@ -759,7 +770,7 @@ PEHOST_WINAPI inline i32 SetConsoleCtrlHandler(void* handler, i32 add) {
     return 0;
 }
 
-PEHOST_WINAPI inline i32 SetStdHandle(u32 which, u64 handle) {
+PEHOST_WINAPI inline i32 SetStdHandle(u32 which, uptr handle) {
     if (which != STD_INPUT && which != STD_OUTPUT && which != STD_ERROR) {
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -770,7 +781,7 @@ PEHOST_WINAPI inline i32 SetStdHandle(u32 which, u64 handle) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 WriteConsoleW(u64 handle, const u16* text, u32 count, u32* written, void* reserved) {
+PEHOST_WINAPI inline i32 WriteConsoleW(uptr handle, const u16* text, u32 count, u32* written, void* reserved) {
     if (written) *written = 0;
     const bool screen = console::screen_at(handle) >= 0;
     if ((handle != HANDLE_STDOUT && handle != HANDLE_STDERR && !screen) || reserved != nullptr) {
@@ -802,7 +813,7 @@ PEHOST_WINAPI inline i32 WriteConsoleW(u64 handle, const u16* text, u32 count, u
     return 1;
 }
 
-PEHOST_WINAPI inline i32 FlushFileBuffers(u64 handle) {
+PEHOST_WINAPI inline i32 FlushFileBuffers(uptr handle) {
     if (detail::is_std_handle(handle) || detail::file_of(handle)) return 1;
     set_last_error(ERROR_INVALID_HANDLE);
     return 0;
@@ -849,7 +860,7 @@ inline u32 fetch_file(const OpenFile* f, u64 offset, void* buffer, u32 length, u
     return got;
 }
 
-inline i32 write_file_handle(u64 handle, const void* data, u32 length, u32* written, void* overlapped) {
+inline i32 write_file_handle(uptr handle, const void* data, u32 length, u32* written, void* overlapped) {
     i32 result = 0;
     if (console::write_screen(handle, data, length, console::output_page(), &result, written)) return result;
     if (io::transfer(&handle, const_cast<void*>(data), length, written, overlapped, true, &result)) return result;
@@ -875,7 +886,7 @@ inline i32 write_file_handle(u64 handle, const void* data, u32 length, u32* writ
     return 1;
 }
 
-PEHOST_WINAPI inline i32 CloseHandle(u64 handle) {
+PEHOST_WINAPI inline i32 CloseHandle(uptr handle) {
     if (detail::is_std_handle(handle)) return 1;
     if (objects::is_object_handle(handle)) {
         if (objects::close(handle)) return 1;
@@ -899,7 +910,7 @@ inline u32 free_file_slot() {
     return MAX_OPEN_FILES;
 }
 
-PEHOST_WINAPI inline u64 CreateFileA(const char* name, u32 access, u32, void* security, u32 disposition, u32 flags, u64) {
+PEHOST_WINAPI inline uptr CreateFileA(const char* name, u32 access, u32, void* security, u32 disposition, u32 flags, uptr) {
     sync::Host guard;
     if (name == nullptr) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -977,7 +988,7 @@ PEHOST_WINAPI inline u64 CreateFileA(const char* name, u32 access, u32, void* se
     return FILE_HANDLE_BASE + 4ull * slot;
 }
 
-PEHOST_WINAPI inline u64 CreateFileW(const u16* name, u32 access, u32 share, void* security, u32 disposition, u32 flags, u64 model) {
+PEHOST_WINAPI inline uptr CreateFileW(const u16* name, u32 access, u32 share, void* security, u32 disposition, u32 flags, uptr model) {
     char narrow[MAX_NAME * 3 + 1];
     if (!detail::narrow_name(name, narrow)) {
         set_last_error(name == nullptr ? ERROR_INVALID_PARAMETER : ERROR_PATH_NOT_FOUND);
@@ -986,7 +997,7 @@ PEHOST_WINAPI inline u64 CreateFileW(const u16* name, u32 access, u32 share, voi
     return CreateFileA(narrow, access, share, security, disposition, flags, model);
 }
 
-PEHOST_WINAPI inline i32 ReadFile(u64 handle, void* buffer, u32 length, u32* read, void* overlapped) {
+PEHOST_WINAPI inline i32 ReadFile(uptr handle, void* buffer, u32 length, u32* read, void* overlapped) {
     if (read) *read = 0;
     memory::open_for_write(buffer, length);
     i32 result = 0;
@@ -1026,7 +1037,7 @@ inline void refresh_size(OpenFile* f) {
     if (g_runtime->fs_stat(f->platform, &info) == 0) f->size = info.size;
 }
 
-PEHOST_WINAPI inline i32 GetFileSizeEx(u64 handle, i64* size) {
+PEHOST_WINAPI inline i32 GetFileSizeEx(uptr handle, i64* size) {
     sync::Host guard;
     OpenFile* f = detail::file_of(handle);
     if (!f || size == nullptr) {
@@ -1038,7 +1049,7 @@ PEHOST_WINAPI inline i32 GetFileSizeEx(u64 handle, i64* size) {
     return 1;
 }
 
-PEHOST_WINAPI inline u32 GetFileSize(u64 handle, u32* high) {
+PEHOST_WINAPI inline u32 GetFileSize(uptr handle, u32* high) {
     i64 size = 0;
     if (!GetFileSizeEx(handle, &size)) return 0xFFFFFFFFu;
     if (high) *high = static_cast<u32>(static_cast<u64>(size) >> 32);
@@ -1050,7 +1061,7 @@ PEHOST_WINAPI inline u32 GetFileSize(u64 handle, u32* high) {
     return static_cast<u32>(size);
 }
 
-PEHOST_WINAPI inline i32 SetFilePointerEx(u64 handle, i64 distance, i64* position, u32 method) {
+PEHOST_WINAPI inline i32 SetFilePointerEx(uptr handle, i64 distance, i64* position, u32 method) {
     sync::Host guard;
     OpenFile* f = detail::file_of(handle);
     if (!f) {
@@ -1079,7 +1090,7 @@ PEHOST_WINAPI inline i32 SetFilePointerEx(u64 handle, i64 distance, i64* positio
     return 1;
 }
 
-PEHOST_WINAPI inline u32 SetFilePointer(u64 handle, i32 low, i32* high, u32 method) {
+PEHOST_WINAPI inline u32 SetFilePointer(uptr handle, i32 low, i32* high, u32 method) {
     i64 distance = high ? (static_cast<i64>(*high) << 32) | static_cast<u32>(low) : static_cast<i64>(low);
     i64 position = 0;
     if (!SetFilePointerEx(handle, distance, &position, method)) return 0xFFFFFFFFu;
@@ -1088,7 +1099,7 @@ PEHOST_WINAPI inline u32 SetFilePointer(u64 handle, i32 low, i32* high, u32 meth
     return static_cast<u32>(position);
 }
 
-PEHOST_WINAPI inline i32 SetEndOfFile(u64 handle) {
+PEHOST_WINAPI inline i32 SetEndOfFile(uptr handle) {
     sync::Host guard;
     OpenFile* f = detail::file_of(handle);
     if (!f) {
@@ -1108,7 +1119,7 @@ PEHOST_WINAPI inline i32 SetEndOfFile(u64 handle) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 GetFileInformationByHandle(u64 handle, u8* data) {
+PEHOST_WINAPI inline i32 GetFileInformationByHandle(uptr handle, u8* data) {
     sync::Host guard;
     OpenFile* f = detail::file_of(handle);
     if (!f || data == nullptr) {
@@ -1144,7 +1155,7 @@ constexpr u32 INFO_DISPOSITION_EX = 21;
 constexpr u32 DISPOSITION_DELETE = 1;
 constexpr u32 DISPOSITION_KNOWN = 0x1F;
 
-PEHOST_WINAPI inline i32 GetFileInformationByHandleEx(u64 handle, u32 what, void* out, u32 size) {
+PEHOST_WINAPI inline i32 GetFileInformationByHandleEx(uptr handle, u32 what, void* out, u32 size) {
     sync::Host guard;
     u32 need = what == INFO_BASIC ? 40 : what == INFO_STANDARD ? 24 : what == INFO_ATTRIBUTE_TAG ? 8 : 0;
     u8 plain[52];
@@ -1200,7 +1211,7 @@ inline i32 stamp_file(OpenFile& f, u64 ticks) {
     return finish(e ? fsys::translate(e, ERROR_INVALID_PARAMETER) : 0);
 }
 
-PEHOST_WINAPI inline i32 SetFileInformationByHandle(u64 handle, u32 what, const void* data, u32 size) {
+PEHOST_WINAPI inline i32 SetFileInformationByHandle(uptr handle, u32 what, const void* data, u32 size) {
     sync::Host guard;
     OpenFile* f = detail::file_of(handle);
     if (!f || data == nullptr) return finish(f ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
@@ -1230,7 +1241,7 @@ PEHOST_WINAPI inline i32 SetFileInformationByHandle(u64 handle, u32 what, const 
     return finish(ERROR_NOT_SUPPORTED);
 }
 
-PEHOST_WINAPI inline i32 SetFileTime(u64 handle, const void*, const void*, const void* written) {
+PEHOST_WINAPI inline i32 SetFileTime(uptr handle, const void*, const void*, const void* written) {
     sync::Host guard;
     OpenFile* f = detail::file_of(handle);
     if (!f) return finish(ERROR_INVALID_HANDLE);
@@ -1245,10 +1256,10 @@ struct OpenParameters {
     u32 flags;
     u32 security_flags;
     void* security;
-    u64 model;
+    uptr model;
 };
 
-PEHOST_WINAPI inline u64 CreateFile2(const u16* name, u32 access, u32 share, u32 disposition, const OpenParameters* more) {
+PEHOST_WINAPI inline uptr CreateFile2(const u16* name, u32 access, u32 share, u32 disposition, const OpenParameters* more) {
     if (more && more->size < sizeof(OpenParameters)) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE;
@@ -1256,7 +1267,7 @@ PEHOST_WINAPI inline u64 CreateFile2(const u16* name, u32 access, u32 share, u32
     return CreateFileW(name, access, share, more ? more->security : nullptr, disposition, more ? more->attributes | more->flags : fsys::ATTRIBUTE_NORMAL, more ? more->model : 0);
 }
 
-PEHOST_WINAPI inline i32 GetFileTime(u64 handle, void* creation, void* access, void* written) {
+PEHOST_WINAPI inline i32 GetFileTime(uptr handle, void* creation, void* access, void* written) {
     sync::Host guard;
     OpenFile* f = detail::file_of(handle);
     if (!f) {
@@ -1663,7 +1674,7 @@ PEHOST_WINAPI inline i32 GetLogicalProcessorInformationEx(u32, void*, u32*) {
     return 0;
 }
 
-PEHOST_WINAPI inline u64 LocalFree(u64 memory) {
+PEHOST_WINAPI inline uptr LocalFree(uptr memory) {
     if (memory == 0) return 0;
     if (g_world.heap.free(reinterpret_cast<void*>(memory))) return 0;
     set_last_error(ERROR_INVALID_HANDLE);
@@ -1940,7 +1951,7 @@ inline i32 compare_units(u32 flags, const u16* a, i32 an, const u16* b, i32 bn) 
 
 PEHOST_WINAPI inline i32 CompareStringW(u32, u32 flags, const u16* a, i32 an, const u16* b, i32 bn) { return compare_units(flags, a, an, b, bn); }
 
-PEHOST_WINAPI inline i32 CompareStringEx(const u16*, u32 flags, const u16* a, i32 an, const u16* b, i32 bn, void*, void*, u64) {
+PEHOST_WINAPI inline i32 CompareStringEx(const u16*, u32 flags, const u16* a, i32 an, const u16* b, i32 bn, void*, void*, uptr) {
     return compare_units(flags, a, an, b, bn);
 }
 
@@ -1983,7 +1994,7 @@ PEHOST_WINAPI inline i32 GetLocaleInfoEx(const u16* name, u32 type, u16* buffer,
     return GetLocaleInfoW(0x0409, type, buffer, size);
 }
 
-PEHOST_WINAPI inline i32 LCMapStringEx(const u16*, u32 flags, const u16* src, i32 count, u16* dst, i32 capacity, void*, void*, u64) {
+PEHOST_WINAPI inline i32 LCMapStringEx(const u16*, u32 flags, const u16* src, i32 count, u16* dst, i32 capacity, void*, void*, uptr) {
     return map_units(flags, src, count, dst, capacity);
 }
 
@@ -2228,7 +2239,7 @@ inline Search* search_of(u64 handle, bool wide) {
     return &g_searches[i];
 }
 
-PEHOST_WINAPI inline u64 FindFirstFileExA(const char* pattern, u32 level, u8* data, u32 operation, void*, u32) {
+PEHOST_WINAPI inline uptr FindFirstFileExA(const char* pattern, u32 level, u8* data, u32 operation, void*, u32) {
     if (data == nullptr || level > 1 || operation != 0) {
         set_last_error(operation > 2 || level > 1 || data == nullptr ? ERROR_INVALID_PARAMETER : ERROR_NOT_SUPPORTED);
         return INVALID_HANDLE;
@@ -2236,7 +2247,7 @@ PEHOST_WINAPI inline u64 FindFirstFileExA(const char* pattern, u32 level, u8* da
     return begin_search(pattern, data, false);
 }
 
-PEHOST_WINAPI inline u64 FindFirstFileExW(const u16* pattern, u32 level, u8* data, u32 operation, void*, u32) {
+PEHOST_WINAPI inline uptr FindFirstFileExW(const u16* pattern, u32 level, u8* data, u32 operation, void*, u32) {
     char narrow[MAX_NAME * 3 + 1];
     if (data == nullptr || level > 1 || operation != 0 || !detail::narrow_name(pattern, narrow)) {
         set_last_error(operation > 2 || level > 1 || data == nullptr ? ERROR_INVALID_PARAMETER : (operation != 0 ? ERROR_NOT_SUPPORTED : ERROR_PATH_NOT_FOUND));
@@ -2245,11 +2256,11 @@ PEHOST_WINAPI inline u64 FindFirstFileExW(const u16* pattern, u32 level, u8* dat
     return begin_search(narrow, data, true);
 }
 
-PEHOST_WINAPI inline u64 FindFirstFileA(const char* pattern, u8* data) { return FindFirstFileExA(pattern, 0, data, 0, nullptr, 0); }
+PEHOST_WINAPI inline uptr FindFirstFileA(const char* pattern, u8* data) { return FindFirstFileExA(pattern, 0, data, 0, nullptr, 0); }
 
-PEHOST_WINAPI inline u64 FindFirstFileW(const u16* pattern, u8* data) { return FindFirstFileExW(pattern, 0, data, 0, nullptr, 0); }
+PEHOST_WINAPI inline uptr FindFirstFileW(const u16* pattern, u8* data) { return FindFirstFileExW(pattern, 0, data, 0, nullptr, 0); }
 
-PEHOST_WINAPI inline i32 FindNextFileA(u64 handle, u8* data) {
+PEHOST_WINAPI inline i32 FindNextFileA(uptr handle, u8* data) {
     sync::Host guard;
     Search* s = search_of(handle, false);
     if (!s || data == nullptr) {
@@ -2263,7 +2274,7 @@ PEHOST_WINAPI inline i32 FindNextFileA(u64 handle, u8* data) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 FindNextFileW(u64 handle, u8* data) {
+PEHOST_WINAPI inline i32 FindNextFileW(uptr handle, u8* data) {
     sync::Host guard;
     Search* s = search_of(handle, true);
     if (!s || data == nullptr) {
@@ -2277,7 +2288,7 @@ PEHOST_WINAPI inline i32 FindNextFileW(u64 handle, u8* data) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 FindClose(u64 handle) {
+PEHOST_WINAPI inline i32 FindClose(uptr handle) {
     sync::Host guard;
     if (handle < SEARCH_HANDLE_BASE || (handle - SEARCH_HANDLE_BASE) % 4 != 0 || (handle - SEARCH_HANDLE_BASE) / 4 >= MAX_SEARCHES ||
         !g_searches[(handle - SEARCH_HANDLE_BASE) / 4].used) {
@@ -2427,9 +2438,9 @@ inline u64 unsupported_handle() {
     return INVALID_HANDLE;
 }
 
-PEHOST_WINAPI inline i32 QueryInformationJobObject(u64, u32, void*, u32, u32*) { return unsupported_false(); }
+PEHOST_WINAPI inline i32 QueryInformationJobObject(uptr, u32, void*, u32, u32*) { return unsupported_false(); }
 PEHOST_WINAPI inline i32 GetSystemTimes(u64*, u64*, u64*) { return unsupported_false(); }
-PEHOST_WINAPI inline i32 WriteConsoleOutputA(u64, const void*, u32, u32, void*) { return unsupported_false(); }
+PEHOST_WINAPI inline i32 WriteConsoleOutputA(uptr, const void*, u32, u32, void*) { return unsupported_false(); }
 PEHOST_WINAPI inline u32 GetDriveTypeW(const u16*) { return 1; }
 
 }
@@ -2526,18 +2537,26 @@ inline const ImportTable* kernel32x_table() {
         PEHOST_K(WakeByAddressSingle),
         PEHOST_K(WakeByAddressAll),
         PEHOST_ENTRY("kernel32.dll", RtlCaptureContext),
+#ifndef __i386__
         PEHOST_K(RtlRestoreContext),
+#endif
         PEHOST_K(AddVectoredExceptionHandler),
         PEHOST_K(RemoveVectoredExceptionHandler),
         PEHOST_K(AddVectoredContinueHandler),
         PEHOST_K(RemoveVectoredContinueHandler),
+#ifndef __i386__
         PEHOST_K(RtlLookupFunctionEntry),
+#endif
         PEHOST_K(RtlPcToFileHeader),
         PEHOST_ENTRY("kernel32.dll", RaiseException),
         PEHOST_K(UnhandledExceptionFilter),
         PEHOST_ENTRY("kernel32.dll", RtlUnwind),
+#ifndef __i386__
         PEHOST_ENTRY("kernel32.dll", RtlUnwindEx),
+#endif
+#ifndef __i386__
         PEHOST_K(RtlVirtualUnwind),
+#endif
         PEHOST_K(GetModuleFileNameW),
         PEHOST_K(LoadLibraryExA),
         PEHOST_K(LoadLibraryExW),
@@ -2587,7 +2606,13 @@ inline const ImportTable* kernel32x_table() {
         PEHOST_K(GetFullPathNameA),
         PEHOST_K(GetFullPathNameW),
         PEHOST_K(GetTempPathA), PEHOST_K(GetTempPathW), PEHOST_K(AreFileApisANSI), PEHOST_K(GetSystemTimePreciseAsFileTime),
-        PEHOST_K(FlushProcessWriteBuffers), PEHOST_ENTRY("kernel32.dll", RtlCaptureStackBackTrace), PEHOST_K(CreateHardLinkW), PEHOST_K(CreateSymbolicLinkW),
+        PEHOST_K(FlushProcessWriteBuffers),
+#ifdef __i386__
+        PEHOST_K(RtlCaptureStackBackTrace),
+#else
+        PEHOST_ENTRY("kernel32.dll", RtlCaptureStackBackTrace),
+#endif
+        PEHOST_K(CreateHardLinkW), PEHOST_K(CreateSymbolicLinkW),
         PEHOST_K(GetLogicalProcessorInformationEx),
         PEHOST_K(LocalFree),
         PEHOST_K(SetEnvironmentVariableA),

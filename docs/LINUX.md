@@ -1,6 +1,6 @@
 # Linux programs
 
-Aphelion runs unmodified 64-bit x86 Linux command-line programs, static and dynamic. A ring-3 program, the ELF host (`userland/elfhost`), loads them and answers their system calls. No Linux code enters the kernel: the kernel hands each `syscall` instruction of the program to the host (see "Trap host" in [RING3.md](RING3.md)), and the host does the work with Aphelion's own handles.
+Aphelion runs unmodified x86 Linux command-line programs, 64-bit and 32-bit, static and dynamic. A ring-3 program, the ELF host (`userland/elfhost`), loads them and answers their system calls. No Linux code enters the kernel: the kernel hands each `syscall` instruction of the program to the host (see "Trap host" in [RING3.md](RING3.md)), and the host does the work with Aphelion's own handles.
 
 Everything here is tested in QEMU, with and without KVM. It has not run on a physical machine.
 
@@ -21,6 +21,7 @@ grep -n an words.txt
 
 - **The working folder is the root.** The program sees the constellation on the desk, or Helm's current directory, as `/`. It cannot name anything outside it.
 - **Libraries sit next to the program.** A dynamic program names its loader, usually `/lib64/ld-linux-x86-64.so.2`. The host looks for the file name of anything under `/lib`, `/lib64`, `/usr/lib` or their `x86_64-linux-gnu` folders beside the program. Copy the loader and every library `ldd` lists there. Aphelion ships none of them: glibc and the programs keep their own licences and are never committed.
+- **Libraries of 32-bit programs** have the same names as the 64-bit ones, so they go into a folder `lib32` beside the program. What is not there is looked for beside the program itself.
 - **Shared files** under `/usr/share` are looked for in a folder `share` beside the program, after the working folder.
 - **The program's own folder** is also visible as `/program`, read-only.
 - **`/tmp`** is a folder named `tmp` in the working folder. The host makes it the first time a program needs it.
@@ -44,12 +45,28 @@ grep -n an words.txt
 | `/dev/dsp` | `userland/elfhost/sound.hpp` |
 | Signals and their frames | `userland/elfhost/signals.hpp` |
 | The table of calls | `userland/elfhost/calls.hpp` |
+| 32-bit programs: structures, calls, signal frames | `userland/elfhost/shape.hpp`, `calls32.hpp`, `signals32.hpp` |
 
 The host itself loads near the top of the address space (`0x7F8000000000`), because ordinary Linux programs are linked for `0x400000`.
 
 ### Memory
 
 `mmap` only records the request. The host asks the kernel for memory when a page is first touched, in pieces that grow from 64 KiB to 4 MiB with the size of the area. So a program can reserve far more than it uses, within the kernel's limit of 128 MiB of used memory for each process.
+
+### 32-bit programs
+
+The host is the same 64-bit program for both sizes. A 32-bit program runs in the processor's 32-bit mode and makes its calls with `int 0x80`. The kernel has no gate for that, so it arrives as a fault, and the host reads the call out of the registers. That costs a little more than a 64-bit call.
+
+- **Calls.** i386 has its own numbers. Most lead to the 64-bit call of the same name. The ones that differ have code of their own: offsets in two halves, `mmap2`, `socketcall`, the old `select`, `mmap` and `stat`, `sendfile`, and the calls ending in `_time64`, which carry 64-bit times.
+- **Structures.** The host reads and writes `stat64`, `timespec`, `iovec`, `msghdr`, `sigaction` and the others in their 32-bit form in one place, where memory is read and written, so the rest of the host does not know the size of the program.
+- **Memory.** Everything lies below 4 GiB: the program near `0x56555000` unless it asks for another address, maps from `0x78000000` upwards, the stack at the top. The heap can grow to 512 MiB of addresses. The limit of 128 MiB of used memory is the same.
+- **Thread data.** `set_thread_area` gives entry 12 and nothing else. The processor has no such entry; loading it into `gs` faults, and the host then sets the base and steps over the instruction.
+- **Signals.** Both kinds of frame exist, for handlers with and without `SA_SIGINFO`.
+- **File numbers** that do not fit into 32 bits are folded, so two files could in theory show the same number.
+- **`uname`** says `x86_64`, as a 64-bit Linux does. There is no vDSO.
+- A program can start one of the other size with `execve`.
+
+Not there: `modify_ldt`, `vm86`, segments other than entry 12, the calls that older kernels had before `rt_sigaction` (`signal`, `sigaction`, `sigprocmask`), `getdents` without 64, and `sysenter`, which programs only use through the vDSO.
 
 ### `fork`
 
@@ -129,8 +146,8 @@ The kernel lets one process at a time write a file. The host uses that for locks
 ## Tests
 
 - **`make test-elf`** checks the parser against damaged files under the address and undefined-behaviour sanitizers.
-- **`make test-elfhost`** builds the host's code for Linux, on top of Aphelion's real file system and pipe code. Each random call is made twice, once through the host and once to the real Linux kernel. The results and the memory must match. By default this is 250 runs of 300 calls each for files and for pipes with `epoll`, and fewer for edge-triggered `epoll` and locks. A seed and a number of runs can be given to the program for longer runs. It also compares the memory map with a model while the kernel refuses requests, damages 20,000 signal frames and 3,000 programs, and shares a futex lock between six threads that interrupt each other with signals.
-- **The boot self-test** runs `linux.elf` and `linuxpie.elf`, built from `tools/elf-samples/linux.cpp` without a C library.
-- **`tools/ci-linux.sh`** builds a self-checking C suite (412 checks; static, dynamic and relocatable), C++, Go and Rust programs, and takes ordinary tools from the machine it runs on: coreutils, `grep`, `sed`, `gawk`, `bash`, `find`, `xz`, `zstd`, `gzip`, `sqlite3`, `lua`, `jq`, `bc`, `make` and `ninja`. It runs 53 commands on Linux and on Aphelion and compares their output and exit status. Eight more run on a terminal on both sides and must send the same bytes, escape codes included. In eight, keys are typed into `lua`, `sqlite3`, `cat`, `bash` (twice, once with Ctrl+C right after each of nine commands), `less`, `bc` and `vim`, and both systems must show the same answers and end with the same status.
+- **`make test-elfhost`** builds the host's code for Linux, on top of Aphelion's real file system and pipe code. Each random call is made twice, once through the host and once to the real Linux kernel. The results and the memory must match. By default this is 250 runs of 300 calls each for files and for pipes with `epoll`, and fewer for edge-triggered `epoll` and locks. A seed and a number of runs can be given to the program for longer runs. It also compares the memory map with a model while the kernel refuses requests, damages 20,000 signal frames and 3,000 programs, and shares a futex lock between six threads that interrupt each other with signals. For i386 every call is made once through the host and once with `int 0x80`, and both kinds of signal frame are built, damaged and read back.
+- **The boot self-test** runs `linux.elf`, `linuxpie.elf` and the 32-bit `linux32.elf`, built from `tools/elf-samples/linux.cpp` without a C library.
+- **`tools/ci-linux.sh`** builds a self-checking C suite (416 checks; static, dynamic and relocatable), C++, Go and Rust programs, all but Rust for both word sizes, and takes ordinary tools from the machine it runs on: coreutils, `grep`, `sed`, `gawk`, `bash`, `find`, `xz`, `zstd`, `gzip`, `sqlite3`, `lua`, `jq`, `bc`, `make` and `ninja`. It runs 61 commands on Linux and on Aphelion and compares their output and exit status. Eight more run on a terminal on both sides and must send the same bytes, escape codes included. In eight, keys are typed into `lua`, `sqlite3`, `cat`, `bash` (twice, once with Ctrl+C right after each of nine commands), `less`, `bc` and `vim`, and both systems must show the same answers and end with the same status.
 
-Nineteen deliberate mistakes in the host's code were each caught by `make test-elfhost`, after the unbroken code passed in the same harness. Two of them went unnoticed at first, and the missing checks were added.
+Nineteen deliberate mistakes in the host's code were each caught by `make test-elfhost`, after the unbroken code passed in the same harness. Two of them went unnoticed at first, and the missing checks were added. Of 28 in the code for 32-bit programs, 22 were caught at once. Five more needed new checks, one of which exposed a real mistake in the range of file locks. The last one broke a line that had no effect; the line was removed and another breakage took its place. All 28 are caught now.

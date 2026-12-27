@@ -124,7 +124,7 @@ Process* spawn_file(lens::Table& files, lens::Lens file, const char* name, lens:
         return nullptr;
     }
     const apx::Header& h = loaded.header;
-    Image img{ loaded.buf + h.code_offset, h.code_bytes, h.entry_offset, h.data_pages, h.data_bytes ? loaded.buf + h.data_offset : nullptr, h.data_bytes, (h.flags & apx::FLAG_HIGH) != 0 };
+    Image img{ loaded.buf + h.code_offset, h.code_bytes, h.entry_offset, h.data_pages, h.data_bytes ? loaded.buf + h.data_offset : nullptr, h.data_bytes, h.flags };
     bool with_arg = from && !arg.is_null();
     Process* p = launch_impl(name ? name : loaded.label, img, with_arg ? from : nullptr, arg, arg2);
     if (!p) *error = userabi::ERR_LIMIT;
@@ -162,8 +162,8 @@ Process* launch_started(const char* name, lens::Table& table, lens::Lens file, c
     lens::Lens handles[startup::MAX_HANDLES];
     u32 count = 0;
     u32 present = 0;
-    const lens::Lens* wanted[] = { &startup.program, &startup.directory, &startup.input, &startup.output, &startup.work, &startup.errors, &apart.lens, &startup.host, &startup.keys, nullptr, &startup.sound, &startup.comet, &startup.panes };
-    static_assert(sizeof(wanted) / sizeof(wanted[0]) == startup::SLOT_COUNT && startup::SHARED == 9 && startup::SOUND == 10 && startup::COMET == 11 && startup::PANES == startup::SLOT_COUNT - 1, "every start-up slot is listed; the shared one is only for programs to hand on");
+    const lens::Lens* wanted[] = { &startup.program, &startup.directory, &startup.input, &startup.output, &startup.work, &startup.errors, &apart.lens, &startup.host, &startup.keys, nullptr, &startup.sound, &startup.comet, &startup.panes, &startup.partner };
+    static_assert(sizeof(wanted) / sizeof(wanted[0]) == startup::SLOT_COUNT && startup::SHARED == 9 && startup::SOUND == 10 && startup::COMET == 11 && startup::PANES == 12 && startup::PARTNER == startup::SLOT_COUNT - 1, "every start-up slot is listed; the shared one is only for programs to hand on");
     for (u32 slot = 0; slot < startup::SLOT_COUNT; ++slot) {
         if (!wanted[slot] || wanted[slot]->is_null()) continue;
         present |= 1u << slot;

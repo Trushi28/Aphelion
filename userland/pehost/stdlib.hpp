@@ -221,7 +221,7 @@ inline bool split_time(i64 t, ucrt::Tm* out) {
     return true;
 }
 
-using Compare = i32(PEHOST_WINAPI*)(const void*, const void*);
+using Compare = i32(PEHOST_CDECL*)(const void*, const void*);
 
 inline void swap_bytes(u8* a, u8* b, u64 size) {
     for (u64 i = 0; i < size; ++i) {
@@ -291,7 +291,7 @@ inline float whole(float x, Toward how) { return to_integer<float, u32, 23, 127>
 
 }
 
-PEHOST_WINAPI inline i32 _fileno(File* fp) {
+PEHOST_CDECL inline i32 _fileno(File* fp) {
     if (!fp || detail::index_of(fp) < 0) {
         errno_ref() = fp ? ERR_BADF : ERR_INVAL;
         return -1;
@@ -299,12 +299,12 @@ PEHOST_WINAPI inline i32 _fileno(File* fp) {
     return fp->file;
 }
 
-PEHOST_WINAPI inline i64 _get_osfhandle(i32 fd) {
+PEHOST_CDECL inline i64 _get_osfhandle(i32 fd) {
     detail::Descriptor d = detail::descriptor(fd);
     return d.known ? static_cast<i64>(d.handle) : -1;
 }
 
-PEHOST_WINAPI inline i32 _open_osfhandle(i64 handle, i32 flags) {
+PEHOST_CDECL inline i32 _open_osfhandle(i64 handle, i32 flags) {
     if (win32::GetFileType(static_cast<u64>(handle)) == 0) {
         errno_ref() = ERR_BADF;
         return -1;
@@ -312,7 +312,7 @@ PEHOST_WINAPI inline i32 _open_osfhandle(i64 handle, i32 flags) {
     return detail::adopt(static_cast<u64>(handle), flags);
 }
 
-PEHOST_WINAPI inline i32 _close(i32 fd) {
+PEHOST_CDECL inline i32 _close(i32 fd) {
     detail::Descriptor d = detail::descriptor(fd);
     if (!d.known) return -1;
     if (fd < static_cast<i32>(STANDARD_STREAMS)) return 0;
@@ -323,7 +323,7 @@ PEHOST_WINAPI inline i32 _close(i32 fd) {
     return -1;
 }
 
-PEHOST_WINAPI inline i32 _read(i32 fd, void* to, u32 count) {
+PEHOST_CDECL inline i32 _read(i32 fd, void* to, u32 count) {
     detail::Descriptor d = detail::descriptor(fd);
     if (!d.known) return -1;
     if (count > 0x7FFFFFFF || (!to && count)) {
@@ -340,7 +340,7 @@ PEHOST_WINAPI inline i32 _read(i32 fd, void* to, u32 count) {
     return static_cast<i32>(d.raw && d.raw->text ? detail::read_text(*d.raw, at, count) : detail::read_plain(d.handle, at, count));
 }
 
-PEHOST_WINAPI inline i32 _write(i32 fd, const void* from, u32 count) {
+PEHOST_CDECL inline i32 _write(i32 fd, const void* from, u32 count) {
     detail::Descriptor d = detail::descriptor(fd);
     if (!d.known) return -1;
     if (count > 0x7FFFFFFF || (!from && count)) {
@@ -380,7 +380,7 @@ PEHOST_WINAPI inline i32 _write(i32 fd, const void* from, u32 count) {
     return static_cast<i32>(count);
 }
 
-PEHOST_WINAPI inline i64 _lseeki64(i32 fd, i64 offset, i32 whence) {
+PEHOST_CDECL inline i64 _lseeki64(i32 fd, i64 offset, i32 whence) {
     detail::Descriptor d = detail::descriptor(fd);
     if (!d.known) return -1;
     i64 at = 0;
@@ -396,19 +396,19 @@ PEHOST_WINAPI inline i64 _lseeki64(i32 fd, i64 offset, i32 whence) {
     return at;
 }
 
-PEHOST_WINAPI inline i32 _lseek(i32 fd, i32 offset, i32 whence) {
+PEHOST_CDECL inline i32 _lseek(i32 fd, i32 offset, i32 whence) {
     i64 r = _lseeki64(fd, offset, whence);
     if (r <= 0x7FFFFFFF) return static_cast<i32>(r);
     errno_ref() = ERR_INVAL;
     return -1;
 }
 
-PEHOST_WINAPI inline i32 _isatty(i32 fd) {
+PEHOST_CDECL inline i32 _isatty(i32 fd) {
     detail::Descriptor d = detail::descriptor(fd);
     return d.known && win32::GetFileType(d.handle) == 2 ? 64 : 0;
 }
 
-PEHOST_WINAPI inline i32 _setmode(i32 fd, i32 mode) {
+PEHOST_CDECL inline i32 _setmode(i32 fd, i32 mode) {
     detail::Descriptor d = detail::descriptor(fd);
     if (!d.known) return -1;
     if (mode != MODE_TEXT && mode != MODE_BINARY) {
@@ -422,55 +422,70 @@ PEHOST_WINAPI inline i32 _setmode(i32 fd, i32 mode) {
     return text ? MODE_TEXT : MODE_BINARY;
 }
 
-PEHOST_WINAPI inline i32 strtol(const char* s, char** end, i32 base) { return detail::to_signed<i32>(s, end, base); }
-PEHOST_WINAPI inline u32 strtoul(const char* s, char** end, i32 base) { return detail::to_unsigned<u32>(s, end, base); }
-PEHOST_WINAPI inline i64 strtoll(const char* s, char** end, i32 base) { return detail::to_signed<i64>(s, end, base); }
-PEHOST_WINAPI inline u64 strtoull(const char* s, char** end, i32 base) { return detail::to_unsigned<u64>(s, end, base); }
-PEHOST_WINAPI inline i32 wcstol(const u16* s, u16** end, i32 base) { return detail::to_signed<i32>(s, end, base); }
-PEHOST_WINAPI inline u32 wcstoul(const u16* s, u16** end, i32 base) { return detail::to_unsigned<u32>(s, end, base); }
-PEHOST_WINAPI inline i64 wcstoll(const u16* s, u16** end, i32 base) { return detail::to_signed<i64>(s, end, base); }
-PEHOST_WINAPI inline u64 wcstoull(const u16* s, u16** end, i32 base) { return detail::to_unsigned<u64>(s, end, base); }
-PEHOST_WINAPI inline i32 atoi(const char* s) { return detail::to_signed<i32>(s, static_cast<char**>(nullptr), 10); }
-PEHOST_WINAPI inline i64 _atoi64(const char* s) { return detail::to_signed<i64>(s, static_cast<char**>(nullptr), 10); }
+PEHOST_CDECL inline i32 strtol(const char* s, char** end, i32 base) { return detail::to_signed<i32>(s, end, base); }
+PEHOST_CDECL inline u32 strtoul(const char* s, char** end, i32 base) { return detail::to_unsigned<u32>(s, end, base); }
+PEHOST_CDECL inline i64 strtoll(const char* s, char** end, i32 base) { return detail::to_signed<i64>(s, end, base); }
+PEHOST_CDECL inline u64 strtoull(const char* s, char** end, i32 base) { return detail::to_unsigned<u64>(s, end, base); }
+PEHOST_CDECL inline i32 wcstol(const u16* s, u16** end, i32 base) { return detail::to_signed<i32>(s, end, base); }
+PEHOST_CDECL inline u32 wcstoul(const u16* s, u16** end, i32 base) { return detail::to_unsigned<u32>(s, end, base); }
+PEHOST_CDECL inline i64 wcstoll(const u16* s, u16** end, i32 base) { return detail::to_signed<i64>(s, end, base); }
+PEHOST_CDECL inline u64 wcstoull(const u16* s, u16** end, i32 base) { return detail::to_unsigned<u64>(s, end, base); }
+PEHOST_CDECL inline i32 atoi(const char* s) { return detail::to_signed<i32>(s, static_cast<char**>(nullptr), 10); }
+PEHOST_CDECL inline i64 _atoi64(const char* s) { return detail::to_signed<i64>(s, static_cast<char**>(nullptr), 10); }
 
-PEHOST_WINAPI inline i32 isalpha(i32 c) { return isupper(c) || islower(c); }
-PEHOST_WINAPI inline i32 isdigit(i32 c) { return c >= '0' && c <= '9'; }
-PEHOST_WINAPI inline i32 isalnum(i32 c) { return isalpha(c) || isdigit(c); }
-PEHOST_WINAPI inline i32 isxdigit(i32 c) { return isdigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
-PEHOST_WINAPI inline i32 iscntrl(i32 c) { return (c >= 0 && c < 32) || c == 127; }
-PEHOST_WINAPI inline i32 isprint(i32 c) { return c >= 32 && c < 127; }
-PEHOST_WINAPI inline i32 isgraph(i32 c) { return c > 32 && c < 127; }
-PEHOST_WINAPI inline i32 ispunct(i32 c) { return isgraph(c) && !isalnum(c); }
-PEHOST_WINAPI inline i32 toupper(i32 c) { return islower(c) ? c - 32 : c; }
+PEHOST_CDECL inline i32 isalpha(i32 c) { return isupper(c) || islower(c); }
+PEHOST_CDECL inline i32 isdigit(i32 c) { return c >= '0' && c <= '9'; }
+PEHOST_CDECL inline i32 isalnum(i32 c) { return isalpha(c) || isdigit(c); }
+PEHOST_CDECL inline i32 isxdigit(i32 c) { return isdigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+PEHOST_CDECL inline i32 iscntrl(i32 c) { return (c >= 0 && c < 32) || c == 127; }
+PEHOST_CDECL inline i32 isprint(i32 c) { return c >= 32 && c < 127; }
+PEHOST_CDECL inline i32 isgraph(i32 c) { return c > 32 && c < 127; }
+PEHOST_CDECL inline i32 ispunct(i32 c) { return isgraph(c) && !isalnum(c); }
+PEHOST_CDECL inline i32 toupper(i32 c) { return islower(c) ? c - 32 : c; }
 
-PEHOST_WINAPI inline u64 strnlen(const char* s, u64 most) {
+PEHOST_CDECL inline uptr strnlen(const char* s, uptr most) {
     u64 n = 0;
     while (n < most && s[n]) ++n;
     return n;
 }
 
-PEHOST_WINAPI inline u64 mbrtowc(u16* out, const char* s, u64 count, void*) {
+PEHOST_CDECL inline uptr mbrtowc(u16* out, const char* s, uptr count, void*) {
     if (!s) return 0;
-    if (count == 0) return static_cast<u64>(-2);
+    if (count == 0) return static_cast<uptr>(-2);
     u8 c = static_cast<u8>(*s);
     if (out) *out = c;
     return c ? 1 : 0;
 }
 
-PEHOST_WINAPI inline u64 wcrtomb(char* out, u16 c, void*) {
+PEHOST_CDECL inline uptr mbsrtowcs(u16* out, const char** source, uptr count, void*) {
+    if (!source || !*source) return 0;
+    const u8* s = reinterpret_cast<const u8*>(*source);
+    uptr n = 0;
+    while (s[n] && (!out || n < count)) {
+        if (out) out[n] = s[n];
+        ++n;
+    }
+    if (out) {
+        if (n < count) out[n] = 0;
+        *source = n < count ? nullptr : *source + n;
+    }
+    return n;
+}
+
+PEHOST_CDECL inline uptr wcrtomb(char* out, u16 c, void*) {
     if (!out) return 1;
     if (c > 0xFF) {
         errno_ref() = ERR_ILSEQ;
-        return static_cast<u64>(-1);
+        return static_cast<uptr>(-1);
     }
     *out = static_cast<char>(c);
     return 1;
 }
 
-PEHOST_WINAPI inline i32 btowc(i32 c) { return c == -1 ? 0xFFFF : static_cast<u8>(c); }
-PEHOST_WINAPI inline i32 wctob(u16 c) { return c <= 0xFF ? static_cast<i8>(static_cast<u8>(c)) : -1; }
+PEHOST_CDECL inline i32 btowc(i32 c) { return c == -1 ? 0xFFFF : static_cast<u8>(c); }
+PEHOST_CDECL inline i32 wctob(u16 c) { return c <= 0xFF ? static_cast<i8>(static_cast<u8>(c)) : -1; }
 
-PEHOST_WINAPI inline void qsort(void* raw, u64 count, u64 size, void* order) {
+PEHOST_CDECL inline void qsort(void* raw, uptr count, uptr size, void* order) {
     if (count < 2 || size == 0) return;
     if (!raw || !order) {
         errno_ref() = ERR_INVAL;
@@ -485,7 +500,7 @@ PEHOST_WINAPI inline void qsort(void* raw, u64 count, u64 size, void* order) {
     }
 }
 
-PEHOST_WINAPI inline void* bsearch(const void* key, const void* raw, u64 count, u64 size, void* order) {
+PEHOST_CDECL inline void* bsearch(const void* key, const void* raw, uptr count, uptr size, void* order) {
     const u8* base = static_cast<const u8*>(raw);
     detail::Compare compare = reinterpret_cast<detail::Compare>(order);
     u64 low = 0;
@@ -500,19 +515,19 @@ PEHOST_WINAPI inline void* bsearch(const void* key, const void* raw, u64 count, 
     return nullptr;
 }
 
-PEHOST_WINAPI inline void srand(u32 seed) {
+PEHOST_CDECL inline void srand(u32 seed) {
     thread_library().seed = seed;
     thread_library().seeded = true;
 }
 
-PEHOST_WINAPI inline i32 rand() {
+PEHOST_CDECL inline i32 rand() {
     ThreadLibrary& t = thread_library();
     if (!t.seeded) srand(1);
     t.seed = t.seed * 214013u + 2531011u;
     return static_cast<i32>(t.seed >> 16) & RANDOM_MOST;
 }
 
-PEHOST_WINAPI inline i64 _time64(i64* out) {
+PEHOST_CDECL inline i64 _time64(i64* out) {
     u32 now[2] = { 0, 0 };
     win32::GetSystemTimeAsFileTime(now);
     u64 ticks = now[0] | (static_cast<u64>(now[1]) << 32);
@@ -522,7 +537,7 @@ PEHOST_WINAPI inline i64 _time64(i64* out) {
     return t;
 }
 
-PEHOST_WINAPI inline i32 _gmtime64_s(ucrt::Tm* out, const i64* t) {
+PEHOST_CDECL inline i32 _gmtime64_s(ucrt::Tm* out, const i64* t) {
     if (!out || !t) {
         errno_ref() = ERR_INVAL;
         return ERR_INVAL;
@@ -530,16 +545,16 @@ PEHOST_WINAPI inline i32 _gmtime64_s(ucrt::Tm* out, const i64* t) {
     return detail::split_time(*t, out) ? 0 : ERR_INVAL;
 }
 
-PEHOST_WINAPI inline i32 _localtime64_s(ucrt::Tm* out, const i64* t) { return _gmtime64_s(out, t); }
+PEHOST_CDECL inline i32 _localtime64_s(ucrt::Tm* out, const i64* t) { return _gmtime64_s(out, t); }
 
-PEHOST_WINAPI inline ucrt::Tm* _gmtime64(const i64* t) {
+PEHOST_CDECL inline ucrt::Tm* _gmtime64(const i64* t) {
     ucrt::Tm* out = &thread_library().tm;
     return _gmtime64_s(out, t) == 0 ? out : nullptr;
 }
 
-PEHOST_WINAPI inline ucrt::Tm* _localtime64(const i64* t) { return _gmtime64(t); }
+PEHOST_CDECL inline ucrt::Tm* _localtime64(const i64* t) { return _gmtime64(t); }
 
-PEHOST_WINAPI inline i64 _mktime64(ucrt::Tm* t) {
+PEHOST_CDECL inline i64 _mktime64(ucrt::Tm* t) {
     if (!t) {
         errno_ref() = ERR_INVAL;
         return -1;
@@ -558,29 +573,29 @@ PEHOST_WINAPI inline i64 _mktime64(ucrt::Tm* t) {
     return at;
 }
 
-PEHOST_WINAPI inline double _difftime64(i64 end, i64 start) { return static_cast<double>(end - start); }
+PEHOST_CDECL inline double _difftime64(i64 end, i64 start) { return static_cast<double>(end - start); }
 
-PEHOST_WINAPI inline i32 clock() {
+PEHOST_CDECL inline i32 clock() {
     u64 now = win32::GetTickCount64();
     static u64 first = now;
     return static_cast<i32>(now - first);
 }
 
-PEHOST_WINAPI inline double ceil(double x) { return detail::whole(x, detail::Toward::Up); }
-PEHOST_WINAPI inline float ceilf(float x) { return detail::whole(x, detail::Toward::Up); }
-PEHOST_WINAPI inline double floor(double x) { return detail::whole(x, detail::Toward::Down); }
-PEHOST_WINAPI inline float floorf(float x) { return detail::whole(x, detail::Toward::Down); }
-PEHOST_WINAPI inline double trunc(double x) { return detail::whole(x, detail::Toward::Zero); }
-PEHOST_WINAPI inline double round(double x) { return detail::whole(x, detail::Toward::Nearest); }
+PEHOST_CDECL inline double ceil(double x) { return detail::whole(x, detail::Toward::Up); }
+PEHOST_CDECL inline float ceilf(float x) { return detail::whole(x, detail::Toward::Up); }
+PEHOST_CDECL inline double floor(double x) { return detail::whole(x, detail::Toward::Down); }
+PEHOST_CDECL inline float floorf(float x) { return detail::whole(x, detail::Toward::Down); }
+PEHOST_CDECL inline double trunc(double x) { return detail::whole(x, detail::Toward::Zero); }
+PEHOST_CDECL inline double round(double x) { return detail::whole(x, detail::Toward::Nearest); }
 
-PEHOST_WINAPI inline double sqrt(double x) {
+PEHOST_CDECL inline double sqrt(double x) {
     if (x < 0) errno_ref() = ERR_DOM;
     double r;
     asm("sqrtsd %1, %0" : "=x"(r) : "x"(x));
     return r;
 }
 
-PEHOST_WINAPI inline double fmod(double x, double y) {
+PEHOST_CDECL inline double fmod(double x, double y) {
     using namespace precise;
     if (is_nan(x) || is_nan(y)) return x + y;
     if (is_infinite(x) || y == 0) {
@@ -614,28 +629,28 @@ PEHOST_WINAPI inline double fmod(double x, double y) {
     return from_bits(bits | (bits_of(x) & (1ull << 63)));
 }
 
-PEHOST_WINAPI inline double log(double x) {
+PEHOST_CDECL inline double log(double x) {
     precise::Fault fault = precise::Fault::None;
     double r = detail::log_in(x, nullptr, &fault);
     ucrt::detail::report(fault);
     return r;
 }
 
-PEHOST_WINAPI inline double log10(double x) {
+PEHOST_CDECL inline double log10(double x) {
     precise::Fault fault = precise::Fault::None;
     double r = detail::log_in(x, &detail::LN10, &fault);
     ucrt::detail::report(fault);
     return r;
 }
 
-PEHOST_WINAPI inline double log2(double x) {
+PEHOST_CDECL inline double log2(double x) {
     precise::Fault fault = precise::Fault::None;
     double r = detail::log_in(x, &precise::LN2, &fault);
     ucrt::detail::report(fault);
     return r;
 }
 
-PEHOST_WINAPI inline double exp(double x) {
+PEHOST_CDECL inline double exp(double x) {
     if (precise::is_nan(x)) return x + x;
     if (precise::is_infinite(x)) return x > 0 ? x : 0;
     if (precise::magnitude(x) < 0x1p-60) return 1 + x;
@@ -645,7 +660,7 @@ PEHOST_WINAPI inline double exp(double x) {
     return r;
 }
 
-PEHOST_WINAPI inline void* _aligned_malloc(u64 bytes, u64 alignment) {
+PEHOST_CDECL inline void* _aligned_malloc(uptr bytes, uptr alignment) {
     if (alignment == 0 || (alignment & (alignment - 1))) {
         errno_ref() = ERR_INVAL;
         return nullptr;
@@ -663,17 +678,17 @@ PEHOST_WINAPI inline void* _aligned_malloc(u64 bytes, u64 alignment) {
     return reinterpret_cast<void*>(at);
 }
 
-PEHOST_WINAPI inline void _aligned_free(void* p) {
+PEHOST_CDECL inline void _aligned_free(void* p) {
     if (p) free(static_cast<void**>(p)[-1]);
 }
 
-PEHOST_WINAPI inline u32 _set_abort_behavior(u32 flags, u32 mask) {
+PEHOST_CDECL inline u32 _set_abort_behavior(u32 flags, u32 mask) {
     u32 old = g_abort_behavior;
     g_abort_behavior = (old & ~mask) | (flags & mask & 3);
     return old;
 }
 
-PEHOST_WINAPI inline i32 _set_error_mode(i32 mode) {
+PEHOST_CDECL inline i32 _set_error_mode(i32 mode) {
     if (mode < 0 || mode > 3) {
         errno_ref() = ERR_INVAL;
         return -1;
@@ -683,7 +698,7 @@ PEHOST_WINAPI inline i32 _set_error_mode(i32 mode) {
     return old;
 }
 
-PEHOST_WINAPI inline void _register_thread_local_exe_atexit_callback(void* callback) { g_thread_exit = callback; }
+PEHOST_CDECL inline void _register_thread_local_exe_atexit_callback(void* callback) { g_thread_exit = callback; }
 
 inline const ImportTable* library_table() {
 #define PEHOST_BOTH(name) { "ucrtbase.dll", #name, reinterpret_cast<void*>(&msvcrt::name) }, { "msvcrt.dll", #name, reinterpret_cast<void*>(&msvcrt::name) }
@@ -695,7 +710,7 @@ inline const ImportTable* library_table() {
         PEHOST_NEW(strtoll), PEHOST_NEW(strtoull), PEHOST_BOTH(wcstol), PEHOST_BOTH(wcstoul), PEHOST_NEW(wcstoll), PEHOST_NEW(wcstoull),
         PEHOST_BOTH(atoi), PEHOST_BOTH(_atoi64), PEHOST_BOTH(isalpha), PEHOST_BOTH(isdigit), PEHOST_BOTH(isalnum), PEHOST_BOTH(isxdigit),
         PEHOST_BOTH(iscntrl), PEHOST_BOTH(isprint), PEHOST_BOTH(isgraph), PEHOST_BOTH(ispunct), PEHOST_BOTH(toupper), PEHOST_BOTH(strnlen),
-        PEHOST_BOTH(mbrtowc), PEHOST_BOTH(wcrtomb), PEHOST_BOTH(btowc), PEHOST_BOTH(wctob), PEHOST_BOTH(qsort), PEHOST_BOTH(bsearch),
+        PEHOST_BOTH(mbrtowc), PEHOST_BOTH(mbsrtowcs), PEHOST_BOTH(_strdup), PEHOST_BOTH(_assert), PEHOST_BOTH(wcrtomb), PEHOST_BOTH(btowc), PEHOST_BOTH(wctob), PEHOST_BOTH(qsort), PEHOST_BOTH(bsearch),
         PEHOST_BOTH(srand), PEHOST_BOTH(rand), PEHOST_BOTH(_time64), PEHOST_BOTH(_gmtime64_s), PEHOST_BOTH(_localtime64_s), PEHOST_BOTH(_gmtime64),
         PEHOST_BOTH(_localtime64), PEHOST_BOTH(_mktime64), PEHOST_BOTH(_difftime64), PEHOST_BOTH(clock), PEHOST_BOTH(ceil), PEHOST_BOTH(ceilf),
         PEHOST_BOTH(floor), PEHOST_BOTH(floorf), PEHOST_NEW(trunc), PEHOST_NEW(round), PEHOST_BOTH(sqrt), PEHOST_BOTH(fmod), PEHOST_BOTH(log),
@@ -710,8 +725,12 @@ inline const ImportTable* library_table() {
         { "ucrtbase.dll", "longjmp", reinterpret_cast<void*>(&msvcrt::longjmp) },
         { "ucrtbase.dll", "__intrinsic_setjmp", reinterpret_cast<void*>(&SetJumpEntry) }, { "ucrtbase.dll", "__intrinsic_setjmpex", reinterpret_cast<void*>(&SetJumpEntry) },
         PEHOST_ENTRY("ucrtbase.dll", _CxxThrowException),
-        { "ucrtbase.dll", "__CxxFrameHandler3", reinterpret_cast<void*>(&vcrt::__CxxFrameHandler3) },
+        { "ucrtbase.dll", "__CxxFrameHandler3", PEHOST_CXX_FRAME },
+#ifdef __i386__
+        PEHOST_FRAMES("ucrtbase.dll"),
+#else
         { "ucrtbase.dll", "__CxxFrameHandler4", reinterpret_cast<void*>(&vcrt::__CxxFrameHandler4) },
+#endif
     };
 #undef PEHOST_BOTH
 #undef PEHOST_NEW

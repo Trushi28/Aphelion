@@ -29,6 +29,53 @@ struct Memory {
 };
 static_assert(sizeof(Memory) == 112);
 
+struct Usage {
+    Timespec user;
+    Timespec kernel;
+    u64 others[14];
+};
+static_assert(sizeof(Usage) == 144);
+
+}
+
+namespace lx::shape {
+
+template <>
+struct Of<sysinfo::Memory> {
+    static constexpr bool DIFFERS = true;
+    struct Small {
+        i32 uptime;
+        u32 loads[3], total, free, shared, buffers, swap, free_swap;
+        u16 processes, pad;
+        u32 high, free_high, unit;
+        u8 rest[8];
+    };
+    static_assert(sizeof(Small) == 64);
+    static void shrink(const sysinfo::Memory& t, Small* s) {
+        *s = Small{ low(t.uptime), { low(t.loads[0]), low(t.loads[1]), low(t.loads[2]) }, low(t.total), low(t.free), low(t.shared), low(t.buffers), low(t.swap), low(t.free_swap), t.processes, 0, low(t.high), low(t.free_high), t.unit, {} };
+    }
+};
+
+template <>
+struct Of<sysinfo::Usage> {
+    static constexpr bool DIFFERS = true;
+    struct Small {
+        Of<Timespec>::Small user, kernel;
+        u32 others[14];
+    };
+    static_assert(sizeof(Small) == 72);
+    static void shrink(const sysinfo::Usage& t, Small* s) {
+        *s = Small{};
+        Of<Timespec>::shrink(t.user, &s->user);
+        Of<Timespec>::shrink(t.kernel, &s->kernel);
+        for (u32 i = 0; i < 14; ++i) s->others[i] = low(t.others[i]);
+    }
+};
+
+}
+
+namespace lx::sysinfo {
+
 inline u64 wall_ns() {
     userabi::ClockRecord record{};
     const bool known = os::clock(&record) == 0 && (record.flags & userabi::CLOCK_WALL_VALID);
@@ -43,13 +90,6 @@ inline u32 cores() {
 }
 
 constexpr Timespec spec(u64 ns) { return { static_cast<i64>(ns / SECOND), static_cast<i64>(ns % SECOND) }; }
-
-struct Usage {
-    Timespec user;
-    Timespec kernel;
-    u64 others[14];
-};
-static_assert(sizeof(Usage) == 144);
 
 inline Usage usage_of(const Spent& s) {
     Usage u{ spec(s.user), spec(s.kernel), {} };
@@ -67,7 +107,7 @@ inline i64 usage(i64 who, u64 at) {
 inline i64 times(u64 at) {
     constexpr u64 TICK = SECOND / 100;
     const Spent own = task::spent_by(0), waited = task::spent_waited();
-    const u64 out[4] = { own.user / TICK, own.kernel / TICK, waited.user / TICK, waited.kernel / TICK };
+    const Ticks out{ { own.user / TICK, own.kernel / TICK, waited.user / TICK, waited.kernel / TICK } };
     if (at && !mem::put(at, out)) return EFAULT;
     return static_cast<i64>(os::clock_ns() / TICK);
 }
@@ -97,12 +137,15 @@ inline i64 read_clock(u64 clock, u64* ns) {
     }
 }
 
-inline i64 span_of(u64 at, u64* ns) {
-    Timespec s;
-    if (!mem::get(at, &s)) return EFAULT;
+inline i64 span_from(const Timespec& s, u64* ns) {
     if (s.seconds < 0 || s.nanoseconds < 0 || s.nanoseconds >= static_cast<i64>(SECOND)) return EINVAL;
     *ns = static_cast<u64>(s.seconds) > 1ull << 33 ? NEVER / 2 : static_cast<u64>(s.seconds) * SECOND + static_cast<u64>(s.nanoseconds);
     return 0;
+}
+
+inline i64 span_of(u64 at, u64* ns) {
+    Timespec s;
+    return mem::get(at, &s) ? span_from(s, ns) : EFAULT;
 }
 
 inline i64 deadline_after(u64 at, u64* deadline) {
@@ -192,7 +235,9 @@ inline i64 limits(Thread& t, u64 pid, u64 which, u64 next, u64 old) {
 
 inline i64 affinity(u64 bytes, u64 at) {
     u64 mask = cores() >= 64 ? ~0ull : (1ull << cores()) - 1;
-    if (bytes < 8 || (bytes & 7)) return EINVAL;
+    const u64 word = mem::word_bytes();
+    if (bytes < word || (bytes & (word - 1))) return EINVAL;
+    if (bytes == 4) return mem::put(at, static_cast<u32>(mask)) ? 4 : EFAULT;
     return mem::put(at, mask) ? 8 : EFAULT;
 }
 

@@ -2554,7 +2554,6 @@ const u16* wide(const char* text, u32 slot = 0) {
 }
 
 struct FakeTypeInfo {
-    void* vtable;
     void* undecorated;
     char decorated[24];
 };
@@ -3152,7 +3151,7 @@ void extended_tests() {
     src.what = nullptr;
     vc::__std_exception_copy(&src, &dst);
     expect(dst.what == nullptr, "an empty message copies as empty");
-    FakeTypeInfo ta{ nullptr, nullptr, ".?AVfoo@@" }, tb{ nullptr, nullptr, ".?AVfoo@@" }, tc{ nullptr, nullptr, ".?AVbar@@" };
+    FakeTypeInfo ta{ nullptr, ".?AVfoo@@" }, tb{ nullptr, ".?AVfoo@@" }, tc{ nullptr, ".?AVbar@@" };
     expect(vc::__std_type_info_compare(&ta, &ta) == 0 && vc::__std_type_info_compare(&ta, &tb) == 0 && vc::__std_type_info_compare(&ta, &tc) > 0 && vc::__std_type_info_compare(&tc, &ta) < 0, "type information compares by decorated name");
     expect(vc::__std_type_info_hash(&ta) == vc::__std_type_info_hash(&tb) && vc::__std_type_info_hash(&ta) != vc::__std_type_info_hash(&tc), "and hashes by it");
     expect(vc::_get_purecall_handler() == nullptr && vc::_set_purecall_handler(reinterpret_cast<void*>(0x10)) == nullptr && vc::_set_purecall_handler(nullptr) == reinterpret_cast<void*>(0x10),

@@ -4,6 +4,38 @@
 extern "C" i32 pehost_ctx_save(u64* context) __attribute__((returns_twice));
 extern "C" [[noreturn]] void pehost_ctx_jump(u64* context);
 
+#ifdef __i386__
+asm(R"(
+.text
+.globl pehost_ctx_save
+.type pehost_ctx_save,@function
+pehost_ctx_save:
+    movl 4(%esp), %edx
+    movl %ebx, 0(%edx)
+    movl %ebp, 4(%edx)
+    movl %esi, 8(%edx)
+    movl %edi, 12(%edx)
+    leal 4(%esp), %eax
+    movl %eax, 16(%edx)
+    movl (%esp), %eax
+    movl %eax, 20(%edx)
+    xorl %eax, %eax
+    ret
+.size pehost_ctx_save, .-pehost_ctx_save
+.globl pehost_ctx_jump
+.type pehost_ctx_jump,@function
+pehost_ctx_jump:
+    movl 4(%esp), %edx
+    movl 0(%edx), %ebx
+    movl 4(%edx), %ebp
+    movl 8(%edx), %esi
+    movl 12(%edx), %edi
+    movl 16(%edx), %esp
+    movl $1, %eax
+    jmp *20(%edx)
+.size pehost_ctx_jump, .-pehost_ctx_jump
+)");
+#else
 asm(R"(
 .text
 .globl pehost_ctx_save
@@ -36,6 +68,7 @@ pehost_ctx_jump:
     jmpq *56(%rdi)
 .size pehost_ctx_jump, .-pehost_ctx_jump
 )");
+#endif
 
 #if defined(__SANITIZE_ADDRESS__)
 extern "C" void __asan_handle_no_return();
@@ -136,7 +169,7 @@ inline bool init_worker(u32 index) {
     s.stack = stack;
     s.stack_bytes = stack_bytes;
     s.teb = reinterpret_cast<Teb*>(support);
-    s.tls_array = reinterpret_cast<u64*>(support + 3 * PAGE);
+    s.tls_array = reinterpret_cast<uptr*>(support + 3 * PAGE);
     s.fls = s.tls_array + TLS_SLOTS;
     s.teb->self = reinterpret_cast<u64>(s.teb);
     s.teb->host_slot = index;
@@ -182,6 +215,7 @@ inline void reinit_for_job(sync::Slot& s, const sync::Object& job) {
     t->stack_base = reinterpret_cast<u64>(s.stack + s.stack_bytes);
     t->stack_limit = reinterpret_cast<u64>(s.stack);
     t->self = reinterpret_cast<u64>(t);
+    if (sizeof(void*) == 4) t->exception_list = 0xFFFFFFFFu;
     t->client_process = process;
     t->client_thread = job.id;
     t->tls_pointer = reinterpret_cast<u64>(s.tls_array);
@@ -348,7 +382,7 @@ inline sync::Object* thread_of(u64 handle, i32* index) {
 
 namespace win32 {
 
-PEHOST_WINAPI inline u64 CreateThread(void*, u64, void* start, void* parameter, u32 flags, u32* thread_id) {
+PEHOST_WINAPI inline uptr CreateThread(void*, uptr, void* start, void* parameter, u32 flags, u32* thread_id) {
     if (start == nullptr) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -418,7 +452,7 @@ PEHOST_WINAPI inline u64 CreateThread(void*, u64, void* start, void* parameter, 
     pehost_ctx_jump(s.context);
 }
 
-PEHOST_WINAPI inline i32 GetExitCodeThread(u64 handle, u32* code) {
+PEHOST_WINAPI inline i32 GetExitCodeThread(uptr handle, u32* code) {
     sync::Host guard;
     if (const sync::Object* c = objects::resolve(handle); c && c->kind == sync::OBJ_CHILD_THREAD && code) {
         if (!io::child_exit(static_cast<u32>(c->count), code)) *code = STILL_ACTIVE;
@@ -433,7 +467,7 @@ PEHOST_WINAPI inline i32 GetExitCodeThread(u64 handle, u32* code) {
     return 1;
 }
 
-PEHOST_WINAPI inline u32 ResumeThread(u64 handle) {
+PEHOST_WINAPI inline u32 ResumeThread(uptr handle) {
     sync::Host guard;
     sync::Object* o = threads::thread_of(handle, nullptr);
     if (!o) {
@@ -446,14 +480,24 @@ PEHOST_WINAPI inline u32 ResumeThread(u64 handle) {
     return 1;
 }
 
-PEHOST_WINAPI inline u32 SuspendThread(u64 handle) {
+PEHOST_WINAPI inline u32 SuspendThread(uptr handle) {
     sync::Host guard;
     sync::Object* o = threads::thread_of(handle, nullptr);
     set_last_error(o ? ERROR_NOT_SUPPORTED : ERROR_INVALID_HANDLE);
     return 0xFFFFFFFFu;
 }
 
-PEHOST_WINAPI inline i32 TerminateThread(u64 handle, u32) {
+PEHOST_WINAPI inline i32 GetThreadContext(uptr handle, void*) {
+    SuspendThread(handle);
+    return 0;
+}
+
+PEHOST_WINAPI inline i32 SetThreadContext(uptr handle, const void*) {
+    SuspendThread(handle);
+    return 0;
+}
+
+PEHOST_WINAPI inline i32 TerminateThread(uptr handle, u32) {
     sync::Host guard;
     sync::Object* o = threads::thread_of(handle, nullptr);
     set_last_error(o ? ERROR_NOT_SUPPORTED : ERROR_INVALID_HANDLE);
@@ -465,7 +509,7 @@ PEHOST_WINAPI inline i32 SwitchToThread() {
     return 1;
 }
 
-PEHOST_WINAPI inline u32 GetThreadId(u64 handle) {
+PEHOST_WINAPI inline u32 GetThreadId(uptr handle) {
     sync::Host guard;
     sync::Object* o = threads::thread_of(handle, nullptr);
     if (!o) {
@@ -475,7 +519,7 @@ PEHOST_WINAPI inline u32 GetThreadId(u64 handle) {
     return o->id;
 }
 
-PEHOST_WINAPI inline i32 SetThreadPriority(u64 handle, i32) {
+PEHOST_WINAPI inline i32 SetThreadPriority(uptr handle, i32) {
     sync::Host guard;
     if (!threads::thread_of(handle, nullptr)) {
         set_last_error(ERROR_INVALID_HANDLE);
@@ -484,7 +528,7 @@ PEHOST_WINAPI inline i32 SetThreadPriority(u64 handle, i32) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 GetThreadPriority(u64 handle) {
+PEHOST_WINAPI inline i32 GetThreadPriority(uptr handle) {
     sync::Host guard;
     if (!threads::thread_of(handle, nullptr)) {
         set_last_error(ERROR_INVALID_HANDLE);
@@ -493,7 +537,19 @@ PEHOST_WINAPI inline i32 GetThreadPriority(u64 handle) {
     return 0;
 }
 
-PEHOST_WINAPI inline u64 SetThreadAffinityMask(u64 handle, u64 mask) {
+PEHOST_WINAPI inline i32 GetProcessAffinityMask(uptr, uptr* process, uptr* system) {
+    if (process) *process = 1;
+    if (system) *system = 1;
+    return 1;
+}
+
+PEHOST_WINAPI inline i32 SetProcessAffinityMask(uptr, uptr mask) {
+    if (mask == 1) return 1;
+    set_last_error(ERROR_INVALID_PARAMETER);
+    return 0;
+}
+
+PEHOST_WINAPI inline uptr SetThreadAffinityMask(uptr handle, uptr mask) {
     sync::Host guard;
     if (!threads::thread_of(handle, nullptr)) {
         set_last_error(ERROR_INVALID_HANDLE);
@@ -508,12 +564,12 @@ PEHOST_WINAPI inline u64 SetThreadAffinityMask(u64 handle, u64 mask) {
 
 PEHOST_WINAPI inline u32 GetCurrentProcessorNumber() { return 0; }
 
-PEHOST_WINAPI inline i32 SetThreadDescription(u64 handle, const u16*) {
+PEHOST_WINAPI inline i32 SetThreadDescription(uptr handle, const u16*) {
     sync::Host guard;
     return threads::thread_of(handle, nullptr) ? 0 : static_cast<i32>(0x80070006u);
 }
 
-PEHOST_WINAPI inline i32 DisableThreadLibraryCalls(u64 module) {
+PEHOST_WINAPI inline i32 DisableThreadLibraryCalls(uptr module) {
     sync::Loader guard;
     if (!modules::disable_thread_calls(module)) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -529,6 +585,7 @@ inline const ImportTable* kernel32t_table() {
     static const Import items[] = {
         PEHOST_T(CreateThread), PEHOST_T(ExitThread), PEHOST_T(GetExitCodeThread), PEHOST_T(ResumeThread), PEHOST_T(SuspendThread),
         PEHOST_T(TerminateThread), PEHOST_T(SwitchToThread), PEHOST_T(GetThreadId), PEHOST_T(SetThreadPriority), PEHOST_T(GetThreadPriority),
+        PEHOST_T(GetThreadContext), PEHOST_T(SetThreadContext), PEHOST_T(GetProcessAffinityMask), PEHOST_T(SetProcessAffinityMask),
         PEHOST_T(SetThreadAffinityMask), PEHOST_T(GetCurrentProcessorNumber), PEHOST_T(SetThreadDescription), PEHOST_T(DisableThreadLibraryCalls),
     };
 #undef PEHOST_T

@@ -96,16 +96,16 @@ inline bool standard_snprintf(u64 options) { return (options & PRINTF_STANDARD_S
 
 }
 
-PEHOST_WINAPI inline File* __acrt_iob_func(u32 index) { return index < 3 ? &msvcrt::g_iob[index] : nullptr; }
+PEHOST_CDECL inline File* __acrt_iob_func(u32 index) { return index < 3 ? &msvcrt::g_iob[index] : nullptr; }
 
-PEHOST_WINAPI inline i32 __stdio_common_vfprintf(u64, File* fp, const char* f, void*, fmt::VaList ap) { return msvcrt::print_to(fp, f, ap, fmt::Style::Universal); }
+PEHOST_CDECL inline i32 __stdio_common_vfprintf(u64, File* fp, const char* f, void*, fmt::VaList ap) { return msvcrt::print_to(fp, f, ap, fmt::Style::Universal); }
 
-PEHOST_WINAPI inline i32 __stdio_common_vfwprintf(u64, File*, const u16*, void*, fmt::VaList) {
+PEHOST_CDECL inline i32 __stdio_common_vfwprintf(u64, File*, const u16*, void*, fmt::VaList) {
     msvcrt::errno_ref() = msvcrt::ERR_INVAL;
     return -1;
 }
 
-PEHOST_WINAPI inline i32 __stdio_common_vsprintf(u64 options, char* buffer, u64 count, const char* f, void*, fmt::VaList ap) {
+PEHOST_CDECL inline i32 __stdio_common_vsprintf(u64 options, char* buffer, uptr count, const char* f, void*, fmt::VaList ap) {
     msvcrt::detail::BufferSink sink{ buffer, count, 0 };
     i64 r = fmt::format(sink, f, ap, fmt::Style::Universal);
     if (r < 0) {
@@ -122,7 +122,7 @@ PEHOST_WINAPI inline i32 __stdio_common_vsprintf(u64 options, char* buffer, u64 
     return total > count ? -1 : static_cast<i32>(total);
 }
 
-PEHOST_WINAPI inline i32 _configure_narrow_argv(i32 mode) {
+PEHOST_CDECL inline i32 _configure_narrow_argv(i32 mode) {
     if (mode < ARGV_NONE || mode > ARGV_EXPANDED) return msvcrt::ERR_INVAL;
     if (mode == ARGV_NONE) {
         msvcrt::g_argc = 0;
@@ -134,7 +134,7 @@ PEHOST_WINAPI inline i32 _configure_narrow_argv(i32 mode) {
     return detail::narrow_arguments();
 }
 
-PEHOST_WINAPI inline i32 _configure_wide_argv(i32 mode) {
+PEHOST_CDECL inline i32 _configure_wide_argv(i32 mode) {
     if (mode < ARGV_NONE || mode > ARGV_EXPANDED) return msvcrt::ERR_INVAL;
     if (mode == ARGV_NONE) {
         msvcrt::g_argc = 0;
@@ -148,89 +148,89 @@ PEHOST_WINAPI inline i32 _configure_wide_argv(i32 mode) {
     return detail::wide_arguments();
 }
 
-PEHOST_WINAPI inline i32* __p___argc() {
+PEHOST_CDECL inline i32* __p___argc() {
     detail::narrow_arguments();
     return &g_argc_value;
 }
 
-PEHOST_WINAPI inline char*** __p___argv() {
+PEHOST_CDECL inline char*** __p___argv() {
     detail::narrow_arguments();
     return &msvcrt::g_argv;
 }
 
-PEHOST_WINAPI inline u16*** __p___wargv() {
+PEHOST_CDECL inline u16*** __p___wargv() {
     detail::wide_arguments();
     return &g_wide_argv;
 }
 
-PEHOST_WINAPI inline char*** __p__environ() {
+PEHOST_CDECL inline char*** __p__environ() {
     msvcrt::prepare_environment();
     return &msvcrt::g_environment;
 }
 
-PEHOST_WINAPI inline u16*** __p__wenviron() {
+PEHOST_CDECL inline u16*** __p__wenviron() {
     detail::wide_environment();
     return &g_wide_environment;
 }
 
-PEHOST_WINAPI inline char** _get_initial_narrow_environment() { return *__p__environ(); }
+PEHOST_CDECL inline char** _get_initial_narrow_environment() { return *__p__environ(); }
 
-PEHOST_WINAPI inline u16** _get_initial_wide_environment() { return *__p__wenviron(); }
+PEHOST_CDECL inline u16** _get_initial_wide_environment() { return *__p__wenviron(); }
 
-PEHOST_WINAPI inline i32 _initialize_narrow_environment() { return msvcrt::prepare_environment() ? 0 : -1; }
+PEHOST_CDECL inline i32 _initialize_narrow_environment() { return msvcrt::prepare_environment() ? 0 : -1; }
 
-PEHOST_WINAPI inline i32 _initialize_wide_environment() { return detail::wide_environment() == 0 ? 0 : -1; }
+PEHOST_CDECL inline i32 _initialize_wide_environment() { return detail::wide_environment() == 0 ? 0 : -1; }
 
-PEHOST_WINAPI inline i32* __p__fmode() { return &msvcrt::g_fmode; }
+PEHOST_CDECL inline i32* __p__fmode() { return &msvcrt::g_fmode; }
 
-PEHOST_WINAPI inline i32* __p__commode() { return &msvcrt::g_commode; }
+PEHOST_CDECL inline i32* __p__commode() { return &msvcrt::g_commode; }
 
-PEHOST_WINAPI inline i32 _set_fmode(i32 mode) {
+PEHOST_CDECL inline i32 _set_fmode(i32 mode) {
     if (mode != 0 && mode != 0x4000 && mode != 0x8000) return msvcrt::ERR_INVAL;
     msvcrt::g_fmode = mode;
     return 0;
 }
 
-PEHOST_WINAPI inline i32 _get_fmode(i32* mode) {
+PEHOST_CDECL inline i32 _get_fmode(i32* mode) {
     if (mode == nullptr) return msvcrt::ERR_INVAL;
     *mode = msvcrt::g_fmode;
     return 0;
 }
 
-PEHOST_WINAPI inline void _set_app_type(i32 type) { msvcrt::g_app_type = type; }
+PEHOST_CDECL inline void _set_app_type(i32 type) { msvcrt::g_app_type = type; }
 
-PEHOST_WINAPI inline i32 _set_new_mode(i32 mode) {
+PEHOST_CDECL inline i32 _set_new_mode(i32 mode) {
     if (mode != 0 && mode != 1) return -1;
     i32 old = g_new_mode;
     g_new_mode = mode;
     return old;
 }
 
-PEHOST_WINAPI inline void* _set_invalid_parameter_handler(void* handler) {
+PEHOST_CDECL inline void* _set_invalid_parameter_handler(void* handler) {
     void* old = g_invalid_parameter;
     g_invalid_parameter = handler;
     return old;
 }
 
-PEHOST_WINAPI inline i32 _configthreadlocale(i32) { return 0; }
+PEHOST_CDECL inline i32 _configthreadlocale(i32) { return 0; }
 
-PEHOST_WINAPI inline i32 _crt_atexit(void* fn) { return msvcrt::_onexit(fn) ? 0 : -1; }
+PEHOST_CDECL inline i32 _crt_atexit(void* fn) { return msvcrt::_onexit(fn) ? 0 : -1; }
 
-PEHOST_WINAPI inline i32 _crt_at_quick_exit(void* fn) {
+PEHOST_CDECL inline i32 _crt_at_quick_exit(void* fn) {
     if (g_quick_exit_count == msvcrt::MAX_ONEXIT) return -1;
     g_quick_exit[g_quick_exit_count++] = fn;
     return 0;
 }
 
-PEHOST_WINAPI inline void _c_exit() {}
+PEHOST_CDECL inline void _c_exit() {}
 
-PEHOST_WINAPI inline i32 _initialize_onexit_table(OnexitTable* table) {
+PEHOST_CDECL inline i32 _initialize_onexit_table(OnexitTable* table) {
     if (table == nullptr) return -1;
     table->first = table->last = table->end = nullptr;
     return 0;
 }
 
-PEHOST_WINAPI inline i32 _register_onexit_function(OnexitTable* table, void* fn) {
+PEHOST_CDECL inline i32 _register_onexit_function(OnexitTable* table, void* fn) {
     if (table == nullptr) return -1;
     if (table->last == table->end) {
         u64 used = static_cast<u64>(table->last - table->first);
@@ -245,30 +245,34 @@ PEHOST_WINAPI inline i32 _register_onexit_function(OnexitTable* table, void* fn)
     return 0;
 }
 
-PEHOST_WINAPI inline i32 _execute_onexit_table(OnexitTable* table) {
+PEHOST_CDECL inline i32 _execute_onexit_table(OnexitTable* table) {
     if (table == nullptr) return -1;
     void** first = table->first;
     void** last = table->last;
     table->first = table->last = table->end = nullptr;
     while (last > first) {
         void* fn = *--last;
-        if (fn) reinterpret_cast<void(PEHOST_WINAPI*)()>(fn)();
+        if (fn) reinterpret_cast<void(PEHOST_CDECL*)()>(fn)();
     }
     if (first) g_world.heap.free(first);
     return 0;
 }
 
-PEHOST_WINAPI inline void _fpreset() { asm volatile("fninit"); }
+PEHOST_CDECL inline void _fpreset() { asm volatile("fninit"); }
 
-PEHOST_WINAPI inline i32* __daylight() { return &g_daylight; }
+PEHOST_CDECL inline i32* __daylight() { return &g_daylight; }
 
-PEHOST_WINAPI inline i32* __timezone() { return &g_timezone; }
+PEHOST_CDECL inline i32* __timezone() { return &g_timezone; }
 
-PEHOST_WINAPI inline char** __tzname() { return g_tzname; }
+PEHOST_CDECL inline char** __tzname() { return g_tzname; }
 
-PEHOST_WINAPI inline void _tzset() {}
+PEHOST_CDECL inline void _tzset() {}
 
 }
+
+#ifdef __i386__
+#include "old32.hpp"
+#endif
 
 namespace pehost {
 
@@ -292,7 +296,11 @@ inline const ImportTable* runtime_imports() {
         PEHOST_SHARED(strncpy), PEHOST_SHARED(strcat), PEHOST_SHARED(strchr), PEHOST_SHARED(strrchr), PEHOST_SHARED(strstr),
         PEHOST_SHARED(getenv), PEHOST_SHARED(strerror), PEHOST_SHARED(localeconv), PEHOST_SHARED(_onexit), PEHOST_SHARED(_cexit),
         PEHOST_SHARED(exit), PEHOST_SHARED(_exit), PEHOST_SHARED(abort), PEHOST_SHARED(signal), PEHOST_SHARED(_initterm),
-        PEHOST_SHARED(_initterm_e), PEHOST_SHARED(_beginthreadex), PEHOST_SHARED(_endthreadex), PEHOST_SHARED(_beginthread), PEHOST_SHARED(_endthread), PEHOST_SHARED(__C_specific_handler), PEHOST_SHARED(__setusermatherr),
+        PEHOST_SHARED(_initterm_e), PEHOST_SHARED(_beginthreadex), PEHOST_SHARED(_endthreadex), PEHOST_SHARED(_beginthread), PEHOST_SHARED(_endthread),
+#ifndef __i386__
+        PEHOST_SHARED(__C_specific_handler),
+#endif
+        PEHOST_SHARED(__setusermatherr),
         PEHOST_UCRT(__acrt_iob_func), PEHOST_UCRT(__stdio_common_vfprintf), PEHOST_UCRT(__stdio_common_vfwprintf),
         PEHOST_UCRT(__stdio_common_vsprintf), PEHOST_UCRT(__stdio_common_vsscanf), PEHOST_UCRT(__stdio_common_vfscanf), PEHOST_UCRT(_configure_narrow_argv), PEHOST_UCRT(_configure_wide_argv),
         PEHOST_UCRT(__p___argc), PEHOST_UCRT(__p___argv), PEHOST_UCRT(__p___wargv), PEHOST_UCRT(__p__environ),
@@ -313,7 +321,13 @@ inline const ImportTable* runtime_imports() {
     };
 #undef PEHOST_SHARED
 #undef PEHOST_UCRT
-    static const ImportTable table{ items, sizeof(items) / sizeof(items[0]), msvcrt::library_table() };
+    static const ImportTable table{ items, sizeof(items) / sizeof(items[0]),
+#ifdef __i386__
+                                    old_table()
+#else
+                                    msvcrt::library_table()
+#endif
+    };
     return &table;
 }
 

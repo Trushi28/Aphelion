@@ -1,6 +1,6 @@
 #pragma once
-#include "abi.hpp"
 #include "os.hpp"
+#include "shape.hpp"
 
 namespace lx::mem {
 
@@ -17,6 +17,9 @@ constexpr u64 LEAST_CHUNK = 64 * 1024;
 constexpr u64 MOST_CHUNK = 4 * 1024 * 1024;
 constexpr u64 DROP_FROM = 1024 * 1024;
 constexpr u64 HEAP_BYTES = 1ull << 30;
+constexpr u64 NARROW_CHOOSE_FROM = 0x78000000ull;
+constexpr u64 NARROW_HIGHEST = 0xFFFFE000ull;
+constexpr u64 NARROW_HEAP_BYTES = 1ull << 29;
 
 struct Area {
     u64 base;
@@ -42,6 +45,7 @@ struct SharedPart {
 
 struct State {
     Lock lock;
+    bool narrow;
     Area area[MAX_AREAS + 2];
     u32 areas;
     Run run[MAX_RUNS + 2];
@@ -55,6 +59,9 @@ struct State {
 
 inline constinit State g{};
 
+inline u64 highest() { return g.narrow ? NARROW_HIGHEST : HIGHEST; }
+inline u64 word_bytes() { return g.narrow ? 4 : 8; }
+
 constexpr u32 usable(u32 prot) {
     if (prot & PROT_WRITE) return PROT_READ | PROT_WRITE;
     if (prot & PROT_EXEC) return PROT_READ | PROT_EXEC;
@@ -64,7 +71,7 @@ constexpr u32 usable(u32 prot) {
 constexpr bool writable_code(u32 prot) { return (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC); }
 
 inline bool place_ok(u64 base, u64 bytes) {
-    if ((base & (PAGE - 1)) || (bytes & (PAGE - 1)) || bytes == 0 || base < LOWEST || base >= HIGHEST || bytes > HIGHEST - base) return false;
+    if ((base & (PAGE - 1)) || (bytes & (PAGE - 1)) || bytes == 0 || base < LOWEST || base >= highest() || bytes > highest() - base) return false;
     return base + bytes <= HOST_BASE || base >= HOST_END;
 }
 
@@ -267,7 +274,7 @@ inline bool fill(u64 base, u64 end) {
 
 inline bool touch_locked(u64 address, u64 bytes, u32 need) {
     if (bytes == 0) return true;
-    if (address >= HIGHEST || bytes > HIGHEST - address) return false;
+    if (address >= highest() || bytes > highest() - address) return false;
     u64 end = address + bytes;
     if (!covered(address, end)) return false;
     for (u32 i = first_ending_after(address); i < g.areas && g.area[i].base < end; ++i)
@@ -286,8 +293,8 @@ inline bool writable(u64 address, u64 bytes) {
 }
 
 inline u64 reach(u64 address, u64 bytes, u32 need) {
-    if (address >= HIGHEST) return 0;
-    u64 end = address + least(bytes, HIGHEST - address);
+    if (address >= highest()) return 0;
+    u64 end = address + least(bytes, highest() - address);
     Guard guard(g.lock);
     u64 at = address;
     for (u32 i = first_ending_after(address); i < g.areas && at < end; ++i) {
@@ -299,18 +306,79 @@ inline u64 reach(u64 address, u64 bytes, u32 need) {
 }
 
 template <typename T>
-bool get(u64 address, T* out) {
+bool get_plain(u64 address, T* out) {
     if (!readable(address, sizeof(T))) return false;
     __builtin_memcpy(out, reinterpret_cast<const void*>(address), sizeof(T));
     return true;
 }
 
 template <typename T>
-bool put(u64 address, const T& value) {
+bool put_plain(u64 address, const T& value) {
     if (!writable(address, sizeof(T))) return false;
     __builtin_memcpy(reinterpret_cast<void*>(address), &value, sizeof(T));
     return true;
 }
+
+template <typename Layout, typename T>
+bool get_as(u64 address, T* out) {
+    Layout seen;
+    if (!get_plain(address, &seen)) return false;
+    shape::Of<T>::widen(seen, out);
+    return true;
+}
+
+template <typename Layout, typename T>
+bool put_as(u64 address, const T& value) {
+    Layout shown;
+    shape::Of<T>::shrink(value, &shown);
+    return put_plain(address, shown);
+}
+
+template <typename T>
+bool get(u64 address, T* out) {
+    if constexpr (shape::DIFFERS<T>) {
+        using Of = shape::Of<T>;
+        if (g.narrow && !(address & shape::LARGE)) return get_as<typename Of::Small>(address, out);
+        if (g.narrow) {
+            address &= ~shape::LARGE;
+            if constexpr (requires { typename Of::Large; }) return get_as<typename Of::Large>(address, out);
+            if (!get_plain(address, out)) return false;
+            if constexpr (requires { Of::settle(out); }) Of::settle(out);
+            return true;
+        }
+    }
+    return get_plain(address, out);
+}
+
+template <typename T>
+bool put(u64 address, const T& value) {
+    if constexpr (shape::DIFFERS<T>) {
+        using Of = shape::Of<T>;
+        if (g.narrow && !(address & shape::LARGE)) return put_as<typename Of::Small>(address, value);
+        if (g.narrow) {
+            address &= ~shape::LARGE;
+            if constexpr (requires { typename Of::Large; }) return put_as<typename Of::Large>(address, value);
+        }
+    }
+    return put_plain(address, value);
+}
+
+template <typename T>
+u64 bytes_of() {
+    if constexpr (shape::DIFFERS<T>)
+        if (g.narrow) return sizeof(typename shape::Of<T>::Small);
+    return sizeof(T);
+}
+
+inline bool get_word(u64 address, u64* out) {
+    if (!g.narrow) return get_plain(address, out);
+    u32 small = 0;
+    if (!get_plain(address, &small)) return false;
+    *out = small;
+    return true;
+}
+
+inline bool put_word(u64 address, u64 value) { return g.narrow ? put_plain(address, static_cast<u32>(value)) : put_plain(address, value); }
 
 inline i64 get_text(u64 address, char* out, u32 capacity) {
     u32 n = 0;
@@ -340,12 +408,12 @@ inline i64 text_bytes(u64 address, u64 limit) {
 }
 
 inline bool gap(u64 bytes, u64* out) {
-    u64 at = CHOOSE_FROM;
+    u64 at = g.narrow ? NARROW_CHOOSE_FROM : CHOOSE_FROM;
     for (u32 i = first_ending_after(at); i < g.areas; ++i) {
         if (g.area[i].base >= at && g.area[i].base - at >= bytes) break;
         at = g.area[i].end;
     }
-    if (at >= HIGHEST || HIGHEST - at < bytes) return false;
+    if (at >= highest() || highest() - at < bytes) return false;
     *out = at;
     return true;
 }
@@ -427,7 +495,7 @@ enum class Where : u8 { Anywhere, Exactly, ExactlyIfFree };
 
 inline i64 map(u64 hint, u64 bytes, u32 prot, Where where, bool anonymous, bool shared = false) {
     if (bytes == 0) return EINVAL;
-    if (bytes > HIGHEST) return ENOMEM;
+    if (bytes > highest()) return ENOMEM;
     bytes = page_up(bytes);
     if (writable_code(prot)) return EACCES;
     Guard guard(g.lock);
@@ -445,7 +513,7 @@ inline i64 map(u64 hint, u64 bytes, u32 prot, Where where, bool anonymous, bool 
 }
 
 inline i64 unmap(u64 base, u64 bytes) {
-    if ((base & (PAGE - 1)) || bytes == 0 || base >= HIGHEST || bytes > HIGHEST - base) return EINVAL;
+    if ((base & (PAGE - 1)) || bytes == 0 || base >= highest() || bytes > highest() - base) return EINVAL;
     Guard guard(g.lock);
     return clear_locked(base, base + page_up(bytes));
 }
@@ -467,7 +535,7 @@ inline i64 protect_locked(u64 base, u64 end, u32 prot) {
 inline i64 protect(u64 base, u64 bytes, u32 prot) {
     if ((base & (PAGE - 1)) || (prot & ~PROT_ALL)) return EINVAL;
     if (bytes == 0) return 0;
-    if (base >= HIGHEST || bytes > HIGHEST - base) return ENOMEM;
+    if (base >= highest() || bytes > highest() - base) return ENOMEM;
     if (writable_code(prot)) return EACCES;
     u64 end = base + page_up(bytes);
     Guard guard(g.lock);
@@ -480,7 +548,7 @@ enum class Fault : u8 { Settled, NotMapped, NotAllowed, NoMemory };
 inline Fault fault(u64 address, u64 error) {
     u32 need = (error & 16) ? PROT_EXEC : (error & 2) ? PROT_WRITE : PROT_READ;
     Guard guard(g.lock);
-    const Area* a = address < HIGHEST ? find(address) : nullptr;
+    const Area* a = address < highest() ? find(address) : nullptr;
     if (!a) return Fault::NotMapped;
     if (!(usable(a->prot) & need)) return Fault::NotAllowed;
     u64 page = page_down(address);
@@ -491,9 +559,9 @@ inline bool start_heap(u64 at) {
     at = page_up(at);
     Guard guard(g.lock);
     u32 i = first_ending_after(at);
-    u64 limit = i < g.areas ? g.area[i].base : HIGHEST;
+    u64 limit = i < g.areas ? g.area[i].base : highest();
     if (at < HOST_BASE) limit = least(limit, HOST_BASE);
-    u64 room = limit > at ? least(HEAP_BYTES, limit - at) : 0;
+    u64 room = limit > at ? least(g.narrow ? NARROW_HEAP_BYTES : HEAP_BYTES, limit - at) : 0;
     if (room == 0 || map_locked(at, room, 0, true, false) < 0) return false;
     g.heap = g.heap_now = at;
     g.heap_end = at + room;
@@ -524,7 +592,7 @@ inline bool zero_run(u64 from, u64 to) {
 inline i64 discard(u64 base, u64 bytes) {
     if (base & (PAGE - 1)) return EINVAL;
     if (bytes == 0) return 0;
-    if (base >= HIGHEST || bytes > HIGHEST - base) return EINVAL;
+    if (base >= highest() || bytes > highest() - base) return EINVAL;
     u64 end = base + page_up(bytes);
     Guard guard(g.lock);
     if (!covered(base, end)) return ENOMEM;
@@ -563,7 +631,7 @@ inline bool move_content(u64 from, u64 end, u64 to) {
 }
 
 inline i64 resize(u64 old, u64 old_bytes, u64 new_bytes, bool may_move) {
-    if ((old & (PAGE - 1)) || new_bytes == 0 || old_bytes == 0 || old >= HIGHEST || old_bytes > HIGHEST - old || new_bytes > HIGHEST) return EINVAL;
+    if ((old & (PAGE - 1)) || new_bytes == 0 || old_bytes == 0 || old >= highest() || old_bytes > highest() - old || new_bytes > highest()) return EINVAL;
     old_bytes = page_up(old_bytes);
     new_bytes = page_up(new_bytes);
     Guard guard(g.lock);
@@ -602,7 +670,7 @@ inline i64 resize(u64 old, u64 old_bytes, u64 new_bytes, bool may_move) {
 
 inline i64 residency(u64 base, u64 bytes, u64 out) {
     if (base & (PAGE - 1)) return EINVAL;
-    if (base >= HIGHEST || bytes > HIGHEST - base) return ENOMEM;
+    if (base >= highest() || bytes > highest() - base) return ENOMEM;
     u64 pages = page_up(bytes) / PAGE;
     Guard guard(g.lock);
     if (!covered(base, base + pages * PAGE)) return ENOMEM;
@@ -617,7 +685,7 @@ inline i64 residency(u64 base, u64 bytes, u64 out) {
 
 inline i64 pin(u64 base, u64 bytes) {
     if (bytes == 0) return 0;
-    if (base >= HIGHEST || bytes > HIGHEST - base) return ENOMEM;
+    if (base >= highest() || bytes > highest() - base) return ENOMEM;
     Guard guard(g.lock);
     if (!covered(page_down(base), page_up(base + bytes))) return ENOMEM;
     return fill(page_down(base), page_up(base + bytes)) ? 0 : ENOMEM;
@@ -627,6 +695,7 @@ inline bool reset() {
     Guard guard(g.lock);
     if (!drop(0, HIGHEST)) return false;
     g.areas = 0;
+    g.narrow = false;
     g.heap = g.heap_now = g.heap_end = 0;
     forget_shared();
     return true;

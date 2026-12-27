@@ -3,14 +3,19 @@ section .text
 
 extern syscall_dispatch
 extern user_bad_return
+extern isr_entered
 
 global syscall_entry
+global syscall_entry_narrow
 global user_enter
 
 USER_RSP_OFFSET equ 0
 KERNEL_RSP_OFFSET equ 8
 USER_DATA_SEL equ 0x1B
 USER_CODE_SEL equ 0x23
+USER_CODE32_SEL equ 0x2B
+VECTOR_INVALID_OPCODE equ 6
+SYSCALL_BYTES equ 2
 SYSRET_KEEP equ 0xCD5
 RFLAGS_INITIAL equ 0x202
 FRAME_VECTOR_SYSCALL equ 0x100
@@ -106,6 +111,22 @@ syscall_entry:
     and rsp, -16
     call user_bad_return
     ud2
+
+syscall_entry_narrow:
+    swapgs
+    mov [gs:USER_RSP_OFFSET], rsp
+    mov rsp, [gs:KERNEL_RSP_OFFSET]
+    mov ecx, ecx
+
+    push qword USER_DATA_SEL
+    push qword [gs:USER_RSP_OFFSET]
+    push r11
+    push qword USER_CODE32_SEL
+    push rcx
+    sub dword [rsp], SYSCALL_BYTES
+    push qword 0
+    push qword VECTOR_INVALID_OPCODE
+    jmp isr_entered
 
 user_enter:
     cli

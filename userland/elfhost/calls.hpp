@@ -160,6 +160,22 @@ i64 until_free(Thread& t, bool wait, Try attempt) {
     }
 }
 
+inline i64 range_ok(File& f, const FileLock& lock) {
+    constexpr i64 MOST = 0x7FFFFFFFFFFFFFFF;
+    i64 from = 0;
+    if (lock.whence == 1) from = static_cast<i64>(fs::Seat(f).at);
+    if (lock.whence == 2) {
+        u64 size = 0;
+        if (const i64 e = fs::size_now(f, &size)) return e;
+        from = static_cast<i64>(size);
+    }
+    if (lock.start > MOST - from) return EOVERFLOW;
+    from += lock.start;
+    if (from < 0) return EINVAL;
+    if (lock.length > 0) return lock.length - 1 > MOST - from ? EOVERFLOW : 0;
+    return from + lock.length < 0 ? EINVAL : 0;
+}
+
 inline i64 record_lock(Thread& t, File& f, u64 what, u64 at) {
     constexpr u64 ASK = 5, WAIT = 7;
     constexpr i16 SHARED = 0, EXCLUSIVE = 1, NONE = 2;
@@ -167,6 +183,8 @@ inline i64 record_lock(Thread& t, File& f, u64 what, u64 at) {
     if (!mem::get(at, &lock)) return EFAULT;
     if (lock.type < SHARED || lock.type > NONE || lock.whence < 0 || lock.whence > 2) return EINVAL;
     if (f.kind != Kind::Regular || (f.flags & O_PATH)) return EBADF;
+    if (what == ASK && lock.type == NONE) return EINVAL;
+    if (const i64 e = range_ok(f, lock)) return e;
     if (what == ASK) {
         i64 e = claim(f);
         if (e && e != EAGAIN) return e;
@@ -348,13 +366,13 @@ inline i64 poll(Thread& t, u64 at, u64 count, u64 deadline) {
 inline i64 select(Thread& t, u64 count, const u64 (&sets)[3], u64 deadline) {
     if (static_cast<i32>(count) < 0) return EINVAL;
     count = least(count, SELECT_WORDS * 64);
-    u64 words = (count + 63) / 64;
+    const u64 word = mem::word_bytes(), bytes = (count + word * 8 - 1) / (word * 8) * word;
     u64 want[3][SELECT_WORDS] = {};
     u64 got[3][SELECT_WORDS] = {};
     for (u32 k = 0; k < 3; ++k) {
         if (!sets[k]) continue;
-        if (!mem::writable(sets[k], words * 8)) return EFAULT;
-        __builtin_memcpy(want[k], reinterpret_cast<const void*>(sets[k]), words * 8);
+        if (!mem::writable(sets[k], bytes)) return EFAULT;
+        __builtin_memcpy(want[k], reinterpret_cast<const void*>(sets[k]), bytes);
     }
     Poll list[MAX_FDS];
     u32 n = 0;
@@ -386,8 +404,8 @@ inline i64 select(Thread& t, u64 count, const u64 (&sets)[3], u64 deadline) {
     }
     for (u32 k = 0; k < 3; ++k) {
         if (!sets[k]) continue;
-        if (!mem::writable(sets[k], words * 8)) return EFAULT;
-        __builtin_memcpy(reinterpret_cast<void*>(sets[k]), got[k], words * 8);
+        if (!mem::writable(sets[k], bytes)) return EFAULT;
+        __builtin_memcpy(reinterpret_cast<void*>(sets[k]), got[k], bytes);
     }
     return total;
 }
@@ -426,6 +444,22 @@ inline i64 futex(Thread& t, const Args& x) {
     }
 }
 
+struct LocalBlock {
+    u32 entry, base, limit, flags;
+};
+constexpr u32 LOCAL_ENTRY = 12;
+constexpr u32 FLAT_ENTRY = userabi::SELECTOR_USER_DATA >> 3;
+constexpr u32 EMPTY_BLOCK = 0x28;
+
+inline i64 local_block(CloneArgs* c) {
+    if (!mem::g.narrow || !(c->flags & CLONE_SETTLS)) return 0;
+    LocalBlock b;
+    if (!mem::get(c->tls, &b)) return EFAULT;
+    if (b.entry != LOCAL_ENTRY && b.entry != FLAT_ENTRY) return EINVAL;
+    c->tls = b.base;
+    return 0;
+}
+
 inline i64 clone3(Thread& t, u64 at, u64 bytes) {
     CloneArgs c{};
     if (bytes < sizeof(c)) return EINVAL;
@@ -435,7 +469,8 @@ inline i64 clone3(Thread& t, u64 at, u64 bytes) {
     for (u64 i = sizeof(c); i < bytes; ++i)
         if (reinterpret_cast<const u8*>(at)[i]) return E2BIG;
     if ((c.stack == 0) != (c.stack_bytes == 0)) return EINVAL;
-    return fork::clone(t, c);
+    const i64 e = local_block(&c);
+    return e ? e : fork::clone(t, c);
 }
 
 inline void notice_strike(const task::Ended& ended) {
@@ -658,12 +693,12 @@ inline i64 set_times(Thread& t, i64 dirfd, u64 at, u64 times_at, u32 flags, bool
 
 inline i64 set_time_seconds(Thread& t, u64 at, u64 pair_at) {
     if (!pair_at) return set_times(t, AT_FDCWD, at, 0, 0);
-    i64 pair[2];
+    Moments pair;
     if (!mem::get(pair_at, &pair)) return EFAULT;
-    if (pair[1] < 0 || static_cast<u64>(pair[1]) > fileabi::MAX_TIME_MS / 1000) return EINVAL;
+    if (pair.modified < 0 || static_cast<u64>(pair.modified) > fileabi::MAX_TIME_MS / 1000) return EINVAL;
     Path path;
     i64 e = fs::resolve_guest(*t.process, AT_FDCWD, at, &path);
-    return e ? e : stamp(path, static_cast<u64>(pair[1]) * 1000);
+    return e ? e : stamp(path, static_cast<u64>(pair.modified) * 1000);
 }
 
 inline i64 close_range(Thread& t, u64 first, u64 last, u64 flags) {
@@ -820,11 +855,11 @@ inline i64 answer(Thread& t, u64 number, const Args& x) {
         }
         case SYS_pselect6: {
             u64 deadline = 0;
-            u64 mask[2] = {};
+            MaskAt mask{};
             i64 e = sysinfo::deadline_after(x.e, &deadline);
             if (e) return e;
             if (x.f && !mem::get(x.f, &mask)) return EFAULT;
-            return with_mask(t, mask[0], mask[1], [&] { return select(t, x.a, { x.b, x.c, x.d }, deadline); });
+            return with_mask(t, mask.at, mask.bytes, [&] { return select(t, x.a, { x.b, x.c, x.d }, deadline); });
         }
         case SYS_epoll_create: return static_cast<i32>(x.a) <= 0 ? EINVAL : events::make_set(p, 0);
         case SYS_epoll_create1: return events::make_set(p, static_cast<u32>(x.a));
@@ -1070,9 +1105,17 @@ inline void syscall(Thread& t) {
     sig::deliver(t, true, number);
 }
 
+}
+
+#include "calls32.hpp"
+
+namespace lx::calls {
+
 inline void trap(Thread& t) {
     task::leave_if_replaced(t);
-    if (t.record.kind == trapabi::KIND_SYSCALL) {
+    if (mem::g.narrow && trapabi::narrow(t.record)) {
+        narrow_trap(t);
+    } else if (t.record.kind == trapabi::KIND_SYSCALL) {
         syscall(t);
     } else {
         if (t.record.kind == trapabi::KIND_TICK) task::attend(t);

@@ -12,9 +12,9 @@ struct SystemInfo {
     u16 architecture;
     u16 reserved;
     u32 page_size;
-    u64 lowest;
-    u64 highest;
-    u64 processor_mask;
+    uptr lowest;
+    uptr highest;
+    uptr processor_mask;
     u32 processors;
     u32 processor_type;
     u32 granularity;
@@ -38,7 +38,7 @@ struct SystemTime {
     u16 year, month, weekday, day, hour, minute, second, milliseconds;
 };
 
-static_assert(sizeof(SystemInfo) == 48 && sizeof(MemoryStatus) == 64 && sizeof(SystemTime) == 16);
+static_assert(sizeof(SystemInfo) == (sizeof(void*) == 8 ? 48 : 36) && sizeof(MemoryStatus) == 64 && sizeof(SystemTime) == 16);
 
 namespace mapping {
 
@@ -315,7 +315,7 @@ inline u64 map(u64 handle, u32 access, u64 offset, u64 bytes, u64 wanted) {
 
 namespace win32 {
 
-PEHOST_WINAPI inline void* VirtualAlloc(void* address, u64 bytes, u32 type, u32 protect) {
+PEHOST_WINAPI inline void* VirtualAlloc(void* address, uptr bytes, u32 type, u32 protect) {
     constexpr u32 COMMIT = 0x1000, RESERVE = 0x2000, RESET = 0x80000, RESET_UNDO = 0x1000000, TOP_DOWN = 0x100000;
     u64 wanted = reinterpret_cast<u64>(address);
     memory::Decoded d;
@@ -356,7 +356,7 @@ PEHOST_WINAPI inline void* VirtualAlloc(void* address, u64 bytes, u32 type, u32 
     return reinterpret_cast<void*>(base);
 }
 
-PEHOST_WINAPI inline i32 VirtualFree(void* address, u64 bytes, u32 type) {
+PEHOST_WINAPI inline i32 VirtualFree(void* address, uptr bytes, u32 type) {
     u64 at = reinterpret_cast<u64>(address);
     u32 error;
     if (type == 0x8000) {
@@ -371,25 +371,25 @@ PEHOST_WINAPI inline i32 VirtualFree(void* address, u64 bytes, u32 type) {
     return error == 0;
 }
 
-PEHOST_WINAPI inline void* VirtualAllocEx(u64 process, void* address, u64 bytes, u32 type, u32 protect) {
+PEHOST_WINAPI inline void* VirtualAllocEx(uptr process, void* address, uptr bytes, u32 type, u32 protect) {
     if (process == CURRENT_PROCESS) return VirtualAlloc(address, bytes, type, protect);
     set_last_error(ERROR_INVALID_HANDLE);
     return nullptr;
 }
 
-PEHOST_WINAPI inline i32 VirtualFreeEx(u64 process, void* address, u64 bytes, u32 type) {
+PEHOST_WINAPI inline i32 VirtualFreeEx(uptr process, void* address, uptr bytes, u32 type) {
     if (process == CURRENT_PROCESS) return VirtualFree(address, bytes, type);
     set_last_error(ERROR_INVALID_HANDLE);
     return 0;
 }
 
-PEHOST_WINAPI inline i32 VirtualProtectEx(u64 process, void* address, u64 bytes, u32 protect, u32* old) {
+PEHOST_WINAPI inline i32 VirtualProtectEx(uptr process, void* address, uptr bytes, u32 protect, u32* old) {
     if (process == CURRENT_PROCESS) return VirtualProtect(address, bytes, protect, old);
     set_last_error(ERROR_INVALID_HANDLE);
     return 0;
 }
 
-PEHOST_WINAPI inline u64 VirtualQueryEx(u64 process, const void* address, MemoryBasicInformation* info, u64 length) {
+PEHOST_WINAPI inline uptr VirtualQueryEx(uptr process, const void* address, MemoryBasicInformation* info, uptr length) {
     if (process == CURRENT_PROCESS) return VirtualQuery(address, info, length);
     set_last_error(ERROR_INVALID_HANDLE);
     return 0;
@@ -413,11 +413,11 @@ inline i32 locked_range(void* address, u64 bytes) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 VirtualLock(void* address, u64 bytes) { return locked_range(address, bytes); }
+PEHOST_WINAPI inline i32 VirtualLock(void* address, uptr bytes) { return locked_range(address, bytes); }
 
-PEHOST_WINAPI inline i32 VirtualUnlock(void* address, u64 bytes) { return locked_range(address, bytes); }
+PEHOST_WINAPI inline i32 VirtualUnlock(void* address, uptr bytes) { return locked_range(address, bytes); }
 
-PEHOST_WINAPI inline void* LocalAlloc(u32 flags, u64 bytes) {
+PEHOST_WINAPI inline void* LocalAlloc(u32 flags, uptr bytes) {
     if ((flags & ~0x40u) != 0) {
         set_last_error(ERROR_NOT_SUPPORTED);
         return nullptr;
@@ -425,9 +425,9 @@ PEHOST_WINAPI inline void* LocalAlloc(u32 flags, u64 bytes) {
     return HeapAlloc(GetProcessHeap(), flags & 0x40 ? HEAP_ZERO_MEMORY : 0, bytes);
 }
 
-PEHOST_WINAPI inline u64 GetLargePageMinimum() { return 0; }
+PEHOST_WINAPI inline uptr GetLargePageMinimum() { return 0; }
 
-PEHOST_WINAPI inline i32 FlushInstructionCache(u64 process, const void*, u64) {
+PEHOST_WINAPI inline i32 FlushInstructionCache(uptr process, const void*, uptr) {
     if (process == CURRENT_PROCESS) return 1;
     set_last_error(ERROR_INVALID_HANDLE);
     return 0;
@@ -441,7 +441,7 @@ PEHOST_WINAPI inline void GetSystemInfo(SystemInfo* out) {
     if (family == 15 || family == 6) model |= (a >> 12) & 0xF0;
     if (family == 15) family += (a >> 20) & 0xFF;
     u32 cores = detail::processors();
-    *out = SystemInfo{ 9, 0, 4096, memory::LOWEST, memory::LIMIT - 1, cores >= 64 ? ~0ull : (1ull << cores) - 1, cores, 8664, static_cast<u32>(memory::GRAIN), static_cast<u16>(family),
+    *out = SystemInfo{ static_cast<u16>(WIDE ? 9 : 0), 0, 4096, memory::LOWEST, memory::LIMIT - 1, static_cast<uptr>(cores >= 8 * sizeof(uptr) ? ~0ull : (1ull << cores) - 1), cores, WIDE ? 8664u : 586u, static_cast<u32>(memory::GRAIN), static_cast<u16>(family),
                        static_cast<u16>(model << 8 | (a & 15)) };
 }
 
@@ -460,11 +460,11 @@ PEHOST_WINAPI inline i32 GlobalMemoryStatusEx(MemoryStatus* out) {
     return 1;
 }
 
-PEHOST_WINAPI inline u64 CreateFileMappingA(u64 file, void*, u32 protect, u32 high, u32 low, const char* name) {
+PEHOST_WINAPI inline uptr CreateFileMappingA(uptr file, void*, u32 protect, u32 high, u32 low, const char* name) {
     return mapping::create(file, protect, static_cast<u64>(high) << 32 | low, name);
 }
 
-PEHOST_WINAPI inline u64 CreateFileMappingW(u64 file, void*, u32 protect, u32 high, u32 low, const u16* name) {
+PEHOST_WINAPI inline uptr CreateFileMappingW(uptr file, void*, u32 protect, u32 high, u32 low, const u16* name) {
     char narrow[sync::OBJECT_NAME];
     if (name && !objects::name_of_wide(name, narrow)) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -473,9 +473,9 @@ PEHOST_WINAPI inline u64 CreateFileMappingW(u64 file, void*, u32 protect, u32 hi
     return mapping::create(file, protect, static_cast<u64>(high) << 32 | low, name ? narrow : nullptr);
 }
 
-PEHOST_WINAPI inline u64 OpenFileMappingA(u32, i32, const char* name) { return objects::open(sync::OBJ_MAPPING, name); }
+PEHOST_WINAPI inline uptr OpenFileMappingA(u32, i32, const char* name) { return objects::open(sync::OBJ_MAPPING, name); }
 
-PEHOST_WINAPI inline u64 OpenFileMappingW(u32, i32, const u16* name) {
+PEHOST_WINAPI inline uptr OpenFileMappingW(u32, i32, const u16* name) {
     char narrow[sync::OBJECT_NAME];
     if (!name || !objects::name_of_wide(name, narrow)) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -484,13 +484,13 @@ PEHOST_WINAPI inline u64 OpenFileMappingW(u32, i32, const u16* name) {
     return objects::open(sync::OBJ_MAPPING, narrow);
 }
 
-PEHOST_WINAPI inline u64 MapViewOfFileEx(u64 handle, u32 access, u32 high, u32 low, u64 bytes, void* wanted) {
+PEHOST_WINAPI inline uptr MapViewOfFileEx(uptr handle, u32 access, u32 high, u32 low, uptr bytes, void* wanted) {
     return mapping::map(handle, access, static_cast<u64>(high) << 32 | low, bytes, reinterpret_cast<u64>(wanted));
 }
 
-PEHOST_WINAPI inline u64 MapViewOfFile(u64 handle, u32 access, u32 high, u32 low, u64 bytes) { return MapViewOfFileEx(handle, access, high, low, bytes, nullptr); }
+PEHOST_WINAPI inline uptr MapViewOfFile(uptr handle, u32 access, u32 high, u32 low, uptr bytes) { return MapViewOfFileEx(handle, access, high, low, bytes, nullptr); }
 
-PEHOST_WINAPI inline i32 FlushViewOfFile(const void* address, u64 bytes) {
+PEHOST_WINAPI inline i32 FlushViewOfFile(const void* address, uptr bytes) {
     sync::Host guard;
     u64 at = reinterpret_cast<u64>(address);
     mapping::View* v = mapping::view_at(at);

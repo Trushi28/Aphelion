@@ -10,7 +10,7 @@ use aphelion::channel::Channel;
 use aphelion::comet::Comet;
 use aphelion::file::{File, Folder, Kind};
 use aphelion::io::{Stream, pipe};
-use aphelion::process::{Ending, Launch, Out, Process};
+use aphelion::process::{Ending, Launch, Out, Process, windows_hosts};
 use aphelion::sound::Speaker;
 use aphelion::{Error, Ready, Result, Start, Watch, time, wait_any};
 use core::time::Duration;
@@ -121,10 +121,15 @@ fn host_name(program: &File) -> Result<Option<&'static str>> {
     let mut head = [0u8; 4];
     let n = program.read_at(0, &mut head)?;
     Ok(match &head[..n] {
-        [b'M', b'Z', ..] => Some("pehost"),
+        [b'M', b'Z', ..] => Some(windows_hosts(program)[0]),
         [0x7F, b'E', b'L', b'F'] | [0xCF, 0xFA, 0xED, 0xFE] | [0xCA, 0xFE, 0xBA, 0xBE] => Some("elfhost"),
         _ => None,
     })
+}
+
+fn partner_name(program: &File) -> Option<&'static str> {
+    let mut head = [0u8; 2];
+    (program.read_at(0, &mut head) == Ok(2) && head == *b"MZ").then(|| windows_hosts(program)[1])
 }
 
 impl Keeper {
@@ -218,14 +223,15 @@ impl Keeper {
         let (program, home, name) = self.find(&folder, &run[0]).map_err(|_| format!("there is no program {}", run[0]))?;
         let say = |e: Error| format!("{name} did not start: {e}");
         let work = if folder.is_empty() { self.disk.share() } else { self.disk.folder(&folder) }.map_err(say)?;
-        let host = match host_name(&program).map_err(say)? {
-            Some(host) => Some(self.apps.program(host).map_err(say)?),
-            None => None,
-        };
+        let host = host_name(&program).map_err(say)?.map(|h| self.apps.program(h)).transpose().map_err(say)?;
+        let partner = partner_name(&program).and_then(|h| self.apps.program(h).ok());
         let (hear, out) = pipe(PIPE).map_err(say)?;
         let mut launch = Launch::new(&program, &name).home(&home).work(&work).out(Out::Stream(out));
         if let Some(host) = &host {
             launch = launch.through(host);
+        }
+        if let Some(partner) = &partner {
+            launch = launch.partner(partner);
         }
         if let Some(speaker) = &self.speaker {
             launch = launch.sound(speaker);

@@ -8,10 +8,15 @@ constexpr u64 PAGE_BYTES = 4096;
 constexpr u64 GRAIN = 0x10000;
 constexpr u64 CHUNK = 0x40000;
 constexpr u64 PIECE = 64ull << 20;
+#ifdef __i386__
+constexpr u64 WINDOW_BASE = 0x20000000;
+constexpr u64 WINDOW_END = 0x60000000;
+#else
 constexpr u64 WINDOW_BASE = 0x200000000000ull;
 constexpr u64 WINDOW_END = 0x300000000000ull;
+#endif
 constexpr u64 LOWEST = GRAIN;
-constexpr u64 LIMIT = 0x7FFFFFFF0000ull;
+constexpr u64 LIMIT = sizeof(void*) == 8 ? 0x7FFFFFFF0000ull : 0x7FFF0000ull;
 constexpr u32 MAX_RUNS = 2048;
 constexpr u32 MAX_THREADS = 32;
 constexpr u32 STALL_LIMIT = 10000;

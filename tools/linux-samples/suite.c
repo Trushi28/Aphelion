@@ -597,6 +597,11 @@ static void threads(void) {
 
 static volatile sig_atomic_t g_got, g_code, g_nested;
 static void* volatile g_address;
+#ifdef __i386__
+enum { NEXT = REG_EIP };
+#else
+enum { NEXT = REG_RIP };
+#endif
 static sigjmp_buf g_back;
 static char* g_page;
 
@@ -622,7 +627,7 @@ static void repairs(int s, siginfo_t* i, void* c) {
 static void skips(int s, siginfo_t* i, void* c) {
     (void)i;
     g_got = s;
-    ((ucontext_t*)c)->uc_mcontext.gregs[REG_RIP] += 2;
+    ((ucontext_t*)c)->uc_mcontext.gregs[NEXT] += 2;
 }
 static void jumps(int s) { siglongjmp(g_back, s); }
 static void on_other(int s) {
@@ -902,6 +907,14 @@ struct Meeting {
 
 static long born_wide(unsigned long flags, void* stack, const unsigned char* in, unsigned char* mine) {
     long pid;
+#ifdef __i386__
+    asm volatile("vmovdqu (%%esi), %%ymm6\n vmovdqu (%%esi), %%ymm7\n xorl %%edx, %%edx\n int $0x80\n"
+                 "testl %%eax, %%eax\n jnz 2f\n"
+                 "vptest %%ymm6, %%ymm6\n vpcmpeqb (%%esi), %%ymm6, %%ymm6\n vpcmpeqb (%%esi), %%ymm7, %%ymm7\n vpand %%ymm6, %%ymm7, %%ymm7\n vpmovmskb %%ymm7, %%ebx\n"
+                 "notl %%ebx\n testl %%ebx, %%ebx\n setnz %%bl\n movzbl %%bl, %%ebx\n vpxor %%ymm6, %%ymm6, %%ymm6\n vpxor %%ymm7, %%ymm7, %%ymm7\n movl $1, %%eax\n int $0x80\n ud2\n"
+                 "2: vmovdqu %%ymm6, (%%edi)\n vmovdqu %%ymm7, 32(%%edi)\n vzeroupper"
+                 : "=a"(pid), "+b"(flags), "+c"(stack) : "0"(120L), "S"(in), "D"(mine) : "edx", "xmm6", "xmm7", "memory", "cc");
+#else
     asm volatile("vmovdqu (%[in]), %%ymm6\n vmovdqu (%[in]), %%ymm15\n xorl %%edx, %%edx\n xorl %%r10d, %%r10d\n xorl %%r8d, %%r8d\n syscall\n"
                  "testq %%rax, %%rax\n jnz 2f\n"
                  "vptest %%ymm6, %%ymm6\n vpcmpeqb (%[in]), %%ymm6, %%ymm6\n vpcmpeqb (%[in]), %%ymm15, %%ymm7\n vpand %%ymm6, %%ymm7, %%ymm7\n vpmovmskb %%ymm7, %%edi\n"
@@ -909,6 +922,7 @@ static long born_wide(unsigned long flags, void* stack, const unsigned char* in,
                  "2: vmovdqu %%ymm6, (%[mine])\n vmovdqu %%ymm15, 32(%[mine])\n vzeroupper"
                  : "=a"(pid), "+D"(flags), "+S"(stack) : "0"(56L), [in] "r"(in), [mine] "r"(mine)
                  : "rcx", "r11", "rdx", "r10", "r8", "xmm6", "xmm7", "xmm15", "memory", "cc");
+#endif
     return pid;
 }
 
@@ -1431,12 +1445,26 @@ static void others(void) {
     CHECK(strtod("2.5e3", NULL) == 2500.0 && fegetround() == FE_TONEAREST);
 }
 
+static int starts(char** argv) {
+    char path[512];
+    const ssize_t n = readlink("/proc/self/exe", path, 256);
+    if (n <= 0) return 1;
+    path[n] = 0;
+    char* name = strrchr(path, '/') + 1;
+    printf("%d bits: %s starts %s\n", (int)sizeof(void*) * 8, name, argv[0]);
+    fflush(stdout);
+    strcpy(name, argv[0]);
+    execv(path, argv);
+    return 1;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {
         if (!strcmp(argv[1], "exit")) return 42;
         if (!strcmp(argv[1], "crash")) return *(volatile int*)8;
         if (!strcmp(argv[1], "abort")) abort();
         if (!strcmp(argv[1], "wait")) for (;;) pause();
+        if (!strcmp(argv[1], "start") && argc > 2) return starts(argv + 2);
         if (!strcmp(argv[1], "say")) return puts("said") < 0;
         if (!strcmp(argv[1], "touch")) return open("touched", O_CREAT | O_WRONLY, 0644) < 0;
         if (!strcmp(argv[1], "script")) return argc == 4 && !strcmp(argv[2], "./script") && !strcmp(argv[3], "last") ? 77 : 1;

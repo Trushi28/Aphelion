@@ -44,35 +44,53 @@ static u64 rnd() {
 
 constexpr u32 FILE_BYTES = 0x3000;
 constexpr u32 PH = 64;
+static bool g_narrow = false;
 
-static void segment(u8* p, u32 type, u32 flags, u64 offset, u64 address, u64 file_bytes, u64 memory_bytes) {
-    w32(p, type);
-    w32(p + 4, flags);
-    w64(p + 8, offset);
-    w64(p + 16, address);
-    w64(p + 24, address);
-    w64(p + 32, file_bytes);
-    w64(p + 40, memory_bytes);
-    w64(p + 48, 0x1000);
+static u32 entry_bytes() { return g_narrow ? 32 : 56; }
+
+static void put(Bytes& f, u32 at, u64 value, u32 width) {
+    if (g_narrow) {
+        if (width == 8) width = 4;
+        if (at >= PH) {
+            static const u32 moved[] = { 0, 24, 4, 0, 8, 0, 12, 0, 16, 0, 20, 0, 28, 0 };
+            at = PH + (at - PH) / 56 * 32 + moved[(at - PH) % 56 / 4];
+        } else if (at >= 32) {
+            at = at == 32 ? 28 : at - 12;
+        }
+    }
+    for (u32 i = 0; i < width; ++i) f[at + i] = static_cast<u8>(value >> (8 * i));
+}
+
+static void segment(Bytes& f, u32 index, u32 type, u32 flags, u64 offset, u64 address, u64 file_bytes, u64 memory_bytes) {
+    const u32 p = PH + index * 56;
+    put(f, p, type, 4);
+    put(f, p + 4, flags, 4);
+    put(f, p + 8, offset, 8);
+    put(f, p + 16, address, 8);
+    put(f, p + 24, address, 8);
+    put(f, p + 32, file_bytes, 8);
+    put(f, p + 40, memory_bytes, 8);
+    put(f, p + 48, 0x1000, 8);
 }
 
 static Bytes program(bool fixed = true) {
     Bytes f(FILE_BYTES);
     u64 base = fixed ? 0x400000 : 0;
     __builtin_memcpy(f.p, "\x7F" "ELF\x02\x01\x01", 7);
-    w16(&f[16], fixed ? 2 : 3);
-    w16(&f[18], 62);
-    w32(&f[20], 1);
-    w64(&f[24], base + 0x1010);
-    w64(&f[32], PH);
-    w16(&f[52], 64);
-    w16(&f[54], 56);
-    w16(&f[56], 5);
-    segment(&f[PH], elf::PT_LOAD, 4, 0, base, 0x300, 0x300);
-    segment(&f[PH + 56], elf::PT_LOAD, 5, 0x1000, base + 0x1000, 0x800, 0x800);
-    segment(&f[PH + 112], elf::PT_LOAD, 6, 0x1F00, base + 0x2F00, 0x200, 0x5000);
-    segment(&f[PH + 168], elf::PT_INTERP, 4, 0x200, base + 0x200, 9, 9);
-    segment(&f[PH + 224], elf::PT_GNU_STACK, 6, 0, 0, 0, 0);
+    if (g_narrow) f[4] = 1;
+    put(f, 16, fixed ? 2 : 3, 2);
+    put(f, 18, g_narrow ? 3 : 62, 2);
+    put(f, 20, 1, 4);
+    put(f, 24, base + 0x1010, 8);
+    put(f, 32, PH, 8);
+    put(f, 52, g_narrow ? 52 : 64, 2);
+    put(f, 54, entry_bytes(), 2);
+    put(f, 56, 5, 2);
+    segment(f, 0, elf::PT_LOAD, 4, 0, base, 0x300, 0x300);
+    segment(f, 1, elf::PT_LOAD, 5, 0x1000, base + 0x1000, 0x800, 0x800);
+    segment(f, 2, elf::PT_LOAD, 6, 0x1F00, base + 0x2F00, 0x200, 0x5000);
+    segment(f, 3, elf::PT_INTERP, 4, 0x200, base + 0x200, 9, 9);
+    segment(f, 4, elf::PT_GNU_STACK, 6, 0, 0, 0, 0);
     __builtin_memcpy(&f[0x200], "/lib/ld.", 9);
     return f;
 }
@@ -103,21 +121,21 @@ static void good_files() {
     f[7] = elf::OSABI_LINUX;
     expect(parse(f).status == S::Ok, "a file marked for Linux is accepted");
     f = program();
-    w32(&f[PH + 224 + 4], 7);
+    put(f, PH + 224 + 4, 7, 4);
     expect(parse(f).status == S::Ok && parse(f).executable_stack, "a request for an executable stack is reported");
     f = program();
-    w32(&f[PH], 0x70000000);
+    put(f, PH, 0x70000000, 4);
     expect(parse(f).status == S::Ok && parse(f).headers_at == 0, "headers outside every segment have no address");
     f = program();
-    w32(&f[PH + 56 + 4], 1);
+    put(f, PH + 56 + 4, 1, 4);
     expect(parse(f).segment[1].prot == (elf::PROT_READ | elf::PROT_EXEC), "execute-only code is also readable, as on this processor");
     f = program();
-    w64(&f[PH + 112 + 32], 0);
-    w64(&f[PH + 112 + 8], 0x123);
+    put(f, PH + 112 + 32, 0, 8);
+    put(f, PH + 112 + 8, 0x123, 8);
     expect(parse(f).status == S::Ok, "the file offset of a segment without file content is not used");
     f = program();
-    w64(&f[PH + 32], 0);
-    w64(&f[PH + 40], 0);
+    put(f, PH + 32, 0, 8);
+    put(f, PH + 40, 0, 8);
     expect(parse(f).status == S::Ok && parse(f).segments == 2, "an empty segment is skipped");
 }
 
@@ -140,7 +158,7 @@ static void bad_files() {
         { "a header offset that wraps", 32, ~7ull, 8, S::BadProgramHeaders },
         { "headers inside the file header", 32, 8, 8, S::BadProgramHeaders },
         { "headers at an odd offset", 32, 65, 8, S::BadProgramHeaders },
-        { "a wrong header size", 54, 32, 2, S::BadProgramHeaders },
+        { "a wrong header size", 54, 40, 2, S::BadProgramHeaders },
         { "no headers", 56, 0, 2, S::BadProgramHeaders },
         { "too many headers", 56, 65, 2, S::BadProgramHeaders },
         { "a segment outside the file", PH + 56 + 8, 0x2C00, 8, S::SegmentOutsideFile },
@@ -151,6 +169,7 @@ static void bad_files() {
         { "a segment in the kernel half", PH + 112 + 16, 0xFFFF800000002F00ull, 8, S::BadSegmentAddress },
         { "a segment that runs out of the address space", PH + 112 + 40, 0x7FFFFFFFFFFFull, 8, S::BadSegmentAddress },
         { "a size that wraps", PH + 112 + 40, ~0ull, 8, S::BadSegmentAddress },
+        { "a segment that ends in the last page", PH + 112 + 16, g_narrow ? 0xFFFF9F00ull : 0x7FFFFFFFAF00ull, 8, S::BadSegmentAddress },
         { "an address that does not match its offset", PH + 56 + 16, 0x401100, 8, S::BadSegmentOffset },
         { "segments out of order", PH + 112 + 16, 0x3FFF00, 8, S::SegmentOrder },
         { "overlapping segments", PH + 56 + 40, 0x2000, 8, S::SegmentOrder },
@@ -163,28 +182,23 @@ static void bad_files() {
     };
     for (const Case& c : cases) {
         Bytes f = program();
-        if (c.width == 1) f[c.at] = static_cast<u8>(c.value);
-        if (c.width == 2) w16(&f[c.at], static_cast<u32>(c.value));
-        if (c.width == 4) w32(&f[c.at], static_cast<u32>(c.value));
-        if (c.width == 8) w64(&f[c.at], c.value);
+        put(f, c.at, c.value, c.width);
         S got = parse(f).status;
         expect(got == c.want, c.what);
         if (got != c.want) printf("    got: %s\n", elf::status_text(got));
     }
     Bytes f = program();
-    f[4] = 1;
-    expect(parse(f).status == S::OtherMachine, "a 32-bit file for another processor");
-    w16(&f[18], 3);
-    expect(parse(f).status == S::Is32Bit, "a 32-bit x86 program is recognised as one");
+    f[4] = g_narrow ? 2 : 1;
+    expect(parse(f).status == S::OtherMachine, "a file whose class and processor do not belong together");
     f = program();
-    for (u32 i = 0; i < 3; ++i) w32(&f[PH + i * 56], 0x70000000);
+    for (u32 i = 0; i < 3; ++i) put(f, PH + i * 56, 0x70000000, 4);
     expect(parse(f).status == S::NoSegments, "nothing to load");
     f = program(false);
-    w16(&f[56], 20);
-    for (u32 i = 0; i < 20; ++i) segment(&f[PH + i * 56], elf::PT_LOAD, 5, 0, i * 0x1000, 0x1000, 0x1000);
+    put(f, 56, 20, 2);
+    for (u32 i = 0; i < 20; ++i) segment(f, i, elf::PT_LOAD, 5, 0, i * 0x1000, 0x1000, 0x1000);
     expect(parse(f).status == S::TooManySegments, "more segments than the limit");
     bool all = true;
-    for (u32 n = 0; n < 64; ++n) {
+    for (u32 n = 0; n < (g_narrow ? 52 : 64); ++n) {
         Bytes whole = program();
         Bytes cut(whole.p, n);
         S s = parse(cut).status;
@@ -205,7 +219,7 @@ static bool sound(const elf::Image& i, u64 file_bytes) {
         const elf::Segment& s = i.segment[k];
         if (s.first_page() < last || s.first_page() < i.low || s.end_page() > i.high || s.end_page() <= s.first_page()) return false;
         if (s.file_bytes > s.memory_bytes || s.offset + s.file_bytes < s.offset || s.offset + s.file_bytes > file_bytes) return false;
-        if (s.end_page() > elf::USER_LIMIT || (i.fixed && s.first_page() < elf::LOWEST_ADDRESS)) return false;
+        if (s.end_page() > (g_narrow ? elf::NARROW_LIMIT : elf::USER_LIMIT) || (i.fixed && s.first_page() < elf::LOWEST_ADDRESS)) return false;
         if ((s.prot & 6) == 6) return false;
         last = s.end_page();
     }
@@ -220,12 +234,12 @@ static void damage() {
         Bytes f = program(rnd() & 1);
         u32 edits = 1 + rnd() % 4;
         for (u32 e = 0; e < edits; ++e) {
-            u32 at = rnd() % (PH + 5 * 56);
+            u32 at = rnd() % (PH + 5 * entry_bytes());
             if (rnd() & 1) f[at] = static_cast<u8>(rnd());
-            else if ((at & ~7u) + 8 <= PH + 5 * 56) w64(&f[at & ~7u], interesting[rnd() % (sizeof(interesting) / 8)]);
+            else if ((at & ~7u) + 8 <= PH + 5 * entry_bytes()) w64(&f[at & ~7u], interesting[rnd() % (sizeof(interesting) / 8)]);
         }
         elf::Image i = parse(f);
-        if (i.status != S::Ok) continue;
+        if (i.status != S::Ok || i.narrow != g_narrow) continue;
         ++accepted;
         ok = ok && sound(i, f.n);
     }
@@ -245,14 +259,22 @@ static void real_file(const char* path) {
     fclose(f);
     elf::Image i = parse(bytes);
     printf("%s: %s, %u segments, span %llx\n", path, elf::status_text(i.status), i.segments, static_cast<unsigned long long>(i.span()));
-    expect(i.status == S::Ok && sound(i, bytes.n), path);
+    expect(i.status == S::Ok && i.narrow == g_narrow && sound(i, bytes.n), path);
 }
 
 int main(int argc, char** argv) {
-    good_files();
-    bad_files();
-    damage();
-    for (int i = 1; i < argc; ++i) real_file(argv[i]);
+    for (bool narrow = false;; narrow = true) {
+        g_narrow = narrow;
+        printf("%s\n", narrow ? "32-bit files" : "64-bit files");
+        good_files();
+        bad_files();
+        damage();
+        if (narrow) break;
+    }
+    for (int i = 1; i < argc; ++i) {
+        g_narrow = argv[i][0] == '-';
+        real_file(argv[i] + g_narrow);
+    }
     printf(g_failures ? "%d FAILED\n" : "all passed\n", g_failures);
     return g_failures ? 1 : 0;
 }

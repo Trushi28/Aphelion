@@ -46,10 +46,10 @@ constexpr Status check_prot(u32 prot, u32 max) {
     return Status::Ok;
 }
 
-constexpr bool range_ok(u64 base, u64 pages, u64 floor = WINDOW_BASE) {
+constexpr bool range_ok(u64 base, u64 pages, u64 floor = WINDOW_BASE, u64 limit = WINDOW_END) {
     if (pages == 0 || pages > MAX_MAPPED_PAGES) return false;
-    if ((base & (PAGE - 1)) != 0 || base < floor || base >= WINDOW_END) return false;
-    return pages * PAGE <= WINDOW_END - base;
+    if ((base & (PAGE - 1)) != 0 || base < floor || base >= limit) return false;
+    return pages * PAGE <= limit - base;
 }
 
 struct Region {
@@ -72,9 +72,15 @@ class Map {
 public:
     static constexpr u32 SLACK = 2;
 
-    constexpr Map() : n_(0), pages_(0), floor_(WINDOW_BASE), r_() {}
+    constexpr Map() : n_(0), pages_(0), floor_(WINDOW_BASE), limit_(WINDOW_END), gaps_(WINDOW_BASE), r_() {}
 
     constexpr void open_low() { floor_ = LOW_BASE; }
+
+    constexpr void open_narrow(u64 gaps, u64 limit) {
+        floor_ = LOW_BASE;
+        gaps_ = gaps;
+        limit_ = limit;
+    }
 
     constexpr u32 count() const { return n_; }
     constexpr u32 mapped_pages() const { return pages_; }
@@ -89,9 +95,9 @@ public:
     }
 
     constexpr Status find_gap(u32 pages, u64* out) const {
-        if (!range_ok(WINDOW_BASE, pages)) return Status::Invalid;
+        if (!range_ok(gaps_, pages, floor_, limit_)) return Status::Invalid;
         u64 need = static_cast<u64>(pages) * PAGE;
-        u64 cursor = WINDOW_BASE;
+        u64 cursor = gaps_;
         for (u32 i = 0; i < n_; ++i) {
             if (r_[i].base >= cursor && r_[i].base - cursor >= need) {
                 *out = cursor;
@@ -99,7 +105,7 @@ public:
             }
             if (r_[i].end() > cursor) cursor = r_[i].end();
         }
-        if (WINDOW_END - cursor >= need) {
+        if (limit_ - cursor >= need) {
             *out = cursor;
             return Status::Ok;
         }
@@ -107,7 +113,7 @@ public:
     }
 
     constexpr Status check_free(u64 base, u32 pages) const {
-        if (!range_ok(base, pages, floor_)) return Status::Invalid;
+        if (!range_ok(base, pages, floor_, limit_)) return Status::Invalid;
         u64 end = base + static_cast<u64>(pages) * PAGE;
         for (u32 i = 0; i < n_; ++i) {
             if (r_[i].base >= end) break;
@@ -129,7 +135,7 @@ public:
     }
 
     constexpr bool covered(u64 base, u32 pages) const {
-        if (!range_ok(base, pages, floor_)) return false;
+        if (!range_ok(base, pages, floor_, limit_)) return false;
         u64 end = base + static_cast<u64>(pages) * PAGE;
         u64 cursor = base;
         for (u32 i = 0; i < n_ && cursor < end; ++i) {
@@ -142,7 +148,7 @@ public:
 
     template <typename Ops>
     constexpr Status unmap(u64 base, u32 pages, Ops& ops) {
-        if (!range_ok(base, pages, floor_)) return Status::Invalid;
+        if (!range_ok(base, pages, floor_, limit_)) return Status::Invalid;
         if (!covered(base, pages)) return Status::NotMapped;
         u64 end = base + static_cast<u64>(pages) * PAGE;
         const Region* first = find(base);
@@ -161,7 +167,7 @@ public:
 
     template <typename Ops>
     constexpr Status protect(u64 base, u32 pages, u32 prot, Ops& ops) {
-        if (!range_ok(base, pages, floor_)) return Status::Invalid;
+        if (!range_ok(base, pages, floor_, limit_)) return Status::Invalid;
         Status pv = check_prot(prot, PROT_ALL);
         if (pv != Status::Ok) return pv;
         if (!covered(base, pages)) return Status::NotMapped;
@@ -196,7 +202,7 @@ public:
         u64 total = 0;
         for (u32 i = 0; i < n_; ++i) {
             const Region& g = r_[i];
-            if (g.pages == 0 || !range_ok(g.base, g.pages, floor_) || !g.object) return false;
+            if (g.pages == 0 || !range_ok(g.base, g.pages, floor_, limit_) || !g.object) return false;
             if (check_prot(g.prot, g.max) != Status::Ok) return false;
             if (i && r_[i - 1].end() > g.base) return false;
             total += g.pages;
@@ -208,6 +214,8 @@ private:
     u32 n_;
     u32 pages_;
     u64 floor_;
+    u64 limit_;
+    u64 gaps_;
     Region r_[N + SLACK];
 
     constexpr void put(u32 at, const Region& r) {

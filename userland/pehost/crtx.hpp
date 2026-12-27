@@ -274,43 +274,43 @@ inline i32 finish(i32 ok) {
 
 }
 
-PEHOST_WINAPI inline double strtod(const char* s, char** end) { return detail::to_float<double, u64>(s, end, decimal::BINARY64); }
+PEHOST_CDECL inline double strtod(const char* s, char** end) { return detail::to_float<double, u64>(s, end, decimal::BINARY64); }
 
-PEHOST_WINAPI inline float strtof(const char* s, char** end) { return detail::to_float<float, u32>(s, end, decimal::BINARY32); }
+PEHOST_CDECL inline float strtof(const char* s, char** end) { return detail::to_float<float, u32>(s, end, decimal::BINARY32); }
 
-PEHOST_WINAPI inline double wcstod(const u16* s, u16** end) { return detail::to_float<double, u64>(s, end, decimal::BINARY64); }
+PEHOST_CDECL inline double wcstod(const u16* s, u16** end) { return detail::to_float<double, u64>(s, end, decimal::BINARY64); }
 
-PEHOST_WINAPI inline float wcstof(const u16* s, u16** end) { return detail::to_float<float, u32>(s, end, decimal::BINARY32); }
+PEHOST_CDECL inline float wcstof(const u16* s, u16** end) { return detail::to_float<float, u32>(s, end, decimal::BINARY32); }
 
-PEHOST_WINAPI inline double pow(double x, double y) {
+PEHOST_CDECL inline double pow(double x, double y) {
     precise::Fault fault;
     double r = precise::power(x, y, &fault);
     detail::report(fault);
     return r;
 }
 
-PEHOST_WINAPI inline float powf(float x, float y) {
+PEHOST_CDECL inline float powf(float x, float y) {
     precise::Fault fault;
     double r = precise::power(x, y, &fault);
     return detail::narrowed(r, fault);
 }
 
-PEHOST_WINAPI inline double lgamma(double x) {
+PEHOST_CDECL inline double lgamma(double x) {
     precise::Fault fault;
     double r = precise::log_gamma(x, &fault);
     detail::report(fault);
     return r;
 }
 
-PEHOST_WINAPI inline double lgammal(double x) { return lgamma(x); }
+PEHOST_CDECL inline double lgammal(double x) { return lgamma(x); }
 
-PEHOST_WINAPI inline float lgammaf(float x) {
+PEHOST_CDECL inline float lgammaf(float x) {
     precise::Fault fault;
     double r = precise::log_gamma(x, &fault);
     return detail::narrowed(r, fault);
 }
 
-PEHOST_WINAPI inline i16 _dclass(double x) {
+PEHOST_CDECL inline i16 _dclass(double x) {
     u64 b = precise::bits_of(x) & ~(1ull << 63);
     if (b == 0) return FLOAT_ZERO;
     if (b < 1ull << 52) return FLOAT_SUBNORMAL;
@@ -318,7 +318,7 @@ PEHOST_WINAPI inline i16 _dclass(double x) {
     return b == 0x7FF0000000000000ull ? FLOAT_INFINITE : FLOAT_NAN;
 }
 
-PEHOST_WINAPI inline i16 _fdclass(float x) {
+PEHOST_CDECL inline i16 _fdclass(float x) {
     u32 b;
     __builtin_memcpy(&b, &x, 4);
     b &= 0x7FFFFFFFu;
@@ -328,51 +328,51 @@ PEHOST_WINAPI inline i16 _fdclass(float x) {
     return b == 0x7F800000u ? FLOAT_INFINITE : FLOAT_NAN;
 }
 
-PEHOST_WINAPI inline i32 _dsign(double x) { return precise::bits_of(x) >> 63 ? FLOAT_SIGN : 0; }
+PEHOST_CDECL inline i32 _dsign(double x) { return precise::bits_of(x) >> 63 ? FLOAT_SIGN : 0; }
 
-PEHOST_WINAPI inline i32 _fdsign(float x) {
+PEHOST_CDECL inline i32 _fdsign(float x) {
     u32 b;
     __builtin_memcpy(&b, &x, 4);
     return b >> 31 ? FLOAT_SIGN : 0;
 }
 
-PEHOST_WINAPI inline const u16* __pctype_func() { return g_classes.entry + 1; }
+PEHOST_CDECL inline const u16* __pctype_func() { return g_classes.entry + 1; }
 
-PEHOST_WINAPI inline u32 ___lc_collate_cp_func() { return 0; }
+PEHOST_CDECL inline u32 ___lc_collate_cp_func() { return 0; }
 
-PEHOST_WINAPI inline u16** ___lc_locale_name_func() { return g_locale_names; }
+PEHOST_CDECL inline u16** ___lc_locale_name_func() { return g_locale_names; }
 
-PEHOST_WINAPI inline u64 __strncnt(const char* s, u64 limit) {
+PEHOST_CDECL inline uptr __strncnt(const char* s, uptr limit) {
     u64 n = 0;
     while (n < limit && s[n]) ++n;
     return n;
 }
 
-PEHOST_WINAPI inline void _lock_locales() { sync::acquire(sync::g_sync.crt); }
+PEHOST_CDECL inline void _lock_locales() { sync::acquire(sync::g_sync.crt); }
 
-PEHOST_WINAPI inline void _unlock_locales() { sync::release(sync::g_sync.crt); }
+PEHOST_CDECL inline void _unlock_locales() { sync::release(sync::g_sync.crt); }
 
-PEHOST_WINAPI inline char* _Getdays() { return detail::name_list<char>(g_days, 7); }
+PEHOST_CDECL inline char* _Getdays() { return detail::name_list<char>(g_days, 7); }
 
-PEHOST_WINAPI inline char* _Getmonths() { return detail::name_list<char>(g_months, 12); }
+PEHOST_CDECL inline char* _Getmonths() { return detail::name_list<char>(g_months, 12); }
 
-PEHOST_WINAPI inline u16* _W_Getdays() { return detail::name_list<u16>(g_days, 7); }
+PEHOST_CDECL inline u16* _W_Getdays() { return detail::name_list<u16>(g_days, 7); }
 
-PEHOST_WINAPI inline u16* _W_Getmonths() { return detail::name_list<u16>(g_months, 12); }
+PEHOST_CDECL inline u16* _W_Getmonths() { return detail::name_list<u16>(g_months, 12); }
 
-PEHOST_WINAPI inline void* _Gettnames() { return msvcrt::calloc(1, 16); }
+PEHOST_CDECL inline void* _Gettnames() { return msvcrt::calloc(1, 16); }
 
-PEHOST_WINAPI inline void* _W_Gettnames() { return msvcrt::calloc(1, 16); }
+PEHOST_CDECL inline void* _W_Gettnames() { return msvcrt::calloc(1, 16); }
 
-PEHOST_WINAPI inline u64 _Strftime(char* to, u64 size, const char* f, const Tm* t, void*) { return detail::format_time(to, size, f, t); }
+PEHOST_CDECL inline uptr _Strftime(char* to, uptr size, const char* f, const Tm* t, void*) { return detail::format_time(to, size, f, t); }
 
-PEHOST_WINAPI inline u64 _Wcsftime(u16* to, u64 size, const u16* f, const Tm* t, void*) { return detail::format_time(to, size, f, t); }
+PEHOST_CDECL inline uptr _Wcsftime(u16* to, uptr size, const u16* f, const Tm* t, void*) { return detail::format_time(to, size, f, t); }
 
-PEHOST_WINAPI inline u64 strftime(char* to, u64 size, const char* f, const Tm* t) { return detail::format_time(to, size, f, t); }
+PEHOST_CDECL inline uptr strftime(char* to, uptr size, const char* f, const Tm* t) { return detail::format_time(to, size, f, t); }
 
-PEHOST_WINAPI inline u64 wcsftime(u16* to, u64 size, const u16* f, const Tm* t) { return detail::format_time(to, size, f, t); }
+PEHOST_CDECL inline uptr wcsftime(u16* to, uptr size, const u16* f, const Tm* t) { return detail::format_time(to, size, f, t); }
 
-PEHOST_WINAPI inline i32 __stdio_common_vsprintf_s(u64, char* buffer, u64 count, const char* f, void*, fmt::VaList ap) {
+PEHOST_CDECL inline i32 __stdio_common_vsprintf_s(u64, char* buffer, uptr count, const char* f, void*, fmt::VaList ap) {
     if (!buffer || count == 0 || !f) {
         errno_ref() = ERR_INVAL;
         return -1;
@@ -388,36 +388,36 @@ PEHOST_WINAPI inline i32 __stdio_common_vsprintf_s(u64, char* buffer, u64 count,
     return -1;
 }
 
-PEHOST_WINAPI inline void* _set_new_handler(void* handler) {
+PEHOST_CDECL inline void* _set_new_handler(void* handler) {
     void* old = g_new_handler;
     g_new_handler = handler;
     return old;
 }
 
-PEHOST_WINAPI inline i32 _callnewh(u64 bytes) {
-    if (g_new_handler && reinterpret_cast<i32(PEHOST_WINAPI*)(u64)>(g_new_handler)(bytes) != 0) return 1;
+PEHOST_CDECL inline i32 _callnewh(uptr bytes) {
+    if (g_new_handler && reinterpret_cast<i32(PEHOST_CDECL*)(u64)>(g_new_handler)(bytes) != 0) return 1;
     errno_ref() = ERR_NOMEM;
     return 0;
 }
 
-PEHOST_WINAPI inline void* set_terminate(void* handler) {
+PEHOST_CDECL inline void* set_terminate(void* handler) {
     void* old = g_terminate;
     g_terminate = handler;
     return old;
 }
 
-PEHOST_WINAPI inline void* _get_terminate() { return g_terminate; }
+PEHOST_CDECL inline void* _get_terminate() { return g_terminate; }
 
-PEHOST_WINAPI inline void terminate() {
-    if (g_terminate) reinterpret_cast<void(PEHOST_WINAPI*)()>(g_terminate)();
+PEHOST_CDECL inline void terminate() {
+    if (g_terminate) reinterpret_cast<void(PEHOST_CDECL*)()>(g_terminate)();
     msvcrt::abort();
 }
 
-PEHOST_WINAPI inline i32 _seh_filter_exe(u32 code, seh::Pointers* p) { return msvcrt::ask_signals(code, p); }
+PEHOST_CDECL inline i32 _seh_filter_exe(u32 code, seh::Pointers* p) { return msvcrt::ask_signals(code, p); }
 
-PEHOST_WINAPI inline i32 _seh_filter_dll(u32, void*) { return 0; }
+PEHOST_CDECL inline i32 _seh_filter_dll(u32, void*) { return 0; }
 
-PEHOST_WINAPI inline i32 rand_s(u32* out) {
+PEHOST_CDECL inline i32 rand_s(u32* out) {
     if (!out) {
         errno_ref() = ERR_INVAL;
         return ERR_INVAL;
@@ -440,9 +440,9 @@ PEHOST_WINAPI inline i32 rand_s(u32* out) {
     return ERR_NOMEM;
 }
 
-PEHOST_WINAPI inline i32 _wchdir(const u16* path) { return detail::finish(win32::SetCurrentDirectoryW(path)); }
+PEHOST_CDECL inline i32 _wchdir(const u16* path) { return detail::finish(win32::SetCurrentDirectoryW(path)); }
 
-PEHOST_WINAPI inline u16* _wgetcwd(u16* to, i32 size) {
+PEHOST_CDECL inline u16* _wgetcwd(u16* to, i32 size) {
     if (to && size <= 0) {
         errno_ref() = ERR_INVAL;
         return nullptr;
@@ -461,11 +461,11 @@ PEHOST_WINAPI inline u16* _wgetcwd(u16* to, i32 size) {
     return nullptr;
 }
 
-PEHOST_WINAPI inline i32 _wremove(const u16* path) { return detail::finish(win32::DeleteFileW(path)); }
+PEHOST_CDECL inline i32 _wremove(const u16* path) { return detail::finish(win32::DeleteFileW(path)); }
 
-PEHOST_WINAPI inline i32 _wrmdir(const u16* path) { return detail::finish(win32::RemoveDirectoryW(path)); }
+PEHOST_CDECL inline i32 _wrmdir(const u16* path) { return detail::finish(win32::RemoveDirectoryW(path)); }
 
-PEHOST_WINAPI inline i32 _wrename(const u16* from, const u16* to) {
+PEHOST_CDECL inline i32 _wrename(const u16* from, const u16* to) {
     if (win32::MoveFileExW(from, to, 0)) return 0;
     msvcrt::errno_from_last();
     if (errno_ref() == msvcrt::ERR_EXIST) errno_ref() = msvcrt::ERR_ACCES;

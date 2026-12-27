@@ -53,8 +53,8 @@ struct Slot {
     bool used;
     bool running;
     Teb* teb;
-    u64* tls_array;
-    u64* fls;
+    uptr* tls_array;
+    uptr* fls;
     u8* support;
     u64 support_bytes;
     u8* stack;
@@ -170,7 +170,11 @@ inline bool available() { return g_runtime && g_runtime->futex_wait && g_runtime
 
 inline Teb* teb_now() {
     Teb* t;
+#ifdef __i386__
+    asm volatile("movl %%fs:0x18, %0" : "=r"(t));
+#else
     asm volatile("movq %%gs:0x30, %0" : "=r"(t));
+#endif
     return t;
 }
 

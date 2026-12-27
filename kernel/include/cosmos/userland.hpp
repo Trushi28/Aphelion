@@ -13,7 +13,7 @@ struct Image {
     u32 data_pages;
     const u8* data = nullptr;
     u64 data_bytes = 0;
-    bool high = false;
+    u32 placement = 0;
 };
 
 
@@ -40,6 +40,7 @@ struct Startup {
     lens::Lens sound;
     lens::Lens comet;
     lens::Lens panes;
+    lens::Lens partner;
     u16 terminals = 0;
     u16 columns = 0;
     u16 rows = 0;

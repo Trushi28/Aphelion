@@ -5,6 +5,7 @@
 #include <cosmos/tlb.hpp>
 
 extern "C" void syscall_entry();
+extern "C" void syscall_entry_narrow();
 
 namespace userland {
 
@@ -15,7 +16,9 @@ namespace {
 constexpr u32 MSR_EFER = 0xC0000080;
 constexpr u32 MSR_STAR = 0xC0000081;
 constexpr u32 MSR_LSTAR = 0xC0000082;
+constexpr u32 MSR_CSTAR = 0xC0000083;
 constexpr u32 MSR_FMASK = 0xC0000084;
+constexpr u32 MSR_SYSENTER_CS = 0x174;
 constexpr u32 MSR_KERNEL_GS_BASE = 0xC0000102;
 constexpr u64 EFER_SCE = 1ull;
 
@@ -136,6 +139,8 @@ void init_core(u32 core) {
     cpu::wrmsr(MSR_EFER, cpu::rdmsr(MSR_EFER) | EFER_SCE);
     cpu::wrmsr(MSR_STAR, userabi::STAR_VALUE);
     cpu::wrmsr(MSR_LSTAR, reinterpret_cast<u64>(&syscall_entry));
+    cpu::wrmsr(MSR_CSTAR, reinterpret_cast<u64>(&syscall_entry_narrow));
+    cpu::wrmsr(MSR_SYSENTER_CS, 0);
     cpu::wrmsr(MSR_FMASK, userabi::SYSCALL_FMASK);
     cpu::wrmsr(MSR_KERNEL_GS_BASE, 0);
 }

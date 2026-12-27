@@ -45,14 +45,14 @@ constexpr u32 PIPE_MODES_REFUSED = 7;
 constexpr u32 PIPE_MODES_KNOWN = 15;
 
 struct Overlapped {
-    volatile u64 internal;
-    volatile u64 transferred;
+    volatile uptr internal;
+    volatile uptr transferred;
     u32 offset;
     u32 offset_high;
-    u64 event;
+    uptr event;
 };
 
-static_assert(sizeof(Overlapped) == 32);
+static_assert(sizeof(Overlapped) == (sizeof(void*) == 8 ? 32 : 20));
 
 namespace io {
 
@@ -753,7 +753,7 @@ inline i32 file_transfer(OpenFile* f, u8* at, u32 length, u32* moved, Overlapped
 
 inline u64 standard_handle(u32 stream) { return stream == 0 ? HANDLE_STDIN : stream == 1 ? HANDLE_STDOUT : HANDLE_STDERR; }
 
-inline bool transfer(u64* handle, void* buffer, u32 length, u32* moved, void* overlapped, bool write, i32* result) {
+inline bool transfer(uptr* handle, void* buffer, u32 length, u32* moved, void* overlapped, bool write, i32* result) {
     Overlapped* ov = static_cast<Overlapped*>(overlapped);
     u8 kind = sync::OBJ_NONE;
     {
@@ -873,7 +873,7 @@ inline void close(u32 index) {
 
 namespace win32 {
 
-PEHOST_WINAPI inline i32 CreatePipe(u64* read, u64* write, const void* security, u32 bytes) {
+PEHOST_WINAPI inline i32 CreatePipe(uptr* read, uptr* write, const void* security, u32 bytes) {
     if (!read || !write) return io::failed(ERROR_INVALID_PARAMETER);
     if (!io::pipes_available()) return io::failed(ERROR_NOT_SUPPORTED);
     sync::Host guard;
@@ -906,7 +906,7 @@ PEHOST_WINAPI inline i32 CreatePipe(u64* read, u64* write, const void* security,
     return 1;
 }
 
-PEHOST_WINAPI inline u64 CreateNamedPipeA(const char* path, u32 open_mode, u32 pipe_mode, u32 instances, u32 out_bytes, u32 in_bytes, u32, const void* security) {
+PEHOST_WINAPI inline uptr CreateNamedPipeA(const char* path, u32 open_mode, u32 pipe_mode, u32 instances, u32 out_bytes, u32 in_bytes, u32, const void* security) {
     auto refuse = [](u32 error) {
         set_last_error(error);
         return INVALID_HANDLE;
@@ -949,7 +949,7 @@ PEHOST_WINAPI inline u64 CreateNamedPipeA(const char* path, u32 open_mode, u32 p
     return handle;
 }
 
-PEHOST_WINAPI inline u64 CreateNamedPipeW(const u16* path, u32 open_mode, u32 pipe_mode, u32 instances, u32 out_bytes, u32 in_bytes, u32 timeout, const void* security) {
+PEHOST_WINAPI inline uptr CreateNamedPipeW(const u16* path, u32 open_mode, u32 pipe_mode, u32 instances, u32 out_bytes, u32 in_bytes, u32 timeout, const void* security) {
     HeapText narrow;
     u32 e = narrow.take(path, 2 * io::PIPE_NAME_MAX);
     if (e) {
@@ -959,7 +959,7 @@ PEHOST_WINAPI inline u64 CreateNamedPipeW(const u16* path, u32 open_mode, u32 pi
     return CreateNamedPipeA(narrow.text, open_mode, pipe_mode, instances, out_bytes, in_bytes, timeout, security);
 }
 
-PEHOST_WINAPI inline i32 ConnectNamedPipe(u64 handle, Overlapped* ov) {
+PEHOST_WINAPI inline i32 ConnectNamedPipe(uptr handle, Overlapped* ov) {
     for (bool waited = false;; waited = true) {
         u32 epoch = sync::load(&objects::table().epoch);
         {
@@ -983,7 +983,7 @@ PEHOST_WINAPI inline i32 ConnectNamedPipe(u64 handle, Overlapped* ov) {
     }
 }
 
-PEHOST_WINAPI inline i32 DisconnectNamedPipe(u64 handle) {
+PEHOST_WINAPI inline i32 DisconnectNamedPipe(uptr handle) {
     sync::Host guard;
     io::Pipe* p = io::pipe_of(handle);
     if (!p) return io::failed(ERROR_INVALID_HANDLE);
@@ -998,7 +998,7 @@ PEHOST_WINAPI inline i32 DisconnectNamedPipe(u64 handle) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 GetOverlappedResult(u64 handle, Overlapped* ov, u32* moved, i32 wait) {
+PEHOST_WINAPI inline i32 GetOverlappedResult(uptr handle, Overlapped* ov, u32* moved, i32 wait) {
     if (!ov || !moved) return io::failed(ERROR_INVALID_PARAMETER);
     for (;;) {
         u32 epoch = sync::load(&objects::table().epoch);
@@ -1016,7 +1016,7 @@ PEHOST_WINAPI inline i32 GetOverlappedResult(u64 handle, Overlapped* ov, u32* mo
     }
 }
 
-PEHOST_WINAPI inline i32 CancelIoEx(u64 handle, const Overlapped* only) {
+PEHOST_WINAPI inline i32 CancelIoEx(uptr handle, const Overlapped* only) {
     sync::Host guard;
     if (const i32 socket = io::socket_of(handle); socket != io::NONE) return winsock::cancel(static_cast<u32>(socket), only) ? 1 : io::failed(ERROR_NOT_FOUND);
     io::Pipe* p = io::pipe_of(handle);
@@ -1024,9 +1024,9 @@ PEHOST_WINAPI inline i32 CancelIoEx(u64 handle, const Overlapped* only) {
     return io::cancel_all(*p, only, STATUS_CANCELLED) ? 1 : io::failed(ERROR_NOT_FOUND);
 }
 
-PEHOST_WINAPI inline i32 CancelIo(u64 handle) { return CancelIoEx(handle, nullptr) || last_error() == ERROR_NOT_FOUND ? 1 : 0; }
+PEHOST_WINAPI inline i32 CancelIo(uptr handle) { return CancelIoEx(handle, nullptr) || last_error() == ERROR_NOT_FOUND ? 1 : 0; }
 
-PEHOST_WINAPI inline u64 CreateIoCompletionPort(u64 file, u64 existing, u64 key, u32) {
+PEHOST_WINAPI inline uptr CreateIoCompletionPort(uptr file, uptr existing, uptr key, u32) {
     sync::Host guard;
     i32 port = io::NONE;
     if (existing) {
@@ -1068,9 +1068,9 @@ PEHOST_WINAPI inline u64 CreateIoCompletionPort(u64 file, u64 existing, u64 key,
 }
 
 struct CompletionEntry {
-    u64 key;
+    uptr key;
     Overlapped* overlapped;
-    u64 internal;
+    uptr internal;
     u32 bytes;
 };
 
@@ -1089,7 +1089,7 @@ inline i32 take(u64 handle, CompletionEntry* out, u32 room, u32* count, u32 mill
             while (*count < room) {
                 io::Node* n = p.packets.pop();
                 if (!n) break;
-                out[(*count)++] = CompletionEntry{ n->key, n->overlapped, n->status, n->done };
+                out[(*count)++] = CompletionEntry{ static_cast<uptr>(n->key), n->overlapped, n->status, n->done };
                 g_world.heap.free(n);
             }
             if (*count) return 1;
@@ -1100,7 +1100,7 @@ inline i32 take(u64 handle, CompletionEntry* out, u32 room, u32* count, u32 mill
 
 }
 
-PEHOST_WINAPI inline i32 GetQueuedCompletionStatus(u64 port, u32* bytes, u64* key, Overlapped** overlapped, u32 milliseconds) {
+PEHOST_WINAPI inline i32 GetQueuedCompletionStatus(uptr port, u32* bytes, uptr* key, Overlapped** overlapped, u32 milliseconds) {
     if (!bytes || !key || !overlapped) return io::failed(ERROR_INVALID_PARAMETER);
     *overlapped = nullptr;
     CompletionEntry entry{};
@@ -1113,12 +1113,12 @@ PEHOST_WINAPI inline i32 GetQueuedCompletionStatus(u64 port, u32* bytes, u64* ke
     return status == 0 ? 1 : io::failed(io::error_of_status(status));
 }
 
-PEHOST_WINAPI inline i32 GetQueuedCompletionStatusEx(u64 port, CompletionEntry* entries, u32 room, u32* removed, u32 milliseconds, i32) {
+PEHOST_WINAPI inline i32 GetQueuedCompletionStatusEx(uptr port, CompletionEntry* entries, u32 room, u32* removed, u32 milliseconds, i32) {
     if (!entries || room == 0 || !removed) return io::failed(ERROR_INVALID_PARAMETER);
     return ports::take(port, entries, room, removed, milliseconds);
 }
 
-PEHOST_WINAPI inline i32 PostQueuedCompletionStatus(u64 port, u32 bytes, u64 key, Overlapped* overlapped) {
+PEHOST_WINAPI inline i32 PostQueuedCompletionStatus(uptr port, u32 bytes, uptr key, Overlapped* overlapped) {
     sync::Host guard;
     i32 object = io::NONE;
     sync::Object* o = objects::resolve(port, &object);
@@ -1131,7 +1131,7 @@ PEHOST_WINAPI inline i32 PostQueuedCompletionStatus(u64 port, u32 bytes, u64 key
     return 1;
 }
 
-PEHOST_WINAPI inline i32 DuplicateHandle(u64 source_process, u64 source, u64 target_process, u64* target, u32, i32 inherit, u32 options) {
+PEHOST_WINAPI inline i32 DuplicateHandle(uptr source_process, uptr source, uptr target_process, uptr* target, u32, i32 inherit, u32 options) {
     if (source_process != CURRENT_PROCESS || target_process != CURRENT_PROCESS) return io::failed(ERROR_INVALID_HANDLE);
     sync::Host guard;
     i32 index = io::NONE;
@@ -1175,7 +1175,7 @@ inline bool* inherit_of(u64 handle) {
 
 }
 
-PEHOST_WINAPI inline i32 SetHandleInformation(u64 handle, u32 mask, u32 values) {
+PEHOST_WINAPI inline i32 SetHandleInformation(uptr handle, u32 mask, u32 values) {
     sync::Host guard;
     bool* inherit = flags::inherit_of(handle);
     if (!inherit) return io::failed(ERROR_INVALID_HANDLE);
@@ -1185,7 +1185,7 @@ PEHOST_WINAPI inline i32 SetHandleInformation(u64 handle, u32 mask, u32 values) 
     return 1;
 }
 
-PEHOST_WINAPI inline i32 GetHandleInformation(u64 handle, u32* values) {
+PEHOST_WINAPI inline i32 GetHandleInformation(uptr handle, u32* values) {
     sync::Host guard;
     bool* inherit = flags::inherit_of(handle);
     if (!inherit || !values) return io::failed(inherit ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);

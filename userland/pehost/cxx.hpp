@@ -1,4 +1,7 @@
 #pragma once
+#ifdef __i386__
+#include "cxx32.hpp"
+#else
 #include "seh.hpp"
 
 namespace pehost::cxx {
@@ -484,7 +487,7 @@ inline void search(const Function& f, Dispatch* d, Record* rec, Context* context
             translated = true;
             seh::Pointers p{ rec, context };
             void* translator = seh::thread_state().translator;
-            if (translator) reinterpret_cast<void(PEHOST_WINAPI*)(u32, seh::Pointers*)>(translator)(rec->code, &p);
+            if (translator) reinterpret_cast<void(PEHOST_CDECL*)(u32, seh::Pointers*)>(translator)(rec->code, &p);
         }
         Cursor h{ f.image, block.handlers, false };
         for (u32 k = 0; k < block.count; ++k) {
@@ -579,11 +582,13 @@ extern "C" PEHOST_WINAPI __attribute__((used)) inline void pehost_throw(pehost::
     seh::dispatch_or_stop(&rec, c);
 }
 
+#define PEHOST_CXX_FRAME reinterpret_cast<void*>(&vcrt::__CxxFrameHandler3)
+
 namespace pehost::vcrt {
 
-PEHOST_WINAPI inline u32 __CxxFrameHandler3(seh::Record* rec, u64, seh::Context* c, seh::Dispatch* d) { return cxx::frame_handler(rec, c, d, false); }
+PEHOST_CDECL inline u32 __CxxFrameHandler3(seh::Record* rec, uptr, seh::Context* c, seh::Dispatch* d) { return cxx::frame_handler(rec, c, d, false); }
 
-PEHOST_WINAPI inline u32 __CxxFrameHandler4(seh::Record* rec, u64, seh::Context* c, seh::Dispatch* d) { return cxx::frame_handler(rec, c, d, true); }
+PEHOST_CDECL inline u32 __CxxFrameHandler4(seh::Record* rec, u64, seh::Context* c, seh::Dispatch* d) { return cxx::frame_handler(rec, c, d, true); }
 
 }
 
@@ -596,7 +601,7 @@ struct Scope {
     u32 target;
 };
 
-PEHOST_WINAPI inline u32 __C_specific_handler(seh::Record* rec, u64 frame, seh::Context* c, seh::Dispatch* d) {
+PEHOST_CDECL inline u32 __C_specific_handler(seh::Record* rec, u64 frame, seh::Context* c, seh::Dispatch* d) {
     u64 rva = d->pc - d->image;
     u32 count = dwarf::peek<u32>(reinterpret_cast<u64>(d->data));
     auto scope = [&](u32 i) { return dwarf::peek<Scope>(reinterpret_cast<u64>(d->data) + 4 + sizeof(Scope) * static_cast<u64>(i)); };
@@ -606,7 +611,7 @@ PEHOST_WINAPI inline u32 __C_specific_handler(seh::Record* rec, u64 frame, seh::
             Scope s = scope(i);
             if (rva < s.begin || rva >= s.end || s.target == 0) continue;
             i32 answer = 1;
-            if (s.handler != 1) answer = reinterpret_cast<i32(PEHOST_WINAPI*)(seh::Pointers*, u64)>(d->image + s.handler)(&p, frame);
+            if (s.handler != 1) answer = reinterpret_cast<i32(PEHOST_CDECL*)(seh::Pointers*, u64)>(d->image + s.handler)(&p, frame);
             if (answer < 0) return seh::CONTINUE_EXECUTION;
             if (answer == 0) continue;
             if (cxx::is_cxx(rec)) {
@@ -630,12 +635,12 @@ PEHOST_WINAPI inline u32 __C_specific_handler(seh::Record* rec, u64 frame, seh::
             continue;
         }
         d->scope = i + 1;
-        reinterpret_cast<void(PEHOST_WINAPI*)(u8, u64)>(d->image + s.handler)(1, frame);
+        reinterpret_cast<void(PEHOST_CDECL*)(u8, u64)>(d->image + s.handler)(1, frame);
     }
     return seh::CONTINUE_SEARCH;
 }
 
-PEHOST_WINAPI inline void longjmp(seh::JumpBuffer* buffer, i32 value) {
+PEHOST_CDECL inline void longjmp(seh::JumpBuffer* buffer, i32 value) {
     u64 answer = value ? static_cast<u32>(value) : 1;
     if (buffer->frame == 0) {
         seh::drop_locks();
@@ -649,3 +654,4 @@ PEHOST_WINAPI inline void longjmp(seh::JumpBuffer* buffer, i32 value) {
 }
 
 }
+#endif

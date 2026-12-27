@@ -16,22 +16,23 @@ constexpr u32 CTRL_BREAK_EVENT = 1;
 
 struct StartupInfo {
     u32 size;
-    u64 reserved;
-    u64 desktop;
-    u64 title;
+    uptr reserved;
+    uptr desktop;
+    uptr title;
     u32 geometry[7];
     u32 flags;
     u16 show;
     u16 reserved_bytes;
-    u64 reserved_data;
-    u64 standard[3];
+    uptr reserved_data;
+    uptr standard[3];
 };
 
-static_assert(sizeof(StartupInfo) == 104 && __builtin_offsetof(StartupInfo, flags) == 60 && __builtin_offsetof(StartupInfo, standard) == 80);
+static_assert(sizeof(void*) == 4 || (sizeof(StartupInfo) == 104 && __builtin_offsetof(StartupInfo, flags) == 60 && __builtin_offsetof(StartupInfo, standard) == 80));
+static_assert(sizeof(void*) == 8 || (sizeof(StartupInfo) == 68 && __builtin_offsetof(StartupInfo, flags) == 44 && __builtin_offsetof(StartupInfo, standard) == 56));
 
 struct ProcessInformation {
-    u64 process;
-    u64 thread;
+    uptr process;
+    uptr thread;
     u32 process_id;
     u32 thread_id;
 };
@@ -272,7 +273,7 @@ inline u32 begin(const char* application, const char* line, u32 flags, const voi
     *c = io::Child{ true, true, false, (flags & CREATE_NEW_PROCESS_GROUP) != 0, 2, STILL_ACTIVE, id, handle };
     io::recount();
     io::kick();
-    *out = ProcessInformation{ process, thread, id, id + 4 };
+    *out = ProcessInformation{ static_cast<uptr>(process), static_cast<uptr>(thread), id, id + 4 };
     return 0;
 }
 
@@ -311,7 +312,7 @@ PEHOST_WINAPI inline i32 CreateProcessW(const u16* application, u16* line, void*
     return CreateProcessA(a.text, l.text, process, thread, inherit, flags, environment, d.text, info, out);
 }
 
-PEHOST_WINAPI inline i32 GetExitCodeProcess(u64 handle, u32* code) {
+PEHOST_WINAPI inline i32 GetExitCodeProcess(uptr handle, u32* code) {
     sync::Host guard;
     if (!code) return io::failed(ERROR_INVALID_PARAMETER);
     if (handle == CURRENT_PROCESS) {
@@ -324,14 +325,14 @@ PEHOST_WINAPI inline i32 GetExitCodeProcess(u64 handle, u32* code) {
     return 1;
 }
 
-PEHOST_WINAPI inline u32 GetProcessId(u64 handle) {
+PEHOST_WINAPI inline u32 GetProcessId(uptr handle) {
     if (handle == CURRENT_PROCESS) return GetCurrentProcessId();
     sync::Host guard;
     io::Child* c = child::child_of(handle);
     return c ? c->id : static_cast<u32>(io::failed(ERROR_INVALID_HANDLE));
 }
 
-PEHOST_WINAPI inline i32 TerminateProcess(u64 process, u32 code) {
+PEHOST_WINAPI inline i32 TerminateProcess(uptr process, u32 code) {
     if (process == CURRENT_PROCESS) {
         mapping::flush_all();
         g_runtime->exit_process(code);

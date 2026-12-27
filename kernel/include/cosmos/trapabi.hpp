@@ -33,9 +33,11 @@ struct Record {
     u64 rip;
     u64 rflags;
     u64 rsp;
+    u64 code;
+    u64 reserved;
 };
 
-static_assert(sizeof(Record) == 176, "the trap record is part of the user ABI");
+static_assert(sizeof(Record) == 192, "the trap record is part of the user ABI");
 
 struct Host {
     u64 entry;
@@ -65,15 +67,22 @@ constexpr bool area_ok(u64 record, u64 stack_top) {
            stack_top <= userabi::USER_LIMIT;
 }
 
-constexpr bool resumable(const Record& r) { return r.rip != 0 && r.rip < userabi::USER_LIMIT; }
+constexpr bool narrow(const Record& r) { return r.code == userabi::SELECTOR_USER_CODE32; }
+
+constexpr bool resumable(const Record& r) {
+    if (r.reserved != 0 || r.rip == 0) return false;
+    if (narrow(r)) return r.rip < userabi::LOW_LIMIT && r.rsp < userabi::LOW_LIMIT;
+    return (r.code == userabi::SELECTOR_USER_CODE || r.code == 0) && r.rip < userabi::USER_LIMIT;
+}
 
 constexpr u64 clean_flags(u64 flags) { return (flags & FLAGS_KEPT) | FLAGS_FORCED; }
 
 template <typename Frame>
 Record capture(const Frame& f, u64 kind, u64 address) {
     bool fault = kind == KIND_FAULT;
-    return { kind, fault ? f.vector : 0, fault ? f.error_code : 0, address, f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp, f.r8, f.r9, f.r10,
-             f.r11, f.r12, f.r13, f.r14, f.r15, f.rip, f.rflags, f.rsp };
+    const u64 kept = f.cs == userabi::SELECTOR_USER_CODE32 ? userabi::LOW_LIMIT - 1 : ~0ull;
+    return { kind, fault ? f.vector : 0, fault ? f.error_code : 0, address, f.rax & kept, f.rbx & kept, f.rcx & kept, f.rdx & kept, f.rsi & kept, f.rdi & kept, f.rbp & kept,
+             f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15, f.rip & kept, f.rflags, f.rsp & kept, f.cs, 0 };
 }
 
 template <typename Frame>
@@ -82,6 +91,8 @@ void enter(Frame& f, const Host& h, u64 record, u64 stack_top) {
     f.r8 = f.r9 = f.r10 = f.r11 = f.r12 = f.r13 = f.r14 = f.r15 = 0;
     f.rdi = record;
     f.rip = h.entry;
+    f.cs = userabi::SELECTOR_USER_CODE;
+    f.ss = userabi::SELECTOR_USER_DATA;
     f.rsp = stack_top - 8;
     f.rflags = FLAGS_FORCED;
 }
@@ -104,6 +115,8 @@ void resume(Frame& f, const Record& r) {
     f.r14 = r.r14;
     f.r15 = r.r15;
     f.rip = r.rip;
+    f.cs = narrow(r) ? userabi::SELECTOR_USER_CODE32 : userabi::SELECTOR_USER_CODE;
+    f.ss = userabi::SELECTOR_USER_DATA;
     f.rflags = clean_flags(r.rflags);
     f.rsp = r.rsp;
     f.vector = VECTOR_FULL_RETURN;

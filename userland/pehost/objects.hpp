@@ -206,7 +206,7 @@ inline void abandon_mutexes(u64 owner) {
 
 inline sync::Object g_keyboard;
 
-inline u32 wait_many(u32 count, const u64* handles, bool all, u32 milliseconds) {
+inline u32 wait_many(u32 count, const uptr* handles, bool all, u32 milliseconds) {
     if (count == 0 || count > MAXIMUM_WAIT_OBJECTS || handles == nullptr) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return WAIT_FAILED;
@@ -318,7 +318,7 @@ inline i32 current_thread_object() {
 
 namespace win32 {
 
-PEHOST_WINAPI inline u64 CreateEventA(void*, i32 manual, i32 initial, const char* name) {
+PEHOST_WINAPI inline uptr CreateEventA(void*, i32 manual, i32 initial, const char* name) {
     i32 index = 0;
     bool existed = false;
     u64 handle = objects::create(sync::OBJ_EVENT, name, &index, &existed);
@@ -331,7 +331,7 @@ PEHOST_WINAPI inline u64 CreateEventA(void*, i32 manual, i32 initial, const char
     return handle;
 }
 
-PEHOST_WINAPI inline u64 CreateEventW(void* security, i32 manual, i32 initial, const u16* name) {
+PEHOST_WINAPI inline uptr CreateEventW(void* security, i32 manual, i32 initial, const u16* name) {
     char narrow[sync::OBJECT_NAME];
     if (name && !objects::name_of_wide(name, narrow)) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -340,11 +340,11 @@ PEHOST_WINAPI inline u64 CreateEventW(void* security, i32 manual, i32 initial, c
     return CreateEventA(security, manual, initial, name ? narrow : nullptr);
 }
 
-PEHOST_WINAPI inline u64 CreateEventExA(void* security, const char* name, u32 flags, u32) {
+PEHOST_WINAPI inline uptr CreateEventExA(void* security, const char* name, u32 flags, u32) {
     return CreateEventA(security, (flags & CREATE_EVENT_MANUAL_RESET) != 0, (flags & CREATE_EVENT_INITIAL_SET) != 0, name);
 }
 
-PEHOST_WINAPI inline u64 CreateEventExW(void* security, const u16* name, u32 flags, u32 access) {
+PEHOST_WINAPI inline uptr CreateEventExW(void* security, const u16* name, u32 flags, u32 access) {
     char narrow[sync::OBJECT_NAME];
     if (name && !objects::name_of_wide(name, narrow)) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -353,9 +353,9 @@ PEHOST_WINAPI inline u64 CreateEventExW(void* security, const u16* name, u32 fla
     return CreateEventExA(security, name ? narrow : nullptr, flags, access);
 }
 
-PEHOST_WINAPI inline u64 OpenEventA(u32, i32, const char* name) { return objects::open(sync::OBJ_EVENT, name); }
+PEHOST_WINAPI inline uptr OpenEventA(u32, i32, const char* name) { return objects::open(sync::OBJ_EVENT, name); }
 
-PEHOST_WINAPI inline u64 OpenEventW(u32 access, i32 inherit, const u16* name) {
+PEHOST_WINAPI inline uptr OpenEventW(u32 access, i32 inherit, const u16* name) {
     char narrow[sync::OBJECT_NAME];
     if (!name || !objects::name_of_wide(name, narrow)) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -364,7 +364,7 @@ PEHOST_WINAPI inline u64 OpenEventW(u32 access, i32 inherit, const u16* name) {
     return OpenEventA(access, inherit, narrow);
 }
 
-PEHOST_WINAPI inline i32 SetEvent(u64 handle) {
+PEHOST_WINAPI inline i32 SetEvent(uptr handle) {
     sync::Host guard;
     sync::Object* o = objects::resolve(handle);
     if (!o || o->kind != sync::OBJ_EVENT) {
@@ -376,7 +376,7 @@ PEHOST_WINAPI inline i32 SetEvent(u64 handle) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 ResetEvent(u64 handle) {
+PEHOST_WINAPI inline i32 ResetEvent(uptr handle) {
     sync::Host guard;
     sync::Object* o = objects::resolve(handle);
     if (!o || o->kind != sync::OBJ_EVENT) {
@@ -387,7 +387,7 @@ PEHOST_WINAPI inline i32 ResetEvent(u64 handle) {
     return 1;
 }
 
-PEHOST_WINAPI inline u64 CreateMutexA(void*, i32 initial_owner, const char* name) {
+PEHOST_WINAPI inline uptr CreateMutexA(void*, i32 initial_owner, const char* name) {
     i32 index = 0;
     bool existed = false;
     u64 handle = objects::create(sync::OBJ_MUTEX, name, &index, &existed);
@@ -400,7 +400,7 @@ PEHOST_WINAPI inline u64 CreateMutexA(void*, i32 initial_owner, const char* name
     return handle;
 }
 
-PEHOST_WINAPI inline u64 CreateMutexW(void* security, i32 initial_owner, const u16* name) {
+PEHOST_WINAPI inline uptr CreateMutexW(void* security, i32 initial_owner, const u16* name) {
     char narrow[sync::OBJECT_NAME];
     if (name && !objects::name_of_wide(name, narrow)) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -409,11 +409,11 @@ PEHOST_WINAPI inline u64 CreateMutexW(void* security, i32 initial_owner, const u
     return CreateMutexA(security, initial_owner, name ? narrow : nullptr);
 }
 
-PEHOST_WINAPI inline u64 CreateMutexExA(void* security, const char* name, u32 flags, u32) {
+PEHOST_WINAPI inline uptr CreateMutexExA(void* security, const char* name, u32 flags, u32) {
     return CreateMutexA(security, (flags & CREATE_MUTEX_INITIAL_OWNER) != 0, name);
 }
 
-PEHOST_WINAPI inline u64 CreateMutexExW(void* security, const u16* name, u32 flags, u32 access) {
+PEHOST_WINAPI inline uptr CreateMutexExW(void* security, const u16* name, u32 flags, u32 access) {
     char narrow[sync::OBJECT_NAME];
     if (name && !objects::name_of_wide(name, narrow)) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -422,9 +422,9 @@ PEHOST_WINAPI inline u64 CreateMutexExW(void* security, const u16* name, u32 fla
     return CreateMutexExA(security, name ? narrow : nullptr, flags, access);
 }
 
-PEHOST_WINAPI inline u64 OpenMutexA(u32, i32, const char* name) { return objects::open(sync::OBJ_MUTEX, name); }
+PEHOST_WINAPI inline uptr OpenMutexA(u32, i32, const char* name) { return objects::open(sync::OBJ_MUTEX, name); }
 
-PEHOST_WINAPI inline u64 OpenMutexW(u32 access, i32 inherit, const u16* name) {
+PEHOST_WINAPI inline uptr OpenMutexW(u32 access, i32 inherit, const u16* name) {
     char narrow[sync::OBJECT_NAME];
     if (!name || !objects::name_of_wide(name, narrow)) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -433,7 +433,7 @@ PEHOST_WINAPI inline u64 OpenMutexW(u32 access, i32 inherit, const u16* name) {
     return OpenMutexA(access, inherit, narrow);
 }
 
-PEHOST_WINAPI inline i32 ReleaseMutex(u64 handle) {
+PEHOST_WINAPI inline i32 ReleaseMutex(uptr handle) {
     sync::Host guard;
     sync::Object* o = objects::resolve(handle);
     if (!o || o->kind != sync::OBJ_MUTEX) {
@@ -451,7 +451,7 @@ PEHOST_WINAPI inline i32 ReleaseMutex(u64 handle) {
     return 1;
 }
 
-PEHOST_WINAPI inline u64 CreateSemaphoreA(void*, i32 initial, i32 maximum, const char* name) {
+PEHOST_WINAPI inline uptr CreateSemaphoreA(void*, i32 initial, i32 maximum, const char* name) {
     if (maximum <= 0 || initial < 0 || initial > maximum) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -468,7 +468,7 @@ PEHOST_WINAPI inline u64 CreateSemaphoreA(void*, i32 initial, i32 maximum, const
     return handle;
 }
 
-PEHOST_WINAPI inline u64 CreateSemaphoreW(void* security, i32 initial, i32 maximum, const u16* name) {
+PEHOST_WINAPI inline uptr CreateSemaphoreW(void* security, i32 initial, i32 maximum, const u16* name) {
     char narrow[sync::OBJECT_NAME];
     if (name && !objects::name_of_wide(name, narrow)) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -477,11 +477,11 @@ PEHOST_WINAPI inline u64 CreateSemaphoreW(void* security, i32 initial, i32 maxim
     return CreateSemaphoreA(security, initial, maximum, name ? narrow : nullptr);
 }
 
-PEHOST_WINAPI inline u64 CreateSemaphoreExA(void* security, i32 initial, i32 maximum, const char* name, u32, u32) {
+PEHOST_WINAPI inline uptr CreateSemaphoreExA(void* security, i32 initial, i32 maximum, const char* name, u32, u32) {
     return CreateSemaphoreA(security, initial, maximum, name);
 }
 
-PEHOST_WINAPI inline u64 CreateSemaphoreExW(void* security, i32 initial, i32 maximum, const u16* name, u32 flags, u32 access) {
+PEHOST_WINAPI inline uptr CreateSemaphoreExW(void* security, i32 initial, i32 maximum, const u16* name, u32 flags, u32 access) {
     char narrow[sync::OBJECT_NAME];
     if (name && !objects::name_of_wide(name, narrow)) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -490,9 +490,9 @@ PEHOST_WINAPI inline u64 CreateSemaphoreExW(void* security, i32 initial, i32 max
     return CreateSemaphoreExA(security, initial, maximum, name ? narrow : nullptr, flags, access);
 }
 
-PEHOST_WINAPI inline u64 OpenSemaphoreA(u32, i32, const char* name) { return objects::open(sync::OBJ_SEMAPHORE, name); }
+PEHOST_WINAPI inline uptr OpenSemaphoreA(u32, i32, const char* name) { return objects::open(sync::OBJ_SEMAPHORE, name); }
 
-PEHOST_WINAPI inline u64 OpenSemaphoreW(u32 access, i32 inherit, const u16* name) {
+PEHOST_WINAPI inline uptr OpenSemaphoreW(u32 access, i32 inherit, const u16* name) {
     char narrow[sync::OBJECT_NAME];
     if (!name || !objects::name_of_wide(name, narrow)) {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -501,7 +501,7 @@ PEHOST_WINAPI inline u64 OpenSemaphoreW(u32 access, i32 inherit, const u16* name
     return OpenSemaphoreA(access, inherit, narrow);
 }
 
-PEHOST_WINAPI inline i32 ReleaseSemaphore(u64 handle, i32 release, i32* previous) {
+PEHOST_WINAPI inline i32 ReleaseSemaphore(uptr handle, i32 release, i32* previous) {
     sync::Host guard;
     sync::Object* o = objects::resolve(handle);
     if (!o || o->kind != sync::OBJ_SEMAPHORE) {
@@ -522,19 +522,19 @@ PEHOST_WINAPI inline i32 ReleaseSemaphore(u64 handle, i32 release, i32* previous
     return 1;
 }
 
-PEHOST_WINAPI inline u32 WaitForSingleObject(u64 handle, u32 milliseconds) { return objects::wait_many(1, &handle, false, milliseconds); }
+PEHOST_WINAPI inline u32 WaitForSingleObject(uptr handle, u32 milliseconds) { return objects::wait_many(1, &handle, false, milliseconds); }
 
-PEHOST_WINAPI inline u32 WaitForSingleObjectEx(u64 handle, u32 milliseconds, i32) { return objects::wait_many(1, &handle, false, milliseconds); }
+PEHOST_WINAPI inline u32 WaitForSingleObjectEx(uptr handle, u32 milliseconds, i32) { return objects::wait_many(1, &handle, false, milliseconds); }
 
-PEHOST_WINAPI inline u32 WaitForMultipleObjects(u32 count, const u64* handles, i32 all, u32 milliseconds) {
+PEHOST_WINAPI inline u32 WaitForMultipleObjects(u32 count, const uptr* handles, i32 all, u32 milliseconds) {
     return objects::wait_many(count, handles, all != 0, milliseconds);
 }
 
-PEHOST_WINAPI inline u32 WaitForMultipleObjectsEx(u32 count, const u64* handles, i32 all, u32 milliseconds, i32) {
+PEHOST_WINAPI inline u32 WaitForMultipleObjectsEx(u32 count, const uptr* handles, i32 all, u32 milliseconds, i32) {
     return objects::wait_many(count, handles, all != 0, milliseconds);
 }
 
-PEHOST_WINAPI inline i32 DuplicateHandle(u64 source_process, u64 source, u64 target_process, u64* target, u32, i32 inherit, u32 options);
+PEHOST_WINAPI inline i32 DuplicateHandle(uptr source_process, uptr source, uptr target_process, uptr* target, u32, i32 inherit, u32 options);
 
 }
 

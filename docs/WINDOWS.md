@@ -19,7 +19,7 @@ A pure header with no kernel dependencies, namespace `pe`. It never allocates. T
 
 ### What is accepted
 
-- PE32+ for x86-64 only. PE32 and i386 return `Pe32Unsupported`; a CLR directory returns `ManagedUnsupported`.
+- PE32+ for x86-64 and PE32 for i386 (see "32-bit programs"). A CLR directory returns `ManagedUnsupported`.
 - Section alignment a power of two from 4096 to 1 MiB and at least the file alignment; file alignment a power of two from 512 to 65536.
 - At most 96 sections and 16 MiB of image. The preferred base must be 64 KiB aligned and below the user limit.
 - Section addresses ascending and aligned; raw data aligned, inside the file, outside the headers and non-overlapping.
@@ -58,7 +58,6 @@ A differential run against `pefile` on lld output (default alignment, `/align:65
 - Nothing in the kernel includes `pe.hpp` yet. W1 is the parser and loader logic only; W2 is the first user.
 - The MinGW images are built by one gcc version; their bytes are embedded, so the tests do not depend on a toolchain, but regenerating them with another version will change the images and may change the counts the tests assert.
 - Exports, forwarders, delay imports, bound imports, resources, the load config directory and exception unwinding data are validated for position only. W5 reads exports when DLLs are loaded.
-- 32-bit PE files are refused, not emulated.
 - The samples are produced by one linker (lld). Binaries from MSVC, MinGW or packers have more variety; the sweeps cover malformed input, not every legitimate layout.
 
 ## W2: the PE host (`userland/pehost`)
@@ -411,6 +410,21 @@ Limits:
 - `IP_TTL` and joining a multicast group are refused. An address becomes a name only for this computer itself.
 - `%ls` and `%lc` read ASCII only.
 - `curl.exe` and BusyBox for Windows still miss about a hundred functions that have nothing to do with sockets (security descriptors, LDAP, volumes). Go programs for Windows are refused, because their images are larger than 16 MiB and need vectored exceptions and thread contexts.
+
+### 32-bit programs (done)
+
+A PE32 program for i386 runs in a host of its own, `pehost32`. It is the same source as `pehost`, compiled for 32 bits, so both know the same functions. The processor runs 32-bit code itself; nothing is emulated. Whoever starts a program (the kernel's launcher, Moons, Halo, a Windows program with `CreateProcess`) reads the file's header and picks the host. A program of one size can start one of the other and gets its exit code.
+
+What had to be written anew is what the two worlds do differently:
+
+- **Calls.** `stdcall`, `cdecl`, `fastcall` and `thiscall` instead of one convention. `gate32.asm` holds the ways in and out.
+- **Thread block.** `fs` points at it, with 32-bit fields.
+- **Exceptions.** The handlers form a chain on the stack that starts at `fs:[0]`, instead of tables in the file (`seh32.hpp`, `chain32.hpp`). C++ exceptions of Microsoft's compiler (`cxx32.hpp`) and of MinGW both work.
+- **Old functions** that only 32-bit C libraries have, such as `_ftol` and the `_CI` family (`old32.hpp`).
+
+The host sits at `0x7A000000`; programs and their memory lie below it. `docs/pe32-supported.txt` is the list of functions, made by the same rule as the 64-bit one, and `peinfo --supported32` reads it. `make test-pehost32` runs the 32-bit samples on Linux, and the boot self-test, the shell, sound and network lanes run them on Aphelion.
+
+Not there: windows and graphics, as for 64-bit programs, and 16-bit code.
 
 ## Next
 

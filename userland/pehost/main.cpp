@@ -8,6 +8,7 @@
 #include "desktop.hpp"
 #include "win32x.hpp"
 
+#ifndef __i386__
 asm(R"(
 .text
 .globl pehost_trap_entry
@@ -20,15 +21,22 @@ pehost_trap_entry:
     ud2
 .size pehost_trap_entry, .-pehost_trap_entry
 )");
+#endif
 
 extern "C" const u8 pehost_trap_entry[];
+#ifdef __i386__
+extern "C" const u8 pehost_thread_entry[];
+#endif
 extern "C" const u8 __text_end[];
 extern "C" const u8 __code_end[];
 extern "C" const u8 __frame_table[];
 
 namespace {
 
-constexpr u64 CODE_AT = userabi::HIGH_CODE_BASE;
+bool set_teb_hook(void* teb);
+
+constexpr bool NARROW = sizeof(void*) == 4;
+constexpr u64 CODE_AT = NARROW ? userabi::NARROW_CODE_BASE : userabi::HIGH_CODE_BASE;
 constexpr u32 TRAP_STACK = 4096;
 
 struct alignas(16) TrapArea {
@@ -45,9 +53,14 @@ bool arm_thread(const pehost::Teb* teb) {
     return sys::trap_thread(reinterpret_cast<u64>(&area.record), reinterpret_cast<u64>(area.stack + TRAP_STACK)) == 0;
 }
 
-const u8* frame_table(u64 pc) { return pc >= CODE_AT && pc < reinterpret_cast<u64>(__text_end) ? __frame_table : nullptr; }
+bool set_teb_hook(void* teb) {
+    const u64 at = reinterpret_cast<u64>(teb);
+    return (NARROW ? sys::set_fs_base(at) : sys::set_gs_base(at)) == 0 && arm_thread(static_cast<const pehost::Teb*>(teb));
+}
 
-constexpr u64 IMAGE_AT = 0x100100000000ull;
+const u8* frame_table(u64 pc) { return !NARROW && pc >= CODE_AT && pc < reinterpret_cast<u64>(__text_end) ? __frame_table : nullptr; }
+
+constexpr u64 IMAGE_AT = NARROW ? 0 : 0x100100000000ull;
 constexpr u64 MAX_FILE = 16ull << 20;
 constexpr u64 RW = 3;
 constexpr u64 RIGHT_READ = 1;
@@ -62,9 +75,17 @@ struct Platform {
         sys::handle_close(vmo);
         return at > 0 ? reinterpret_cast<u8*>(at) : nullptr;
     }
+    u8* reserve_at(u64 at, u64 bytes) {
+        const u64 pages = (bytes + PAGE - 1) / PAGE;
+        u64 vmo = 0;
+        if (sys::vmo_create(pages, &vmo) != 0) return nullptr;
+        const i64 got = sys::vm_map(vmo, at, 0, pages, RW);
+        sys::handle_close(vmo);
+        return got == static_cast<i64>(at) ? reinterpret_cast<u8*>(at) : nullptr;
+    }
     bool release(u8* at, u64 bytes) { return sys::vm_unmap(reinterpret_cast<u64>(at), (bytes + PAGE - 1) / PAGE) == 0; }
     bool protect(u8* at, u64 bytes, u32 prot) { return sys::vm_protect(reinterpret_cast<u64>(at), bytes / PAGE, prot) == 0; }
-    bool set_teb(pehost::Teb* teb) { return sys::set_gs_base(reinterpret_cast<u64>(teb)) == 0 && arm_thread(teb); }
+    bool set_teb(pehost::Teb* teb) { return set_teb_hook(teb); }
     u64 thread_id() { return static_cast<u64>(sys::gettid()); }
     void log(const char* text) {
         output::write(text, length_of(text));
@@ -445,6 +466,7 @@ i64 file_copy_hook(i64 slot, u64* out) {
 }
 
 u64 g_host = 0;
+u64 g_partner = 0;
 
 struct Bundle {
     u64 slot[startup::SLOT_COUNT] = {};
@@ -494,6 +516,14 @@ i64 open_place(const pehost::ChildStart& start, u64 base, u64* out) {
     return parent < 2 ? sys::handle_narrow(base, rights, out) : sys::file_open(base, start.program, parent - 1, rights, out);
 }
 
+bool other_size(u64 program) {
+    const bool narrow = pe::narrow_program([program](u64 at, u8* to, usize n) {
+        const i64 got = sys::file_read(program, at, to, n);
+        return got > 0 ? static_cast<usize>(got) : 0;
+    });
+    return narrow != NARROW;
+}
+
 i64 child_start_hook(const pehost::ChildStart& start, u64* process) {
     Bundle bundle;
     startup::Strings strings;
@@ -511,7 +541,15 @@ i64 child_start_hook(const pehost::ChildStart& start, u64* process) {
     i64 e = sys::file_open(base, start.program, length_of(start.program), RIGHT_READ | RIGHT_DELEGATE, &bundle.slot[startup::PROGRAM]);
     if (e == 0) e = open_place(start, base, &bundle.slot[startup::DIRECTORY]);
     if (e == 0 && g_work) e = handle_copy_hook(g_work, &bundle.slot[startup::WORK]);
-    if (e == 0) e = handle_copy_hook(g_host, &bundle.slot[startup::HOST]);
+    u64 host = g_host;
+    u64 partner = g_partner;
+    if (e == 0 && other_size(bundle.slot[startup::PROGRAM])) {
+        if (partner == 0) return pehost::FS_DENIED;
+        host = g_partner;
+        partner = g_host;
+    }
+    if (e == 0) e = handle_copy_hook(host, &bundle.slot[startup::HOST]);
+    if (e == 0 && partner) e = handle_copy_hook(partner, &bundle.slot[startup::PARTNER]);
     if (e == 0 && strings.terminals) {
         strings.columns = pehost::console::g_console.page->columns;
         strings.rows = pehost::console::g_console.page->rows;
@@ -541,7 +579,7 @@ i64 child_start_hook(const pehost::ChildStart& start, u64* process) {
     e = sys::channel_create(ends);
     if (e != 0) return e;
     e = bundle.send(ends[0], message, length);
-    if (e == 0) e = sys::process_create(g_host, ends[1], process);
+    if (e == 0) e = sys::process_create(host, ends[1], process);
     if (e != 0) sys::handle_close(ends[1]);
     sys::handle_close(ends[0]);
     return e;
@@ -587,9 +625,13 @@ i32 futex_wait_hook(volatile u32* word, u32 expected, u64 timeout_ms) {
 
 void futex_wake_hook(volatile u32* word) { sys::futex_wake(word, 0x7FFFFFFF); }
 
-bool spawn_hook(void (*entry)(u64), u64 argument, u8* stack_top) { return sys::thread_create(entry, reinterpret_cast<u64>(stack_top), argument) > 0; }
-
-bool set_teb_hook(void* teb) { return sys::set_gs_base(reinterpret_cast<u64>(teb)) == 0 && arm_thread(static_cast<const pehost::Teb*>(teb)); }
+bool spawn_hook(void (*entry)(u64), u64 argument, u8* stack_top) {
+#ifdef __i386__
+    *reinterpret_cast<void (**)(u64)>(stack_top) = entry;
+    entry = reinterpret_cast<void (*)(u64)>(pehost_thread_entry);
+#endif
+    return sys::thread_create(entry, reinterpret_cast<u64>(stack_top), argument) > 0;
+}
 
 bool place_hook(u64 at, u64 bytes, u32 prot) {
     u64 vmo = 0;
@@ -669,6 +711,7 @@ extern "C" __attribute__((used)) void pehost_trap(trapabi::Record* record, const
     if (!pehost::seh::prepare_fault(*record, floating, pehost::sync::teb_now(), &rsp, &why, &code)) pehost::detail::stop(why, code);
     record->rip = reinterpret_cast<u64>(pehost_fault_entry);
     record->rsp = rsp;
+    if (NARROW) record->code = userabi::SELECTOR_USER_CODE32;
     record->rflags = trapabi::FLAGS_FORCED;
     sys::trap_return(record);
 }
@@ -684,6 +727,7 @@ extern "C" i64 aphelion_main(u64 channel, u64) {
     g_stdin = g_start.handle[startup::STDIN];
     g_work = g_start.handle[startup::WORK];
     g_host = g_start.handle[startup::HOST];
+    g_partner = g_start.handle[startup::PARTNER];
     voice::g_line = g_start.handle[startup::SOUND];
     cometline::g_line = g_start.handle[startup::COMET];
     if (voice::g_line) g_runtime.sound = &song::DOOR;

@@ -127,7 +127,7 @@ inline bool on_alternate(const Thread& t, u64 rsp) { return !(t.alternate.flags 
 
 inline u64 choose_stack(const Thread& t, const Action& a) {
     if ((a.flags & SA_ONSTACK) && !(t.alternate.flags & SS_DISABLE) && !on_alternate(t, t.record.rsp)) return t.alternate.base + t.alternate.bytes;
-    return t.record.rsp - RED_ZONE;
+    return t.record.rsp - (mem::g.narrow ? 0 : RED_ZONE);
 }
 
 inline void fill_note(SigInfo* info, u32 signal, const SignalNote& note) {
@@ -151,7 +151,11 @@ inline void fill_note(SigInfo* info, u32 signal, const SignalNote& note) {
     info->sender.status = note.status;
 }
 
+inline u64 narrow_frame_bytes();
+inline bool build_narrow_frame(Thread& t, u32 signal, const SignalNote& note, const Action& a);
+
 inline bool build_frame(Thread& t, u32 signal, const SignalNote& note, const Action& a) {
+    if (mem::g.narrow) return build_narrow_frame(t, signal, note, a);
     u64 top = choose_stack(t, a);
     u64 need = frame_bytes();
     if (top < need) return false;
@@ -251,6 +255,12 @@ inline void deliver(Thread& t, bool syscall, u64 number) {
     }
 }
 
+inline void keep_alternate(Thread& t, AltStack stack) {
+    if (on_alternate(t, t.record.rsp) || !(stack.flags & SS_DISABLE || stack.bytes >= MINSIGSTKSZ)) return;
+    stack.flags &= SS_DISABLE;
+    t.alternate = stack;
+}
+
 inline bool come_back(Thread& t) {
     u64 at = t.record.rsp;
     Context c;
@@ -281,11 +291,7 @@ inline bool come_back(Thread& t) {
     r.rip = m.rip;
     r.rflags = (m.rflags & RFLAGS_KEPT) | trapabi::FLAGS_FORCED;
     t.mask = c.mask & ~task::UNBLOCKABLE;
-    AltStack stack = c.stack;
-    if (!on_alternate(t, r.rsp) && (stack.flags & SS_DISABLE || stack.bytes >= MINSIGSTKSZ)) {
-        stack.flags &= SS_DISABLE;
-        t.alternate = stack;
-    }
+    keep_alternate(t, c.stack);
     return true;
 }
 
@@ -466,3 +472,5 @@ inline i64 send_thread(Thread& t, i64 group, i64 tid, u64 signal) {
 }
 
 }
+
+#include "signals32.hpp"

@@ -159,7 +159,7 @@ inline void message(const u16* text) {
     console::write_primary(2, "\n", 1);
 }
 
-inline u32 write_formatted(u16* out, const u16* format, __builtin_ms_va_list args) {
+inline u32 write_formatted(u16* out, const u16* format, PEHOST_VA_LIST args) {
     constexpr u32 MOST = 1024;
     u32 n = 0;
     auto put = [&](u16 c) {
@@ -278,7 +278,7 @@ PEHOST_WINAPI inline void OutputDebugStringA(const char*) {}
 PEHOST_WINAPI inline void OutputDebugStringW(const u16*) {}
 PEHOST_WINAPI inline i32 IsThreadAFiber() { return 0; }
 
-PEHOST_WINAPI inline u64 OpenProcess(u32, i32, u32 id) {
+PEHOST_WINAPI inline uptr OpenProcess(u32, i32, u32 id) {
     if (id == GetCurrentProcessId()) return CURRENT_PROCESS;
     set_last_error(ERROR_INVALID_PARAMETER);
     return 0;
@@ -286,7 +286,7 @@ PEHOST_WINAPI inline u64 OpenProcess(u32, i32, u32 id) {
 
 PEHOST_WINAPI inline i32 GetDiskFreeSpaceA(const char*, u32*, u32*, u32*, u32*) { return desktop::no(ERROR_NOT_SUPPORTED); }
 
-PEHOST_WINAPI inline void* GlobalAlloc(u32 flags, u64 bytes) { return HeapAlloc(GetProcessHeap(), flags & 0x40 ? HEAP_ZERO_MEMORY : 0, bytes ? bytes : 1); }
+PEHOST_WINAPI inline void* GlobalAlloc(u32 flags, uptr bytes) { return HeapAlloc(GetProcessHeap(), flags & 0x40 ? HEAP_ZERO_MEMORY : 0, bytes ? bytes : 1); }
 
 PEHOST_WINAPI inline void* GlobalFree(void* p) {
     if (!p || HeapFree(GetProcessHeap(), 0, p)) return nullptr;
@@ -305,12 +305,12 @@ PEHOST_WINAPI inline i32 GlobalUnlock(void* p) {
     return 0;
 }
 
-PEHOST_WINAPI inline i32 HeapValidate(u64 heap, u32, const void* p) {
+PEHOST_WINAPI inline i32 HeapValidate(uptr heap, u32, const void* p) {
     if (heap != GetProcessHeap()) return desktop::no(ERROR_INVALID_HANDLE);
     return p ? g_world.heap.owns(p) : g_world.heap.check();
 }
 
-PEHOST_WINAPI inline i32 HeapQueryInformation(u64 heap, u32 what, void* out, u64 size, u64* needed) {
+PEHOST_WINAPI inline i32 HeapQueryInformation(uptr heap, u32 what, void* out, uptr size, uptr* needed) {
     if (heap && heap != GetProcessHeap()) return desktop::no(ERROR_INVALID_HANDLE);
     if (what != 0) return desktop::no(ERROR_INVALID_PARAMETER);
     if (needed) *needed = 4;
@@ -330,7 +330,7 @@ PEHOST_WINAPI inline i32 VerifyVersionInfoW(const u8* info, u32 types, u64 mask)
     return VerifyVersionInfoA(narrow, types, mask);
 }
 
-PEHOST_WINAPI inline i32 PeekNamedPipe(u64 handle, void* buffer, u32 size, u32* got, u32* ready, u32* left) {
+PEHOST_WINAPI inline i32 PeekNamedPipe(uptr handle, void* buffer, u32 size, u32* got, u32* ready, u32* left) {
     if (got) *got = 0;
     if (ready) *ready = 0;
     if (left) *left = 0;
@@ -359,7 +359,7 @@ PEHOST_WINAPI inline i32 PeekNamedPipe(u64 handle, void* buffer, u32 size, u32* 
     return 1;
 }
 
-PEHOST_WINAPI inline i32 OpenProcessToken(u64 process, u32, u64* token) {
+PEHOST_WINAPI inline i32 OpenProcessToken(uptr process, u32, uptr* token) {
     if (!token) return desktop::no(ERROR_INVALID_PARAMETER);
     if (process != CURRENT_PROCESS) return desktop::no(ERROR_INVALID_HANDLE);
     sync::Host guard;
@@ -367,7 +367,7 @@ PEHOST_WINAPI inline i32 OpenProcessToken(u64 process, u32, u64* token) {
     return *token ? 1 : desktop::no(ERROR_NOT_ENOUGH_MEMORY);
 }
 
-PEHOST_WINAPI inline i32 GetUserProfileDirectoryA(u64 token, char* out, u32* size) {
+PEHOST_WINAPI inline i32 GetUserProfileDirectoryA(uptr token, char* out, u32* size) {
     {
         sync::Host guard;
         const sync::Object* o = objects::resolve(token);
@@ -383,14 +383,14 @@ PEHOST_WINAPI inline i32 GetUserProfileDirectoryA(u64 token, char* out, u32* siz
     return 1;
 }
 
-PEHOST_WINAPI inline i32 RegOpenKeyExW(u64, const u16*, u32, u32, u64* key) {
+PEHOST_WINAPI inline i32 RegOpenKeyExW(uptr, const u16*, u32, u32, uptr* key) {
     if (!key) return static_cast<i32>(ERROR_INVALID_PARAMETER);
     *key = 0;
     return static_cast<i32>(desktop::ERROR_NO_SUCH_KEY);
 }
-PEHOST_WINAPI inline i32 RegQueryValueExW(u64, const u16*, u32*, u32*, u8*, u32*) { return static_cast<i32>(desktop::ERROR_BAD_KEY); }
-PEHOST_WINAPI inline i32 RegQueryValueExA(u64, const char*, u32*, u32*, u8*, u32*) { return static_cast<i32>(desktop::ERROR_BAD_KEY); }
-PEHOST_WINAPI inline i32 RegCloseKey(u64) { return static_cast<i32>(desktop::ERROR_BAD_KEY); }
+PEHOST_WINAPI inline i32 RegQueryValueExW(uptr, const u16*, u32*, u32*, u8*, u32*) { return static_cast<i32>(desktop::ERROR_BAD_KEY); }
+PEHOST_WINAPI inline i32 RegQueryValueExA(uptr, const char*, u32*, u32*, u8*, u32*) { return static_cast<i32>(desktop::ERROR_BAD_KEY); }
+PEHOST_WINAPI inline i32 RegCloseKey(uptr) { return static_cast<i32>(desktop::ERROR_BAD_KEY); }
 
 PEHOST_WINAPI inline i32 BCryptOpenAlgorithmProvider(void** out, const u16* name, const u16*, u32 flags) {
     using namespace desktop;
@@ -525,7 +525,7 @@ PEHOST_WINAPI inline void CoTaskMemFree(void* p) {
     if (p) g_world.heap.free(p);
 }
 
-PEHOST_WINAPI inline i32 SHGetKnownFolderPath(const u32* id, u32, u64, u16** out) {
+PEHOST_WINAPI inline i32 SHGetKnownFolderPath(const u32* id, u32, uptr, u16** out) {
     using namespace desktop;
     if (!id || !out) return RESULT_BAD_ARGUMENT;
     *out = nullptr;
@@ -542,39 +542,39 @@ PEHOST_WINAPI inline i32 SHGetKnownFolderPath(const u32* id, u32, u64, u16** out
     return RESULT_MISSING;
 }
 
-PEHOST_WINAPI inline u64 ShellExecuteA(u64, const char*, const char*, const char*, const char*, i32) {
+PEHOST_WINAPI inline uptr ShellExecuteA(uptr, const char*, const char*, const char*, const char*, i32) {
     constexpr u64 NO_PROGRAM_FOR_IT = 31;
     return NO_PROGRAM_FOR_IT;
 }
 
-PEHOST_WINAPI inline i32 SymInitialize(u64, const char*, i32) { return desktop::no(ERROR_NOT_SUPPORTED); }
-PEHOST_WINAPI inline i32 SymCleanup(u64) { return desktop::no(ERROR_INVALID_HANDLE); }
-PEHOST_WINAPI inline i32 SymFromAddr(u64, u64, u64*, void*) { return desktop::no(ERROR_INVALID_HANDLE); }
-PEHOST_WINAPI inline i32 SymGetLineFromAddr64(u64, u64, u32*, void*) { return desktop::no(ERROR_INVALID_HANDLE); }
+PEHOST_WINAPI inline i32 SymInitialize(uptr, const char*, i32) { return desktop::no(ERROR_NOT_SUPPORTED); }
+PEHOST_WINAPI inline i32 SymCleanup(uptr) { return desktop::no(ERROR_INVALID_HANDLE); }
+PEHOST_WINAPI inline i32 SymFromAddr(uptr, u64, u64*, void*) { return desktop::no(ERROR_INVALID_HANDLE); }
+PEHOST_WINAPI inline i32 SymGetLineFromAddr64(uptr, u64, u32*, void*) { return desktop::no(ERROR_INVALID_HANDLE); }
 
-PEHOST_WINAPI inline u64 GetDC(u64) { return 0; }
-PEHOST_WINAPI inline i32 ReleaseDC(u64, u64) { return 0; }
-PEHOST_WINAPI inline i32 GetDeviceCaps(u64, i32) { return 0; }
-PEHOST_WINAPI inline u32 GetFontUnicodeRanges(u64, void*) { return 0; }
-PEHOST_WINAPI inline u64 SelectObject(u64, u64) { return 0; }
+PEHOST_WINAPI inline uptr GetDC(uptr) { return 0; }
+PEHOST_WINAPI inline i32 ReleaseDC(uptr, uptr) { return 0; }
+PEHOST_WINAPI inline i32 GetDeviceCaps(uptr, i32) { return 0; }
+PEHOST_WINAPI inline u32 GetFontUnicodeRanges(uptr, void*) { return 0; }
+PEHOST_WINAPI inline uptr SelectObject(uptr, uptr) { return 0; }
 
-PEHOST_WINAPI inline u64 GetDesktopWindow() { return 0; }
-PEHOST_WINAPI inline u64 FindWindowW(const u16*, const u16*) {
+PEHOST_WINAPI inline uptr GetDesktopWindow() { return 0; }
+PEHOST_WINAPI inline uptr FindWindowW(const u16*, const u16*) {
     desktop::no(ERROR_FILE_NOT_FOUND);
     return 0;
 }
-PEHOST_WINAPI inline u32 GetWindowThreadProcessId(u64, u32*) {
+PEHOST_WINAPI inline u32 GetWindowThreadProcessId(uptr, u32*) {
     desktop::no(desktop::ERROR_NO_WINDOW);
     return 0;
 }
-PEHOST_WINAPI inline i64 SendMessageW(u64, u32, u64, i64) {
+PEHOST_WINAPI inline i64 SendMessageW(uptr, u32, uptr, i64) {
     desktop::no(desktop::ERROR_NO_WINDOW);
     return 0;
 }
-PEHOST_WINAPI inline u64 MonitorFromWindow(u64, u32) { return 0; }
-PEHOST_WINAPI inline i32 GetMonitorInfoA(u64, void*) { return desktop::no(1461); }
+PEHOST_WINAPI inline uptr MonitorFromWindow(uptr, u32) { return 0; }
+PEHOST_WINAPI inline i32 GetMonitorInfoA(uptr, void*) { return desktop::no(1461); }
 
-PEHOST_WINAPI inline i32 MessageBoxW(u64, const u16* text, const u16* title, u32 type) {
+PEHOST_WINAPI inline i32 MessageBoxW(uptr, const u16* text, const u16* title, u32 type) {
     desktop::message(title);
     desktop::message(text);
     if ((type & 15) == 0) return 1;
@@ -582,7 +582,7 @@ PEHOST_WINAPI inline i32 MessageBoxW(u64, const u16* text, const u16* title, u32
     return 0;
 }
 
-PEHOST_WINAPI inline i32 OpenClipboard(u64) {
+PEHOST_WINAPI inline i32 OpenClipboard(uptr) {
     sync::Guard guard(desktop::g_clipboard.lock);
     if (desktop::g_clipboard.open) return desktop::no(ERROR_ACCESS_DENIED);
     desktop::g_clipboard.open = true;
@@ -604,7 +604,7 @@ PEHOST_WINAPI inline i32 EmptyClipboard() {
     return 1;
 }
 
-PEHOST_WINAPI inline u64 SetClipboardData(u32 format, u64 memory) {
+PEHOST_WINAPI inline uptr SetClipboardData(u32 format, uptr memory) {
     desktop::Clipboard& c = desktop::g_clipboard;
     sync::Guard guard(c.lock);
     if (!c.open) return desktop::no(desktop::ERROR_CLIPBOARD_CLOSED);
@@ -618,7 +618,7 @@ PEHOST_WINAPI inline u64 SetClipboardData(u32 format, u64 memory) {
     return memory;
 }
 
-PEHOST_WINAPI inline u64 GetClipboardData(u32 format) {
+PEHOST_WINAPI inline uptr GetClipboardData(u32 format) {
     desktop::Clipboard& c = desktop::g_clipboard;
     sync::Guard guard(c.lock);
     if (!c.open) return desktop::no(desktop::ERROR_CLIPBOARD_CLOSED);
@@ -627,7 +627,7 @@ PEHOST_WINAPI inline u64 GetClipboardData(u32 format) {
     return desktop::no(ERROR_FILE_NOT_FOUND);
 }
 
-PEHOST_WINAPI inline u64 GetKeyboardLayout(u32) { return desktop::US_KEYBOARD; }
+PEHOST_WINAPI inline uptr GetKeyboardLayout(u32) { return desktop::US_KEYBOARD; }
 
 PEHOST_WINAPI inline i16 GetKeyState(i32 vk) {
     const u32 held = console::present() ? console::g_console.last_control : 0;
@@ -673,10 +673,10 @@ PEHOST_WINAPI inline i32 ToAscii(u32 vk, u32 scan, const u8* state, u16* out, u3
 }
 
 __attribute__((ms_abi)) inline i32 wsprintfW(u16* out, const u16* format, ...) {
-    __builtin_ms_va_list args;
-    __builtin_ms_va_start(args, format);
+    PEHOST_VA_LIST args;
+    PEHOST_VA_START(args, format);
     const u32 n = desktop::write_formatted(out, format, args);
-    __builtin_ms_va_end(args);
+    PEHOST_VA_END(args);
     return static_cast<i32>(n);
 }
 

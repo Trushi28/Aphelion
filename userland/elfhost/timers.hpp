@@ -24,6 +24,55 @@ struct OldSpan {
     i64 every_seconds, every_micros, first_seconds, first_micros;
 };
 
+}
+
+namespace lx::shape {
+
+template <>
+struct Of<timers::Request> {
+    static constexpr bool DIFFERS = true;
+    struct Small {
+        u32 value;
+        i32 signal, notify, tid, pad[12];
+    };
+    static_assert(sizeof(Small) == 64);
+    static void widen(const Small& s, timers::Request* t) { *t = { s.value, s.signal, s.notify, s.tid, {} }; }
+};
+
+template <>
+struct Of<timers::Span> {
+    static constexpr bool DIFFERS = true;
+    struct Small {
+        Of<Timespec>::Small every, first;
+    };
+    static void widen(const Small& s, timers::Span* t) {
+        Of<Timespec>::widen(s.every, &t->every);
+        Of<Timespec>::widen(s.first, &t->first);
+    }
+    static void shrink(const timers::Span& t, Small* s) {
+        Of<Timespec>::shrink(t.every, &s->every);
+        Of<Timespec>::shrink(t.first, &s->first);
+    }
+    static void settle(timers::Span* t) {
+        Of<Timespec>::settle(&t->every);
+        Of<Timespec>::settle(&t->first);
+    }
+};
+
+template <>
+struct Of<timers::OldSpan> {
+    static constexpr bool DIFFERS = true;
+    struct Small {
+        i32 every_seconds, every_micros, first_seconds, first_micros;
+    };
+    static void widen(const Small& s, timers::OldSpan* t) { *t = { s.every_seconds, s.every_micros, s.first_seconds, s.first_micros }; }
+    static void shrink(const timers::OldSpan& t, Small* s) { *s = { low(t.every_seconds), low(t.every_micros), low(t.first_seconds), low(t.first_micros) }; }
+};
+
+}
+
+namespace lx::timers {
+
 struct Timer {
     bool used;
     bool wall;
@@ -148,8 +197,8 @@ inline i64 set(Thread& self, u64 id, u64 how, u64 next_at, u64 old_at) {
     u64 every = 0, first = 0;
     Span wanted;
     if (!mem::get(next_at, &wanted)) return EFAULT;
-    i64 e = sysinfo::span_of(next_at + __builtin_offsetof(Span, every), &every);
-    if (!e) e = sysinfo::span_of(next_at + __builtin_offsetof(Span, first), &first);
+    i64 e = sysinfo::span_from(wanted.every, &every);
+    if (!e) e = sysinfo::span_from(wanted.first, &first);
     if (e) return e;
     Span before;
     {

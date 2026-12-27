@@ -823,6 +823,24 @@ static void vmregion_basic_tests() {
         expect(low.insert(under) == Status::Ok && low.check_free(0x403000, 1) == Status::Exists && low.covered(0x400000, 4) && low.consistent(), "vmregion: an open map takes a low region like any other");
         expect(low.find_gap(1, &at) == Status::Ok && at == WINDOW_BASE, "vmregion: an address the kernel chooses is never a low one");
     }
+    {
+        constexpr u64 GAPS = userabi::NARROW_WINDOW, LIMIT = userabi::NARROW_CODE_BASE;
+        Map<8> narrow;
+        int object = 0;
+        u64 at = 0;
+        narrow.open_narrow(GAPS, LIMIT);
+        expect(narrow.find_gap(4, &at) == Status::Ok && at == GAPS, "vmregion: a narrow map hands out low addresses");
+        expect(narrow.insert({ GAPS, 4, 0, PROT_READ, PROT_ALL, &object }) == Status::Ok && narrow.find_gap(1, &at) == Status::Ok && at == GAPS + 4 * PAGE, "vmregion: one behind the other");
+        expect(narrow.check_free(LIMIT - PAGE, 1) == Status::Ok && narrow.check_free(LIMIT - PAGE, 2) == Status::Invalid && narrow.check_free(LIMIT, 1) == Status::Invalid, "vmregion: nothing reaches the program's own code");
+        expect(narrow.check_free(WINDOW_BASE, 1) == Status::Invalid && narrow.check_free(0x400000, 16) == Status::Ok && narrow.check_free(LOW_BASE - PAGE, 1) == Status::Invalid, "vmregion: the usual window is closed and the low end open");
+        expect(narrow.insert({ LIMIT - MAX_OBJECT_PAGES * PAGE, MAX_OBJECT_PAGES, 0, PROT_READ, PROT_ALL, &object }) == Status::Ok && narrow.consistent(), "vmregion: a region may end exactly at the limit");
+        u64 cursor = GAPS + 4 * PAGE;
+        while (cursor + 12288 * PAGE <= LIMIT - MAX_OBJECT_PAGES * PAGE && narrow.count() < 3) {
+            expect(narrow.insert({ cursor, 12288, 0, PROT_READ, PROT_ALL, &object }) == Status::Ok, "vmregion: a large region goes in between");
+            cursor += 12288 * PAGE;
+        }
+        expect(narrow.find_gap(1, &at) == Status::Ok && at == cursor && narrow.find_gap(static_cast<u32>((LIMIT - GAPS) / PAGE) > MAX_MAPPED_PAGES ? MAX_MAPPED_PAGES : 1, &at) == Status::Ok, "vmregion: gaps are found up to the limit");
+    }
     expect(!range_ok(WINDOW_END, 1), "vmregion: at the window end is refused");
     expect(range_ok(WINDOW_END - PAGE, 1), "vmregion: the last window page is valid");
     expect(!range_ok(WINDOW_END - PAGE, 2), "vmregion: running past the window end is refused");
@@ -1136,7 +1154,7 @@ static bool apx_oracle(const u8* b, u64 n) {
     if ((b[6] | (b[7] << 8)) != 64) return false;
     for (int i = 44; i < 64; ++i) if (b[i]) return false;
     u64 flags = r32(8), coff = r32(12), cbytes = r32(16), entry = r32(20), dpages = r32(24), doff = r32(28), dbytes = r32(32), fbytes = r32(36), sum = r32(40);
-    if (flags > 1) return false;
+    if (flags > 2) return false;
     if (cbytes == 0 || cbytes > 512ull * 4096) return false;
     if (dpages > 512) return false;
     if (dbytes > dpages * 4096) return false;
@@ -1166,6 +1184,7 @@ static bool apx_oracle(const u8* b, u64 n) {
 
 static_assert(apx::code_base(0) == userabi::CODE_BASE && apx::code_base(apx::FLAG_HIGH) == userabi::HIGH_CODE_BASE);
 static_assert(userabi::HIGH_CODE_BASE >= vmregion::WINDOW_END && userabi::HIGH_DATA_BASE + apx::MAX_DATA_BYTES <= userabi::STACK_TOP - userabi::STACK_PAGES * apx::PAGE, "a high image lies between the window and the stack");
+static_assert(apx::code_base(apx::FLAG_NARROW) == userabi::NARROW_CODE_BASE && userabi::NARROW_DATA_BASE + apx::MAX_DATA_BYTES <= 0x80000000ull, "a narrow image lies below 2 GiB, so its addresses keep their value as signed words");
 static_assert(userabi::DATA_DISTANCE >= apx::MAX_CODE_BYTES, "the data of an image starts behind the largest code");
 
 static usize apx_build(u8* out, usize cap, u32 code_bytes, u32 entry, u32 dpages, u32 dbytes, u8 seed) {
@@ -1420,6 +1439,35 @@ struct FakeFrame {
     u64 r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax, vector, error_code, rip, cs, rflags, rsp, ss;
 };
 
+struct FakeSelectors {
+    usergs::Selectors now;
+    u64 fs_base = 1, gs_base = 1;
+    u32 loads = 0;
+    usergs::Selectors read() { return now; }
+    void load_ds(u16 v) { now.ds = v; ++loads; }
+    void load_es(u16 v) { now.es = v; ++loads; }
+    void load_fs(u16 v, u64 base) { now.fs = v; fs_base = base; ++loads; }
+    void load_gs(u16 v, u64 base) { now.gs = v; gs_base = base; ++loads; }
+};
+
+static void selector_tests() {
+    using usergs::Selectors;
+    const Selectors flat{ 0x1B, 0x1B, 0x1B, 0x1B }, none{}, mixed{ 0x1B, 0, 0, 0x23 };
+    Selectors slot = mixed;
+    FakeSelectors a{ flat };
+    usergs::switch_selectors(a, false, &slot, false, none, 7, 8);
+    expect(a.loads == 0 && slot == mixed, "selectors: nothing happens between two threads of the kernel");
+    usergs::switch_selectors(a, true, &slot, false, none, 7, 8);
+    expect(a.loads == 0 && slot == flat && a.now == flat, "selectors: a thread that leaves keeps a note, and the kernel does not care");
+    usergs::switch_selectors(a, false, &slot, true, flat, 7, 8);
+    expect(a.loads == 0 && a.fs_base == 1 && a.gs_base == 1, "selectors: equal ones are not loaded again");
+    slot = none;
+    usergs::switch_selectors(a, true, &slot, true, mixed, 7, 8);
+    expect(slot == flat && a.now == mixed && a.loads == 3 && a.fs_base == 7 && a.gs_base == 8, "selectors: FS and GS are loaded with the base that belongs to them");
+    usergs::switch_selectors(a, false, &slot, true, flat, 5, 6);
+    expect(a.now == flat && slot == flat && a.fs_base == 5 && a.gs_base == 6, "selectors: what counts is what the processor holds, not who ran before");
+}
+
 static void trap_abi_tests() {
     using namespace trapabi;
     static_assert(userabi::SYS_TRAP_HOST == 41 && userabi::SYS_TRAP_THREAD == 42 && userabi::SYS_TRAP_RETURN == 43 && userabi::SYS_FILE_SET_TIME == 44 && userabi::SYS_PROCESS_USAGE == 45 && userabi::SYS_CORD_CREATE == 46 && userabi::SYS_CORD_FINISH == 47 && userabi::SYS_FILE_LINK == 48 && userabi::SYS_FILE_IDENTITY == 49 && userabi::SYS_MOMENT == 50 && userabi::SYS_COUNT == 51 && fileabi::time_ok(0) && fileabi::time_ok(fileabi::MAX_TIME_MS) && !fileabi::time_ok(fileabi::MAX_TIME_MS + 1) && fileabi::time_ok(~0ull) && !fileabi::time_ok(~0ull - 1), "the trap calls are numbers 41 to 43");
@@ -1438,25 +1486,48 @@ static void trap_abi_tests() {
     expect(!tick_due(ticking, 0x400000, 100, 5000) && !tick_due(ticking, 0x5FFFFF, 100, 5000) && tick_due(ticking, 0x600000, 100, 5000) && tick_due(ticking, 0x3FFFFF, 100, 5000) && !tick_due(ticking, userabi::USER_LIMIT, 100, 5000),
            "trap abi: a tick never interrupts the host's own code");
     expect(area_ok(0x10000, 0x20000) && !area_ok(0x10008, 0x20000) && !area_ok(0x10000, 0x20008) && !area_ok(0, 0x20000) && !area_ok(0x10000, 0) &&
-               !area_ok(userabi::USER_LIMIT - 160, 0x20000) && area_ok(userabi::USER_LIMIT - 176, userabi::USER_LIMIT) && !area_ok(0x10000, userabi::USER_LIMIT + 16) && !area_ok(~0ull & ~15ull, 0x20000),
+               !area_ok(userabi::USER_LIMIT - 176, 0x20000) && area_ok(userabi::USER_LIMIT - 192, userabi::USER_LIMIT) && !area_ok(0x10000, userabi::USER_LIMIT + 16) && !area_ok(~0ull & ~15ull, 0x20000),
            "trap abi: the record and the stack must be aligned and in user space");
+    bool good_code = true;
     FakeFrame f;
     u64* words = reinterpret_cast<u64*>(&f);
     for (u32 i = 0; i < sizeof(f) / 8; ++i) words[i] = 0x1111 * (i + 1);
+    f.cs = userabi::SELECTOR_USER_CODE;
     const FakeFrame before = f;
     Record r = capture(f, KIND_FAULT, 0xABC);
     expect(r.kind == 1 && r.vector == before.vector && r.error == before.error_code && r.address == 0xABC, "trap abi: a fault record names its vector, error and address");
+    expect(r.code == before.cs && r.reserved == 0 && !narrow(r), "trap abi: a record tells which code segment was running");
+    FakeFrame low = before;
+    low.cs = userabi::SELECTOR_USER_CODE32;
+    low.rax = low.rsp = low.rip = 0xFFFFFFFF80001234ull;
+    low.r8 = ~0ull;
+    const Record thin = capture(low, KIND_FAULT, 0);
+    expect(narrow(thin) && thin.rax == 0x80001234 && thin.rsp == 0x80001234 && thin.rip == 0x80001234 && thin.r8 == ~0ull && resumable(thin), "trap abi: 32-bit code has 32 bits of each of its registers");
+    resume(low, thin);
+    expect(low.cs == userabi::SELECTOR_USER_CODE32 && low.rip == 0x80001234, "trap abi: 32-bit code goes on as 32-bit code");
+    static const u64 codes[] = { 0x08, 0x10, 0x18, 0x1B, 0x20, 0x28, 0x30, 0x33, 0x1002B, ~0ull };
+    for (u64 code : codes) {
+        Record other = thin;
+        other.code = code;
+        good_code = good_code && !resumable(other);
+    }
+    Record wide = thin, tall = thin, marked = thin, plain = thin;
+    wide.rip = userabi::LOW_LIMIT;
+    tall.rsp = userabi::LOW_LIMIT;
+    marked.reserved = 1;
+    plain.code = 0;
+    expect(good_code && !resumable(wide) && !resumable(tall) && !resumable(marked) && resumable(plain) && !narrow(plain), "trap abi: no other segment is ever loaded, and 32-bit code stays below 4 GiB");
     Record c = capture(f, KIND_SYSCALL, 0);
     expect(c.kind == 2 && c.vector == 0 && c.error == 0 && c.rax == before.rax, "trap abi: a system call record has no vector");
     enter(f, good, 0x10000, 0x20000);
-    expect(f.rdi == 0x10000 && f.rip == good.entry && f.rsp == 0x20000 - 8 && f.rflags == FLAGS_FORCED && f.rax == 0 && f.rcx == 0 && f.r11 == 0 && f.r15 == 0 && f.cs == before.cs && f.ss == before.ss,
-           "trap abi: the host starts with its record, its stack and nothing of the guest's, in the same ring");
+    expect(f.rdi == 0x10000 && f.rip == good.entry && f.rsp == 0x20000 - 8 && f.rflags == FLAGS_FORCED && f.rax == 0 && f.rcx == 0 && f.r11 == 0 && f.r15 == 0 && f.cs == userabi::SELECTOR_USER_CODE && f.ss == userabi::SELECTOR_USER_DATA,
+           "trap abi: the host starts with its record, its stack and nothing of the guest's, as 64-bit code in ring 3");
     resume(f, r);
     bool same = true;
     const u64* now = reinterpret_cast<const u64*>(&f);
     const u64* old = reinterpret_cast<const u64*>(&before);
     for (u32 i = 0; i < 15; ++i) same = same && now[i] == old[i];
-    expect(same && f.rip == before.rip && f.rsp == before.rsp && f.cs == before.cs && f.ss == before.ss && f.vector == VECTOR_FULL_RETURN, "trap abi: resuming a record puts every register back and never a selector");
+    expect(same && f.rip == before.rip && f.rsp == before.rsp && f.cs == userabi::SELECTOR_USER_CODE && f.ss == userabi::SELECTOR_USER_DATA && f.vector == VECTOR_FULL_RETURN, "trap abi: resuming a record puts every register back, and only a selector of ring 3");
     expect(clean_flags(~0ull) == (FLAGS_KEPT | FLAGS_FORCED) && clean_flags(0) == FLAGS_FORCED && (clean_flags(~0ull) & 0x3F100ull & ~0x200ull) == 0, "trap abi: a record cannot turn interrupts off, trace, or raise its I/O privilege");
     Record away = r;
     away.rip = userabi::USER_LIMIT;
@@ -2023,6 +2094,7 @@ int main() {
     file_abi_tests();
     clock_abi_tests();
     trap_abi_tests();
+    selector_tests();
     startup_tests();
     futex_abi_tests();
     slotpub_sequential_tests();

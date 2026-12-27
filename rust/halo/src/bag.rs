@@ -7,7 +7,7 @@ use aphelion::channel::Channel;
 use aphelion::comet::Comet;
 use aphelion::file::{File, Folder, Kind};
 use aphelion::pane::Panes;
-use aphelion::process::{Launch, Out, Process};
+use aphelion::process::{Launch, Out, Process, windows_hosts};
 use aphelion::sound::Speaker;
 use aphelion::{Error, Result};
 
@@ -147,7 +147,9 @@ impl Bag<'_> {
 
     /// Starts a program that somebody chose. It sees its own folder.
     pub fn start(&self, found: &Found, args: &[&str], out: Out, more: impl for<'b> FnOnce(Launch<'b>) -> Launch<'b>) -> Result<Process> {
-        let host = found.make.host().map(|h| self.apps.program(h)).transpose()?;
+        let windows = (found.make == Make::Windows).then(|| windows_hosts(&found.file));
+        let host = windows.map(|w| w[0]).or(found.make.host()).map(|h| self.apps.program(h)).transpose()?;
+        let partner = windows.and_then(|w| self.apps.program(w[1]).ok());
         let mut l = Launch::new(&found.file, &found.name).home(&found.folder).out(out);
         l = l.work(self.work.or(self.disk).unwrap_or(&found.folder));
         for a in args {
@@ -158,6 +160,9 @@ impl Bag<'_> {
         }
         if let Some(h) = &host {
             l = l.through(h);
+        }
+        if let Some(p) = &partner {
+            l = l.partner(p);
         }
         more(self.give(l)).start()
     }

@@ -146,11 +146,11 @@ template <class S>
 i32 scan(S& source, const char* f, VaList outer, bool measured) {
     In<S> in{ source };
     VaList args;
-    __builtin_ms_va_copy(args, outer);
+    PEHOST_VA_COPY(args, outer);
     i32 done = 0;
     bool started = false;
     auto finish = [&](bool ended) {
-        __builtin_ms_va_end(args);
+        PEHOST_VA_END(args);
         return ended && !started ? END : done;
     };
     while (*f) {
@@ -313,7 +313,7 @@ namespace pehost::ucrt {
 
 constexpr u64 SCAN_MEASURED = 1;
 
-PEHOST_WINAPI inline i32 __stdio_common_vsscanf(u64 options, const char* from, u64 bytes, const char* f, void*, fmt::VaList args) {
+PEHOST_CDECL inline i32 __stdio_common_vsscanf(u64 options, const char* from, uptr bytes, const char* f, void*, fmt::VaList args) {
     if (!from || !f) {
         msvcrt::errno_ref() = msvcrt::ERR_INVAL;
         return scan::END;
@@ -322,7 +322,7 @@ PEHOST_WINAPI inline i32 __stdio_common_vsscanf(u64 options, const char* from, u
     return scan::scan(source, f, args, options & SCAN_MEASURED);
 }
 
-PEHOST_WINAPI inline i32 __stdio_common_vfscanf(u64 options, msvcrt::File* from, const char* f, void*, fmt::VaList args) {
+PEHOST_CDECL inline i32 __stdio_common_vfscanf(u64 options, msvcrt::File* from, const char* f, void*, fmt::VaList args) {
     if (!from || !f) {
         msvcrt::errno_ref() = msvcrt::ERR_INVAL;
         return scan::END;
@@ -335,27 +335,27 @@ PEHOST_WINAPI inline i32 __stdio_common_vfscanf(u64 options, msvcrt::File* from,
 
 namespace pehost::msvcrt {
 
-PEHOST_WINAPI inline i32 sscanf(const char* from, const char* f, ...) {
+PEHOST_CDECL inline i32 sscanf(const char* from, const char* f, ...) {
     fmt::VaList args;
-    __builtin_ms_va_start(args, f);
-    const i32 n = ucrt::__stdio_common_vsscanf(0, from, ~0ull, f, nullptr, args);
-    __builtin_ms_va_end(args);
+    PEHOST_VA_START(args, f);
+    const i32 n = ucrt::__stdio_common_vsscanf(0, from, ~static_cast<uptr>(0), f, nullptr, args);
+    PEHOST_VA_END(args);
     return n;
 }
 
-PEHOST_WINAPI inline i32 fscanf(File* from, const char* f, ...) {
+PEHOST_CDECL inline i32 fscanf(File* from, const char* f, ...) {
     fmt::VaList args;
-    __builtin_ms_va_start(args, f);
+    PEHOST_VA_START(args, f);
     const i32 n = ucrt::__stdio_common_vfscanf(0, from, f, nullptr, args);
-    __builtin_ms_va_end(args);
+    PEHOST_VA_END(args);
     return n;
 }
 
-PEHOST_WINAPI inline i32 scanf(const char* f, ...) {
+PEHOST_CDECL inline i32 scanf(const char* f, ...) {
     fmt::VaList args;
-    __builtin_ms_va_start(args, f);
+    PEHOST_VA_START(args, f);
     const i32 n = ucrt::__stdio_common_vfscanf(0, &g_iob[0], f, nullptr, args);
-    __builtin_ms_va_end(args);
+    PEHOST_VA_END(args);
     return n;
 }
 

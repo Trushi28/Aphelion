@@ -376,15 +376,16 @@ inline i64 split(Thread& t, const CloneArgs& c) {
     }
     tty::hold(pid, tty::COPY_NS);
     trapabi::Record before = t.record;
-    const u64 fs_before = t.fs;
+    const u64 fs_before = t.fs, gs_before = t.gs;
     u64 process = 0, wire = 0;
     t.record.rax = 0;
     if (c.stack) t.record.rsp = c.stack + c.stack_bytes;
-    if (c.flags & CLONE_SETTLS) t.fs = c.tls;
+    if (c.flags & CLONE_SETTLS) task::local_base(t) = c.tls;
     g_child_tid = Remembered{ (c.flags & CLONE_CHILD_SETTID) ? c.child_tid : 0, (c.flags & CLONE_CHILD_CLEARTID) ? c.child_tid : 0, (c.flags & CLONE_CLEAR_SIGHAND) != 0 };
     const i64 e = start(t, task::g_process, Job::Copy, pid, task::g_process.pid, &process, &wire);
     t.record = before;
     t.fs = fs_before;
+    t.gs = gs_before;
     if (e) {
         (void)tty::settled(pid);
         return e;
@@ -557,8 +558,7 @@ inline i64 arrive(u64 channel, const Note& note, const u64* first, bool (*attach
         if (g_child_tid.clear_handlers)
             for (Action& a : p.action)
                 if (a.handler != SIG_IGN) a = Action{};
-        os::set_fs(t.fs);
-        if (t.gs) os::set_gs(t.gs);
+        task::wear_bases(t);
         (void)os::channel_send(channel, &ready, sizeof(ready), nullptr, 0);
     }
     wear_upper(t.start_upper);

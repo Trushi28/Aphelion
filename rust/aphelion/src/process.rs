@@ -24,6 +24,7 @@ pub enum Out {
 pub struct Launch<'a> {
     program: &'a File,
     host: Option<&'a File>,
+    partner: Option<&'a File>,
     args: Vec<&'a str>,
     environment: Vec<&'a str>,
     work: Option<&'a Folder>,
@@ -81,9 +82,23 @@ fn text_object(text: &[u8]) -> Result<Handle> {
     Ok(object)
 }
 
+/// The program that runs this Windows program, and the one for those of the other word size.
+pub fn windows_hosts(program: &File) -> [&'static str; 2] {
+    if is_narrow(|at, to| program.read_at(at, to).unwrap_or(0)) { ["pehost32", "pehost"] } else { ["pehost", "pehost32"] }
+}
+
+fn is_narrow(mut read: impl FnMut(u64, &mut [u8]) -> usize) -> bool {
+    let (mut head, mut mark) = ([0u8; 64], [0u8; 6]);
+    if read(0, &mut head) != head.len() || !head.starts_with(b"MZ") {
+        return false;
+    }
+    let at = u32::from_le_bytes([head[60], head[61], head[62], head[63]]);
+    read(at as u64, &mut mark) == mark.len() && mark == *b"PE\0\0\x4C\x01"
+}
+
 impl<'a> Launch<'a> {
     pub fn new(program: &'a File, name: &'a str) -> Launch<'a> {
-        Launch { program, host: None, args: Vec::from([name]), environment: Vec::new(), work: None, home: None, input: None, keys: None, out: Out::Log, errors: None, sound: None, comet: None, panes: None, alone: false, past: false }
+        Launch { program, host: None, partner: None, args: Vec::from([name]), environment: Vec::new(), work: None, home: None, input: None, keys: None, out: Out::Log, errors: None, sound: None, comet: None, panes: None, alone: false, past: false }
     }
 
     pub fn arg(mut self, text: &'a str) -> Self {
@@ -93,6 +108,12 @@ impl<'a> Launch<'a> {
 
     pub fn through(mut self, host: &'a File) -> Self {
         self.host = Some(host);
+        self
+    }
+
+    /// The host for programs of the other word size, for a program that starts others.
+    pub fn partner(mut self, host: &'a File) -> Self {
+        self.partner = Some(host);
         self
     }
 
@@ -172,6 +193,7 @@ impl<'a> Launch<'a> {
             slot[start::PROGRAM] = Some(self.program.0.narrow(Rights::READ | Rights::DELEGATE)?);
             slot[start::HOST] = Some(share(&host.0)?);
         }
+        slot[start::PARTNER] = self.partner.map(|h| share(&h.0)).transpose()?;
         slot[start::DIRECTORY] = self.home.map(|f| share_folder(f, false)).transpose()?;
         slot[start::WORK] = self.work.map(|f| share_folder(f, self.past)).transpose()?;
         slot[start::INPUT] = self.input.map(|s| s.0);
@@ -243,5 +265,35 @@ impl Process {
 
     pub fn share(&self) -> Result<Process> {
         self.0.narrow(Rights(self.0.rights()?.0)).map(Process)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_header_tells_the_word_size() {
+        let file = |mark: &[u8], at: u32| {
+            let mut f = alloc::vec![0u8; 64];
+            f[..2].copy_from_slice(b"MZ");
+            f[60..].copy_from_slice(&at.to_le_bytes());
+            f.resize(128, 0);
+            f.extend_from_slice(mark);
+            f
+        };
+        let narrow = |f: &[u8]| {
+            is_narrow(|at, to| {
+                let rest = f.get(at as usize..).unwrap_or(&[]);
+                let n = rest.len().min(to.len());
+                to[..n].copy_from_slice(&rest[..n]);
+                n
+            })
+        };
+        assert!(narrow(&file(b"PE\0\0\x4C\x01", 128)));
+        assert!(!narrow(&file(b"PE\0\0\x64\x86", 128)));
+        assert!(!narrow(&file(b"PE\0\0\x4C", 128)));
+        assert!(!narrow(&file(b"PE\0\0\x4C\x01", u32::MAX)));
+        assert!(!narrow(b"MZ") && !narrow(b""));
     }
 }

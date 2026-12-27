@@ -88,12 +88,14 @@ ISR_NOERR 49
 ISR_NOERR 255
 
 global isr_common
+global isr_entered
 isr_common:
     test qword [rsp + 24], 3
     jz .from_kernel
     swapgs
 .from_kernel:
     lfence
+isr_entered:
     push rax
     push rbx
     push rcx
@@ -132,9 +134,9 @@ isr_common:
 
     add rsp, 16
     test qword [rsp + 8], 3
-    jz .to_kernel
+    jz isr_to_kernel
     swapgs
-.to_kernel:
+isr_to_kernel:
     iretq
 
 global isr_paranoid

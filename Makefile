@@ -112,6 +112,9 @@ USER_TABLES_pehost := -fasynchronous-unwind-tables -Wl,--eh-frame-hdr
 USER_HIGH := -fpie -Wl,--defsym=APX_BASE=0x7F8000000000
 USER_PLACE_pehost := $(USER_HIGH)
 USER_PLACE_elfhost := $(USER_HIGH) -Wa,-I$(USER_DIR)
+USER_NARROW := -std=c++20 -O2 -m32 -march=pentium4 -mfpmath=sse -malign-double -mincoming-stack-boundary=2 -ffp-contract=off -Wall -Wextra -Wno-int-to-pointer-cast -ffreestanding \
+               -fno-exceptions -fno-rtti -fno-stack-protector -fno-pic -fno-pie -fno-threadsafe-statics -fno-asynchronous-unwind-tables -fno-unwind-tables -DFAR_HOST \
+               -I$(KDIR)/include -Iuserland/include
 USER_LD := userland/apx.ld
 USER_CRT := userland/crt/start.cpp
 APXPACK := $(BUILD)/tools/apxpack
@@ -139,14 +142,24 @@ $(USER_DIR)/machhost.elf: $(MACH_SOURCES)
 	@if readelf -SW $@ | grep -q init_array; then echo "machhost has start-up constructors, which nothing runs"; rm -f $@; exit 1; fi
 $(USER_DIR)/elfhost.elf: $(USER_DIR)/machhost.elf
 
+$(USER_DIR)/pehost32.elf: $(USER_CRT) $(wildcard userland/pehost/*) $(wildcard userland/include/*.hpp) $(wildcard $(KDIR)/include/cosmos/*.hpp) $(USER_LD)
+	@mkdir -p $(dir $@)
+	nasm -f elf32 userland/pehost/gate32.asm -o $(USER_DIR)/gate32.o
+	$(USER_CXX) $(USER_NARROW) -nostdlib -static -no-pie -Wl,-m,elf_i386 -Wl,-z,max-page-size=0x1000 -Wl,-z,norelro -Wl,--build-id=none -Wl,-z,noexecstack -Wl,--defsym=APX_BASE=0x7A000000 \
+		-T $(USER_LD) -o $@ $(USER_DIR)/gate32.o $(USER_CRT) userland/pehost/main.cpp
+	@sh tools/baseline.sh $@
+
 $(USER_DIR)/%.apx: $(USER_DIR)/%.elf $(APXPACK)
 	$(APXPACK) $< $@
 
 ELF_FLAGS := -std=c++20 -O2 $(PROCESSOR) -Wall -Wextra -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-asynchronous-unwind-tables -nostdlib -Wl,--build-id=none
-ELF_SAMPLES := $(USER_DIR)/linux.elf $(USER_DIR)/linuxpie.elf
+ELF_SAMPLES := $(USER_DIR)/linux.elf $(USER_DIR)/linuxpie.elf $(USER_DIR)/linux32.elf
 $(USER_DIR)/linux.elf: tools/elf-samples/linux.cpp
 	@mkdir -p $(dir $@)
 	$(USER_CXX) $(ELF_FLAGS) -static -no-pie -fno-pie -o $@ $<
+$(USER_DIR)/linux32.elf: tools/elf-samples/linux.cpp
+	@mkdir -p $(dir $@)
+	$(USER_CXX) $(ELF_FLAGS) -m32 -static -no-pie -fno-pie -o $@ $<
 $(USER_DIR)/linuxpie.elf: tools/elf-samples/linux.cpp
 	@mkdir -p $(dir $@)
 	$(USER_CXX) $(ELF_FLAGS) -static-pie -fpie -o $@ $<
@@ -198,13 +211,13 @@ test-rust:
 	cd rust && CARGO_TARGET_DIR=$(abspath $(BUILD)/rust-test) $(CARGO) test --offline --locked --lib -p halo
 	cd rust && CARGO_TARGET_DIR=$(abspath $(BUILD)/rust-test) $(CARGO) test --offline --locked --lib -p desk --features aphelion/hosted
 
-USER_APX := $(USER_PROGRAMS:%=$(USER_DIR)/%.apx) $(RUST_APX)
-$(BUILD)/$(KDIR)/src/userland/apps.o: $(USER_APX) $(ELF_SAMPLES) $(wildcard tools/pe-samples/bin/*.exe) $(wildcard tools/pe-samples/bin/*.dll) $(wildcard tools/macho-samples/bin/*)
+USER_APX := $(USER_PROGRAMS:%=$(USER_DIR)/%.apx) $(USER_DIR)/pehost32.apx $(RUST_APX)
+$(BUILD)/$(KDIR)/src/userland/apps.o: $(USER_APX) $(ELF_SAMPLES) $(wildcard tools/pe-samples/bin/*.exe) $(wildcard tools/pe-samples/bin/*.dll) $(wildcard tools/pe-samples/bin32/*) $(wildcard tools/macho-samples/bin/*)
 
 .PHONY: run-pehost-host run-pehost-lib build-peinfo userland
 userland: $(USER_APX)
 
-.PHONY: test-iso run-test usb-image run-usb run-uefi-usb test-acpi test-mm test-sched test-hda test-hid test-touch test-console test-ttyline test-input test-lens-types test-userland test-pe test-pehost test-apxpack test-elf test-elfhost test-macho test-machhost test-names test-lens test-nebula test-helm test-desk test-deskfar test-usb test-usbstor test-usbtree all iso run run-smp run-headless run-uefi run-uefi-smp run-uefi-headless run-ahci run-uefi-ahci run-nvme run-uefi-nvme run-nodisk test-stellar bench-stellar crash-fuzz stellarfs peinfo clean distclean
+.PHONY: test-iso run-test usb-image run-usb run-uefi-usb test-acpi test-mm test-sched test-hda test-hid test-touch test-console test-ttyline test-input test-lens-types test-userland test-pe test-pehost test-pehost32 test-apxpack test-elf test-elfhost test-macho test-machhost test-names test-lens test-nebula test-helm test-desk test-deskfar test-usb test-usbstor test-usbtree all iso run run-smp run-headless run-uefi run-uefi-smp run-uefi-headless run-ahci run-uefi-ahci run-nvme run-uefi-nvme run-nodisk test-stellar bench-stellar crash-fuzz stellarfs peinfo clean distclean
 
 all: $(KERNEL_ELF)
 
@@ -355,7 +368,7 @@ run-uefi-usb:
 run-nodisk: iso
 	qemu-system-x86_64 -M q35 -cpu max $(QEMU_ROOM) -cdrom $(ISO) -serial stdio $(QEMU_EXIT)
 
-TEST_UNITS := stellar mm sched console input hda hid touch usb usbstor usbtree ttyline lens-types lens nebula helm desk deskfar games acpi userland pe pehost apxpack elf elfhost macho machhost names
+TEST_UNITS := stellar mm sched console input hda hid touch usb usbstor usbtree ttyline lens-types lens nebula helm desk deskfar games acpi userland pe pehost pehost32 apxpack elf elfhost macho machhost names
 
 unit_inc_stellar  := -I$(KDIR)/include
 unit_src_stellar  := $(KDIR)/src/fs/stellar.cpp tools/stellar_host_test.cpp
@@ -392,6 +405,8 @@ unit_src_pe       := tools/pe_host_test.cpp
 unit_inc_pehost   := -I$(KDIR)/include -Itools
 PEHOST_TOWN        = tools/pehost_town.cpp $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/fs/lens_channel.cpp $(KDIR)/src/fs/lens_epoch.cpp
 unit_src_pehost    = tools/pehost_host_test.cpp tools/pehost_lib_test.cpp $(PEHOST_TOWN)
+unit_inc_pehost32 := -m32 -march=pentium4 -mfpmath=sse -malign-double -mincoming-stack-boundary=2 -D_FILE_OFFSET_BITS=64 -I$(KDIR)/include -Itools
+unit_src_pehost32 := tools/pehost32_run.cpp
 unit_inc_elfhost  := -I$(KDIR)/include -Itools
 unit_src_elfhost   = $(FS_CORE_SRC) $(LENS_SRC) $(KDIR)/src/fs/lens_stream.cpp $(KDIR)/src/fs/lens_channel.cpp $(KDIR)/src/fs/lens_epoch.cpp tools/elfhost_lib_test.cpp
 unit_inc_apxpack  := -I$(KDIR)/include -Itools
@@ -548,8 +563,24 @@ test-pehost:
 	$(BUILD)/peinfo --coverage --supported docs/pe-supported.txt $(BUILD)/pe-alone/dyn.exe > $(BUILD)/pe-alone.txt; test $$? -eq 1 && grep -q 'dllchain.dll!add3' $(BUILD)/pe-alone.txt && \
 	echo "coverage report: a program whose DLL is not beside it is reported as missing that DLL's imports" || { echo "the coverage report for a program without its DLL is wrong"; cat $(BUILD)/pe-alone.txt; exit 1; }
 
+PEHOST32_WANTED := argv:3 console:9 crt:7 dyn:7 except:12 files:4 fixed:9 gnucxx:5 memory:14 stdio:0 sysio:6 teb:0 threads:0 tlscb:0 ucrt:7
+
+.PHONY: build-pehost32
+build-pehost32:
+	@mkdir -p $(BUILD)/pe32
+	@printf '#include <vector>\nint main() {}\n' | g++ -m32 -x c++ - -o $(BUILD)/pe32/probe 2>/dev/null || { echo "the 32-bit C++ library is missing: install g++-multilib (Debian, Ubuntu) or lib32-gcc-libs from multilib (Arch)" >&2; exit 1; }
+	g++ -std=c++20 -O1 -g -w -fno-pic -no-pie -pthread $(unit_inc_pehost32) $(unit_src_pehost32) -o $(BUILD)/pe32/run
+
+test-pehost32:
+	$(MAKE) --no-print-directory -j2 --output-sync=target build-pehost32 build-peinfo
+	$(BUILD)/pe32/run --list-supported | LC_ALL=C sort > $(BUILD)/pe32/supported.txt
+	cmp $(BUILD)/pe32/supported.txt docs/pe32-supported.txt || { echo "docs/pe32-supported.txt is stale: run make pe-supported"; exit 1; }
+	$(BUILD)/peinfo --coverage --supported32 docs/pe32-supported.txt $(wildcard tools/pe-samples/bin32/*.exe)
+	@printf '%s\n' $(PEHOST32_WANTED) | BUILD=$(BUILD) xargs -P 4 -n 1 sh tools/pehost32-sample.sh
+
 .PHONY: pe-supported
-pe-supported:
+pe-supported: build-pehost32
+	$(BUILD)/pe32/run --list-supported | LC_ALL=C sort > docs/pe32-supported.txt
 	@mkdir -p $(BUILD)
 	g++ -std=c++20 -O1 -w $(unit_inc_pehost) tools/pehost_host_test.cpp $(PEHOST_TOWN) -o $(BUILD)/pehost_list
 	$(BUILD)/pehost_list --list-supported | LC_ALL=C sort > docs/pe-supported.txt
@@ -559,10 +590,10 @@ test-apxpack: $(USER_DIR)/hello.elf
 	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined $(unit_inc_apxpack) $(unit_src_apxpack) -o $(BUILD)/apxpack_host_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/apxpack_host_test $(USER_DIR)/hello.elf
 
-test-elf: $(USER_DIR)/hello.elf
+test-elf: $(USER_DIR)/hello.elf $(USER_DIR)/linux32.elf
 	@mkdir -p $(BUILD)
 	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined $(unit_inc_elf) $(unit_src_elf) -o $(BUILD)/elf_host_test
-	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/elf_host_test $(USER_DIR)/hello.elf
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/elf_host_test $(USER_DIR)/hello.elf -$(USER_DIR)/linux32.elf
 
 test-macho:
 	@mkdir -p $(BUILD)

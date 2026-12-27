@@ -165,6 +165,8 @@ Code at `0x400000` (read and execute), optional data at `0x800000` (read, write,
 
 An APX image whose header has flag 1 is a *high* image: its code is at `0x7F8000000000` and its data follows at the usual distance. The PE host and the ELF host are high images, because the programs they load are linked for the addresses a normal image uses. A process started from a high image may also map addresses from `0x10000` up to the window. Every other process is refused those addresses, so a null pointer with a small offset still faults, and nothing below `0x10000` can be mapped by anyone. An address the kernel chooses is always in the window.
 
+Flag 2 is a *narrow* image: a 32-bit program at `0x7A000000`. It may map addresses from `0x10000` up to there, and those the kernel chooses begin at `0x60000000`. Only the 32-bit Windows host is one. It makes native calls through a few 64-bit instructions of its own (`userland/pehost/gate32.asm`).
+
 ## Memory objects and mappings (H2)
 
 A memory object is a fixed number of zeroed physical pages (up to 16384, 64 MiB) allocated when it is created, with a reference count. It is a Lens stream, so it lives in the handle table, moves over channels and narrows like any other handle. Rights: Read allows mapping, Write allows writable mappings, Execute allows executable mappings, Delegate allows sending the handle. A handle without Read cannot be mapped. `handle_narrow` can hand out a read-only view of the same pages.
@@ -316,6 +318,8 @@ The flags: 1, the arguments are two strings, the program name and one unsplit co
 | 9 shared | a memory object that a family of programs shares, such as the state of one Windows console; the receiver may ignore it | never, one program gives it to the next |
 | 10 sound | the line to Chorus, on which a program asks for voices (Write and Delegate) | when the computer has sound |
 | 11 comet | the line to Comet, on which a program asks for conversations (Write and Delegate) | always, unless the program was started with `alone` |
+| 12 panes | the line to Cornea, on which a program asks for windows (Write and Delegate) | when there is a desktop |
+| 13 partner | the executor for programs of the other word size, so that a Windows program can start both kinds | for PE programs |
 
 `userland::launch_started` builds the channel, sends the message and starts the process; `userland::apps::run` takes a `Request` (name, arguments, environment, input, callbacks) and is what the shell calls. In ring 3, `userland/include/begin.hpp` receives and decodes the message. A bad message, too many arguments or too much text is refused before anything starts (`-9` for size, `-3` for a malformed list, `-7` for a handle without the delegate right) and leaves no handle or process behind.
 
@@ -418,11 +422,13 @@ A message that makes no sense, a memory object that is too small, or a program t
 
 A program that runs foreign code (a Windows, Linux or macOS executable) is the host of that code and lives in the same address space. `trap_host` gives the kernel its entry point and the range its own code occupies. From then on:
 
-- A fault in ring 3 no longer ends the process. The kernel writes a 176-byte record (`trapabi::Record`: kind, vector, error code, fault address, all registers, `rip`, `rflags`, `rsp`) to the address the thread registered and enters the host with that address in `rdi`, the registered stack, clean flags and every other register zero.
+- A fault in ring 3 no longer ends the process. The kernel writes a 192-byte record (`trapabi::Record`: kind, vector, error code, fault address, all registers, `rip`, `rflags`, `rsp`, the code segment) to the address the thread registered and enters the host with that address in `rdi`, the registered stack, clean flags and every other register zero.
 - A `syscall` whose instruction lies outside the host's range arrives the same way with kind 2 and never reaches the native table. This is what keeps other systems' call numbers out of the kernel.
 - `trap_return` loads all registers from a record, `rcx` and `r11` included, so it leaves through `iretq` and not `sysret`. The host may change the record first, which is how it answers a call, skips an instruction, or continues in an exception dispatcher on the guest's own stack.
 
 A thread is inside its trap from the entry until `trap_return`. A second fault or a foreign `syscall` in that time ends the process, as does a trap on a thread without an area or with an area that cannot be written; the statuses are the usual ones, and -262 for the system call. Flags from a record are limited to the arithmetic and direction flags. `int3` arrives as vector 13 with error code `0x1A`, because its gate is not open to ring 3. The host saves the vector registers itself if it uses them.
+
+**32-bit code.** The code segment in a record is `0x23` for 64-bit and `0x2B` for 32-bit code, and nothing else is accepted. With `0x2B`, `rip` and `rsp` must be below 4 GiB, and registers arrive cut to 32 bits. This is how the 64-bit ELF host runs i386 programs. The kernel offers no `int 0x80` gate, so that instruction arrives as vector 13 with error code `0x402`. A `syscall` instruction in 32-bit code arrives as an invalid instruction on every processor; AMD would enter the kernel, so there is an entry that turns it into that fault. Each thread keeps its own `ds`, `es`, `fs` and `gs`, selectors and bases.
 
 This is not a security boundary: guest and host share memory and handles. What a program may do is decided by the handles the process holds, as always.
 

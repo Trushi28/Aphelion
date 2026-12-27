@@ -24,7 +24,8 @@ constexpr u32 SHARED = 9;
 constexpr u32 SOUND = 10;
 constexpr u32 COMET = 11;
 constexpr u32 PANES = 12;
-constexpr u32 SLOT_COUNT = 13;
+constexpr u32 PARTNER = 13;
+constexpr u32 SLOT_COUNT = 14;
 constexpr u32 SLOT_MASK = (1u << SLOT_COUNT) - 1u;
 
 constexpr u16 FLAG_COMMAND_LINE = 1;

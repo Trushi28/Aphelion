@@ -29,6 +29,24 @@ struct FsMsr {
     void write(u64 v) { cpu::wrmsr(usergs::MSR_FS_BASE, v); }
 };
 
+struct SelectorRegs {
+    usergs::Selectors read() {
+        u32 ds, es, fs, gs;
+        asm volatile("mov %%ds, %0; mov %%es, %1; mov %%fs, %2; mov %%gs, %3" : "=r"(ds), "=r"(es), "=r"(fs), "=r"(gs));
+        return { static_cast<u16>(ds), static_cast<u16>(es), static_cast<u16>(fs), static_cast<u16>(gs) };
+    }
+    void load_ds(u16 v) { asm volatile("mov %0, %%ds" : : "r"(static_cast<u32>(v))); }
+    void load_es(u16 v) { asm volatile("mov %0, %%es" : : "r"(static_cast<u32>(v))); }
+    void load_fs(u16 v, u64 base) {
+        asm volatile("mov %0, %%fs" : : "r"(static_cast<u32>(v)));
+        cpu::wrmsr(usergs::MSR_FS_BASE, base);
+    }
+    void load_gs(u16 v, u64 base) {
+        asm volatile("swapgs; mov %0, %%gs; mfence; swapgs" : : "r"(static_cast<u32>(v)) : "memory");
+        cpu::wrmsr(usergs::MSR_KERNEL_GS_BASE, base);
+    }
+};
+
 }
 
 constexpr int MAX_SATELLITES = MAX_TASKS;
@@ -391,6 +409,7 @@ static bool build_satellite(Satellite* s, const char* name, EntryFn entry, void*
     s->space = space;
     s->user_gs = 0;
     s->user_fs = 0;
+    s->user_selectors = usergs::Selectors{};
     s->state = State::Ready;
     s->wake_at = 0;
     s->switches = 0;
@@ -482,6 +501,8 @@ static void arrive(Satellite* old, Satellite* next) {
     usergs::switch_to(gs, old->space != nullptr, &old->user_gs, next->space != nullptr, next->user_gs);
     FsMsr fs;
     usergs::switch_to(fs, old->space != nullptr, &old->user_fs, next->space != nullptr, next->user_fs);
+    SelectorRegs selectors;
+    usergs::switch_selectors(selectors, old->space != nullptr, &old->user_selectors, next->space != nullptr, next->user_selectors, next->user_fs, next->user_gs);
     if (next->space != old->space) constellation::activate(next->space);
     ++old->switches;
     old->state = old->state == State::Running ? State::Ready : old->state;

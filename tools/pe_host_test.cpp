@@ -1,4 +1,5 @@
 #include <cosmos/pe.hpp>
+#include "../userland/include/wide32.hpp"
 #include "pe_samples.hpp"
 #include "pe_samples_mingw.hpp"
 #include <stdio.h>
@@ -1827,6 +1828,8 @@ static void mingw_tests() {
     expect(prefixes == 0, "gnu ld: no truncated prefix of the C program parses");
 }
 
+#include "pe32_test.hpp"
+
 int main() {
     valid_tests();
     relocation_tests();
@@ -1842,6 +1845,7 @@ int main() {
     mingw_tests();
     resource_tests();
     sweep_tests();
+    narrow::tests();
     printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

@@ -172,10 +172,11 @@ if scenario == "nodisk":
     run(serial, "orbit | where switches > 0 | pick name state | first 1", ".*name +state", "pick keeping only the named columns")
     run(serial, "suns", ".*sun +apic +state +queued +running", "the sun rows")
     run(serial, "memory", ".*universe.*heap.*ram realm", "the memory rows")
-    run(serial, "list ram:/apps | pick name", ".*argv.exe.*console.exe.*crt.exe.*dllchain.dll.*dlldata.dll.*dllfail.dll.*dlllate.dll.*dllmath.dll.*dllplug.dll.*dyn.exe.*echo.*elfhost.*except.exe.*files.exe.*gnucxx.exe.*hello.*k32.exe.*libbase.dylib.*libextra.dylib.*linux.elf.*linuxpie.elf.*macos.*memory.exe.*pehost.*plugin.dylib.*procs.exe.*stdio.exe.*sysio.exe.*teb.exe.*thrdll.dll.*threads.exe.*tlscb.exe.*typing.exe.*ucrt.exe", "the bundled programs installed in ram:/apps")
+    run(serial, "list ram:/apps | pick name", ".*argv.exe.*argv32.exe.*console.exe.*crt.exe.*dllchain.dll.*dlldata.dll.*dllfail.dll.*dlllate.dll.*dllmath.dll.*dllplug.dll.*dyn.exe.*echo.*elfhost.*except.exe.*files.exe.*gnucxx.exe.*hello.*k32.exe.*libbase.dylib.*libextra.dylib.*linux.elf.*linux32.elf.*linuxpie.elf.*macos.*memory.exe.*pehost.*pehost32.*plugin.dylib.*procs.exe.*procs32.exe.*stdio.exe.*sysio.exe.*teb.exe.*thrdll.dll.*threads.exe.*tlscb.exe.*typing.exe.*typing32.exe.*ucrt.exe", "the bundled programs installed in ram:/apps")
     run(serial, "run hello", ".*exit status 42", "a native program run from the shell", wait=40)
     run(serial, "run linux.elf", ".*every check passed.*exit status 11", "a Linux program using files, memory, signals, threads and a child, run from the shell", wait=40)
     run(serial, "run linuxpie.elf", ".*every check passed.*exit status 11", "the same program built to load at any address", wait=40)
+    run(serial, "run linux32.elf", ".*every check passed.*exit status 11", "the same program built for 32-bit processors", wait=40)
     run(serial, "run macos", ".*macOS suite: [0-9]+ checks, 0 failed.*exit status 0", "a macOS program using files, memory, signals, threads, libraries and children, run from the shell", wait=60)
     run(serial, "run stdio.exe", ".*Hello World.*exit status 0", "a Windows program using printf, run through the PE host from the shell", wait=40)
     run(serial, "run crt.exe", ".*exit status 7", "a Windows program's exit code coming back to the shell", wait=40)
@@ -194,6 +195,8 @@ if scenario == "nodisk":
     run(serial, "run echo a \"b c\" d", ".*a b c d.*exit status 0", "a native program given arguments from the shell", wait=40)
     run(serial, "echo spoken plainly", ".*spoken plainly", "a program name typed on its own running it", wait=40)
     run(serial, "say | argv one \"two three\"", ".*argc=3.*argv\\[0\\]=<argv.exe>.*argv\\[2\\]=<two three>.*SHELL=<helm>.*stdin 1 bytes", "a Windows program found without its suffix, given arguments and the shell's environment", wait=60)
+    run(serial, "say abc | argv32 one \"two three\"", ".*argc=3.*argv\\[0\\]=<argv32.exe>.*argv\\[2\\]=<two three>.*SHELL=<helm>.*stdin 4 bytes.*abc", "a 32-bit Windows program given the same", wait=60)
+    run(serial, "run procs.exe start procs32.exe start procs.exe exit 7", ".*32 bits saw procs.exe end with 7.*64 bits saw procs32.exe end with 8.*exit status 9", "a 64-bit Windows program starting a 32-bit one, which starts a 64-bit one", wait=60)
     mark = len(transcript)
     send(serial, "run argv\r")
     got = expect(serial, "SHELL=<helm>", "a Windows program waiting for typed input", wait=60, after=mark)
@@ -217,16 +220,17 @@ if scenario == "nodisk":
     run(serial, "console", ".*console: kind=stream rights=rw[-a-z]* readable=(yes|no) writable=yes", "the console lens the shell holds")
     run(serial, "read sys:/log | first 1", ".*log\\.[0-9]+: ", "the kernel log as a keyed probe")
 
-    mark = len(transcript)
-    send(serial, "run typing.exe\r")
-    asked = mark
-    for what, keys in (("letter", "a"), ("arrow", "\x1b[A"), ("event", "\x1b[C"), ("control", "\x02"), ("hidden", "secret\r"), ("shown", "cafx\x7fé₹\r"), ("break", "\x03")):
-        asked = expect(serial, what + "\\?\r\n", "a Windows program asking for its keys: " + what, wait=60, after=asked)
-        send(serial, keys)
-    got = expect(serial, "typing done failures=0.*exit status 5", "a Windows program reading single keys, arrows, hidden and corrected lines and Ctrl+C, and placing coloured text", wait=30, after=asked)
-    if b"secret" in shown(mark)[0]:
-        fail("a line typed with echo off was shown")
-    expect(serial, PROMPT, "the prompt after the typing program", wait=10, after=got)
+    for typing in ("typing.exe", "typing32.exe"):
+        mark = len(transcript)
+        send(serial, "run " + typing + "\r")
+        asked = mark
+        for what, keys in (("letter", "a"), ("arrow", "\x1b[A"), ("event", "\x1b[C"), ("control", "\x02"), ("hidden", "secret\r"), ("shown", "cafx\x7fé₹\r"), ("break", "\x03")):
+            asked = expect(serial, what + "\\?\r\n", "a Windows program asking for its keys: " + what, wait=60, after=asked)
+            send(serial, keys)
+        got = expect(serial, "typing done failures=0.*exit status 5", "a Windows program reading single keys, arrows, hidden and corrected lines and Ctrl+C, and placing coloured text", wait=30, after=asked)
+        if b"secret" in shown(mark)[0]:
+            fail("a line typed with echo off was shown")
+        expect(serial, PROMPT, "the prompt after " + typing, wait=10, after=got)
     for game, begun in (("snake", "That was it"), ("pacman", "10  Best 10")):
         mark = len(transcript)
         send(serial, "run " + game + ".exe\r")

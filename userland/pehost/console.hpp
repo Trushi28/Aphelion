@@ -855,7 +855,7 @@ inline i32 read_file(void* buffer, u32 length, u32* read) {
 
 namespace pehost::win32 {
 
-PEHOST_WINAPI inline i32 GetConsoleMode(u64 handle, u32* mode) {
+PEHOST_WINAPI inline i32 GetConsoleMode(uptr handle, u32* mode) {
     if (console::OnScreen screen(handle); screen) {
         if (!mode) return console::bad_parameter();
         *mode = screen.read().mode;
@@ -868,7 +868,7 @@ PEHOST_WINAPI inline i32 GetConsoleMode(u64 handle, u32* mode) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 SetConsoleMode(u64 handle, u32 mode) {
+PEHOST_WINAPI inline i32 SetConsoleMode(uptr handle, u32 mode) {
     if (console::OnScreen screen(handle); screen) {
         if (mode & ~console::SCREEN_MODES) return console::bad_parameter();
         screen->mode = mode;
@@ -884,7 +884,7 @@ PEHOST_WINAPI inline i32 SetConsoleMode(u64 handle, u32 mode) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 ReadConsoleW(u64 handle, void* buffer, u32 count, u32* read, void*) {
+PEHOST_WINAPI inline i32 ReadConsoleW(uptr handle, void* buffer, u32 count, u32* read, void*) {
     if (read) *read = 0;
     if (!console::is_input(handle)) return console::not_console();
     if (!read || (!buffer && count)) return console::bad_parameter();
@@ -892,7 +892,7 @@ PEHOST_WINAPI inline i32 ReadConsoleW(u64 handle, void* buffer, u32 count, u32* 
     return console::finish_read(console::read_units(static_cast<u16*>(buffer), count, read));
 }
 
-PEHOST_WINAPI inline i32 ReadConsoleA(u64 handle, void* buffer, u32 count, u32* read, void*) {
+PEHOST_WINAPI inline i32 ReadConsoleA(uptr handle, void* buffer, u32 count, u32* read, void*) {
     if (read) *read = 0;
     if (!console::is_input(handle)) return console::not_console();
     if (!read || (!buffer && count)) return console::bad_parameter();
@@ -921,25 +921,25 @@ inline i32 console_records(u64 handle, void* records, u32 count, u32* read, bool
     return 1;
 }
 
-PEHOST_WINAPI inline i32 ReadConsoleInputW(u64 handle, void* records, u32 count, u32* read) { return console_records(handle, records, count, read, true, true); }
-PEHOST_WINAPI inline i32 ReadConsoleInputA(u64 handle, void* records, u32 count, u32* read) { return console_records(handle, records, count, read, false, true); }
-PEHOST_WINAPI inline i32 PeekConsoleInputW(u64 handle, void* records, u32 count, u32* read) { return console_records(handle, records, count, read, true, false); }
-PEHOST_WINAPI inline i32 PeekConsoleInputA(u64 handle, void* records, u32 count, u32* read) { return console_records(handle, records, count, read, false, false); }
+PEHOST_WINAPI inline i32 ReadConsoleInputW(uptr handle, void* records, u32 count, u32* read) { return console_records(handle, records, count, read, true, true); }
+PEHOST_WINAPI inline i32 ReadConsoleInputA(uptr handle, void* records, u32 count, u32* read) { return console_records(handle, records, count, read, false, true); }
+PEHOST_WINAPI inline i32 PeekConsoleInputW(uptr handle, void* records, u32 count, u32* read) { return console_records(handle, records, count, read, true, false); }
+PEHOST_WINAPI inline i32 PeekConsoleInputA(uptr handle, void* records, u32 count, u32* read) { return console_records(handle, records, count, read, false, false); }
 
-PEHOST_WINAPI inline i32 GetNumberOfConsoleInputEvents(u64 handle, u32* count) {
+PEHOST_WINAPI inline i32 GetNumberOfConsoleInputEvents(uptr handle, u32* count) {
     if (!console::is_input(handle)) return console::not_console();
     if (!count) return console::bad_parameter();
     *count = console::records(nullptr, ~0u, false);
     return 1;
 }
 
-PEHOST_WINAPI inline i32 FlushConsoleInputBuffer(u64 handle) {
+PEHOST_WINAPI inline i32 FlushConsoleInputBuffer(uptr handle) {
     if (!console::is_input(handle)) return console::not_console();
     console::forget_keys();
     return 1;
 }
 
-PEHOST_WINAPI inline i32 GetConsoleScreenBufferInfo(u64 handle, void* info) {
+PEHOST_WINAPI inline i32 GetConsoleScreenBufferInfo(uptr handle, void* info) {
     if (console::OnScreen screen(handle); screen) {
         if (!info) return console::bad_parameter();
         const console::Screen& s = screen.read();
@@ -961,7 +961,7 @@ PEHOST_WINAPI inline i32 GetConsoleScreenBufferInfo(u64 handle, void* info) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 SetConsoleCursorPosition(u64 handle, console::Coord at) {
+PEHOST_WINAPI inline i32 SetConsoleCursorPosition(uptr handle, console::Coord at) {
     if (console::OnScreen screen(handle); screen) {
         if (!console::inside(at)) return console::bad_parameter();
         screen->place(at);
@@ -974,7 +974,7 @@ PEHOST_WINAPI inline i32 SetConsoleCursorPosition(u64 handle, console::Coord at)
     return 1;
 }
 
-PEHOST_WINAPI inline i32 SetConsoleTextAttribute(u64 handle, u16 attributes) {
+PEHOST_WINAPI inline i32 SetConsoleTextAttribute(uptr handle, u16 attributes) {
     if (console::OnScreen screen(handle); screen) {
         screen->use(attributes);
         return 1;
@@ -986,7 +986,7 @@ PEHOST_WINAPI inline i32 SetConsoleTextAttribute(u64 handle, u16 attributes) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 GetConsoleCursorInfo(u64 handle, void* info) {
+PEHOST_WINAPI inline i32 GetConsoleCursorInfo(uptr handle, void* info) {
     if (console::OnScreen screen(handle); screen) {
         if (!info) return console::bad_parameter();
         *static_cast<console::CursorInfo*>(info) = screen.read().look;
@@ -998,7 +998,7 @@ PEHOST_WINAPI inline i32 GetConsoleCursorInfo(u64 handle, void* info) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 SetConsoleCursorInfo(u64 handle, const void* info) {
+PEHOST_WINAPI inline i32 SetConsoleCursorInfo(uptr handle, const void* info) {
     const console::CursorInfo* wanted = static_cast<const console::CursorInfo*>(info);
     const bool sound = wanted && wanted->size >= 1 && wanted->size <= 100;
     if (console::OnScreen screen(handle); screen) {
@@ -1042,10 +1042,10 @@ inline i32 fill_characters(u64 handle, u32 cp, u32 count, console::Coord at, u32
     return 1;
 }
 
-PEHOST_WINAPI inline i32 FillConsoleOutputCharacterW(u64 handle, u16 unit, u32 count, console::Coord at, u32* written) { return fill_characters(handle, unit, count, at, written); }
-PEHOST_WINAPI inline i32 FillConsoleOutputCharacterA(u64 handle, char c, u32 count, console::Coord at, u32* written) { return fill_characters(handle, static_cast<u8>(c), count, at, written); }
+PEHOST_WINAPI inline i32 FillConsoleOutputCharacterW(uptr handle, u16 unit, u32 count, console::Coord at, u32* written) { return fill_characters(handle, unit, count, at, written); }
+PEHOST_WINAPI inline i32 FillConsoleOutputCharacterA(uptr handle, char c, u32 count, console::Coord at, u32* written) { return fill_characters(handle, static_cast<u8>(c), count, at, written); }
 
-PEHOST_WINAPI inline u64 CreateConsoleScreenBuffer(u32, u32, const void* security, u32 flags, const void* data) {
+PEHOST_WINAPI inline uptr CreateConsoleScreenBuffer(u32, u32, const void* security, u32 flags, const void* data) {
     using namespace console;
     if (!present()) {
         set_last_error(ERROR_INVALID_HANDLE);
@@ -1076,7 +1076,7 @@ PEHOST_WINAPI inline u64 CreateConsoleScreenBuffer(u32, u32, const void* securit
     return INVALID_HANDLE;
 }
 
-PEHOST_WINAPI inline i32 SetConsoleActiveScreenBuffer(u64 handle) {
+PEHOST_WINAPI inline i32 SetConsoleActiveScreenBuffer(uptr handle) {
     if (console::OnScreen screen(handle); screen) {
         console::show(screen.index());
         return 1;
@@ -1087,7 +1087,7 @@ PEHOST_WINAPI inline i32 SetConsoleActiveScreenBuffer(u64 handle) {
     return 1;
 }
 
-PEHOST_WINAPI inline i32 WriteConsoleOutputW(u64 handle, const void* cells, console::Coord size, console::Coord from, console::Area* region) {
+PEHOST_WINAPI inline i32 WriteConsoleOutputW(uptr handle, const void* cells, console::Coord size, console::Coord from, console::Area* region) {
     using namespace console;
     if (screen_at(handle) < 0 && !is_output(handle)) return not_console();
     if (!cells || !region) return bad_parameter();
@@ -1115,13 +1115,13 @@ PEHOST_WINAPI inline i32 WriteConsoleOutputW(u64 handle, const void* cells, cons
     return 1;
 }
 
-PEHOST_WINAPI inline i32 SetConsoleScreenBufferSize(u64 handle, console::Coord size) {
+PEHOST_WINAPI inline i32 SetConsoleScreenBufferSize(uptr handle, console::Coord size) {
     if (console::screen_at(handle) < 0 && !console::is_output(handle)) return console::not_console();
     const console::Shared& c = *console::g_console.page;
     return size.x == c.columns && size.y == c.rows ? 1 : console::bad_parameter();
 }
 
-PEHOST_WINAPI inline i32 SetConsoleWindowInfo(u64 handle, i32 absolute, const console::Area* window) {
+PEHOST_WINAPI inline i32 SetConsoleWindowInfo(uptr handle, i32 absolute, const console::Area* window) {
     if (console::screen_at(handle) < 0 && !console::is_output(handle)) return console::not_console();
     if (!window) return console::bad_parameter();
     const console::Shared& c = *console::g_console.page;
@@ -1130,7 +1130,7 @@ PEHOST_WINAPI inline i32 SetConsoleWindowInfo(u64 handle, i32 absolute, const co
     return window->left || window->top || right || bottom ? console::bad_parameter() : 1;
 }
 
-PEHOST_WINAPI inline console::Coord GetLargestConsoleWindowSize(u64 handle) {
+PEHOST_WINAPI inline console::Coord GetLargestConsoleWindowSize(uptr handle) {
     if (console::screen_at(handle) < 0 && !console::is_output(handle)) {
         console::not_console();
         return { 0, 0 };
@@ -1146,10 +1146,10 @@ inline i32 no_font(u64 handle, const void* font) {
     return 0;
 }
 
-PEHOST_WINAPI inline i32 GetCurrentConsoleFontEx(u64 handle, i32, void* font) { return no_font(handle, font); }
-PEHOST_WINAPI inline i32 SetCurrentConsoleFontEx(u64 handle, i32, const void* font) { return no_font(handle, font); }
+PEHOST_WINAPI inline i32 GetCurrentConsoleFontEx(uptr handle, i32, void* font) { return no_font(handle, font); }
+PEHOST_WINAPI inline i32 SetCurrentConsoleFontEx(uptr handle, i32, const void* font) { return no_font(handle, font); }
 
-PEHOST_WINAPI inline u64 GetConsoleWindow() { return 0; }
+PEHOST_WINAPI inline uptr GetConsoleWindow() { return 0; }
 
 PEHOST_WINAPI inline u32 GetConsoleTitleW(u16* out, u32 size) {
     if (!console::present() || !out || !size) return static_cast<u32>(console::present() ? console::bad_parameter() : console::not_console());
@@ -1242,13 +1242,13 @@ inline i32 write_records(u64 handle, const void* records, u32 count, u32* writte
     return 1;
 }
 
-PEHOST_WINAPI inline i32 WriteConsoleInputW(u64 handle, const void* records, u32 count, u32* written) { return write_records(handle, records, count, written, true); }
-PEHOST_WINAPI inline i32 WriteConsoleInputA(u64 handle, const void* records, u32 count, u32* written) { return write_records(handle, records, count, written, false); }
+PEHOST_WINAPI inline i32 WriteConsoleInputW(uptr handle, const void* records, u32 count, u32* written) { return write_records(handle, records, count, written, true); }
+PEHOST_WINAPI inline i32 WriteConsoleInputA(uptr handle, const void* records, u32 count, u32* written) { return write_records(handle, records, count, written, false); }
 
 PEHOST_WINAPI inline i32 SetConsoleCP(u32 page) { return console::choose_page(page, true); }
 PEHOST_WINAPI inline i32 SetConsoleOutputCP(u32 page) { return console::choose_page(page, false); }
 
-PEHOST_WINAPI inline i32 WriteConsoleA(u64 handle, const void* text, u32 count, u32* written, void* reserved) {
+PEHOST_WINAPI inline i32 WriteConsoleA(uptr handle, const void* text, u32 count, u32* written, void* reserved) {
     if (written) *written = 0;
     if (!console::is_output(handle) && console::screen_at(handle) < 0) return console::not_console();
     if (reserved) return console::bad_parameter();
@@ -1336,13 +1336,13 @@ inline i32 key_code(bool consume, bool echo) {
 
 namespace pehost::msvcrt {
 
-PEHOST_WINAPI inline i32 _kbhit() { return console::key_code(false, false) >= 0; }
-PEHOST_WINAPI inline i32 _getch() { return console::key_code(true, false); }
-PEHOST_WINAPI inline i32 _getche() { return console::key_code(true, true); }
-PEHOST_WINAPI inline u16 _getwch() { return static_cast<u16>(console::key_code(true, false)); }
-PEHOST_WINAPI inline u16 _getwche() { return static_cast<u16>(console::key_code(true, true)); }
+PEHOST_CDECL inline i32 _kbhit() { return console::key_code(false, false) >= 0; }
+PEHOST_CDECL inline i32 _getch() { return console::key_code(true, false); }
+PEHOST_CDECL inline i32 _getche() { return console::key_code(true, true); }
+PEHOST_CDECL inline u16 _getwch() { return static_cast<u16>(console::key_code(true, false)); }
+PEHOST_CDECL inline u16 _getwche() { return static_cast<u16>(console::key_code(true, true)); }
 
-PEHOST_WINAPI inline i32 _putch(i32 c) {
+PEHOST_CDECL inline i32 _putch(i32 c) {
     const char byte = static_cast<char>(c);
     if (!console::present()) return -1;
     console::say(&byte, 1);

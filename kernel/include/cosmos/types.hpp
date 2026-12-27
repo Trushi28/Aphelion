@@ -8,11 +8,22 @@ using i8  = signed char;
 using i16 = signed short;
 using i32 = signed int;
 using i64 = signed long long;
+#ifdef __i386__
+using usize = u32;
+using uptr = u32;
+using iptr = i32;
+#else
 using usize = u64;
 using uptr = u64;
+using iptr = i64;
+#endif
 
 static_assert(sizeof(u64) == 8, "u64 must be 8 bytes");
+#ifdef __i386__
+static_assert(sizeof(void*) == 4 && sizeof(usize) == sizeof(__SIZE_TYPE__), "the 32-bit host has pointers of 4 bytes");
+#else
 static_assert(sizeof(void*) == 8, "kernel must be built 64-bit");
+#endif
 
 #define ALWAYS_INLINE inline __attribute__((always_inline))
 #define PACKED __attribute__((packed))

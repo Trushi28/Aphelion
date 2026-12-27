@@ -510,22 +510,24 @@ inline void release_robust(Thread& t) {
     u64 head = t.robust;
     if (!head) return;
     u64 next = 0, offset = 0, waiting = 0;
-    if (!mem::get(head, &next) || !mem::get(head + 8, &offset) || !mem::get(head + 16, &waiting)) return;
+    const u64 word = mem::word_bytes();
+    if (!mem::get_word(head, &next) || !mem::get_word(head + word, &offset) || !mem::get_word(head + 2 * word, &waiting)) return;
+    if (mem::g.narrow) offset = static_cast<u64>(static_cast<i64>(static_cast<i32>(offset)));
     auto settle = [&](u64 entry) {
-        u64 word = (entry & ~1ull) + offset;
-        if ((word & 3) || !mem::writable(word, 4)) return;
-        u32* at = reinterpret_cast<u32*>(word);
+        const u64 owned = (entry & ~1ull) + offset;
+        if ((owned & 3) || !mem::writable(owned, 4)) return;
+        u32* at = reinterpret_cast<u32*>(owned);
         u32 seen = __atomic_load_n(at, __ATOMIC_SEQ_CST);
         while ((seen & FUTEX_TID_MASK) == t.tid) {
             if (__atomic_compare_exchange_n(at, &seen, (seen & FUTEX_WAITERS) | FUTEX_OWNER_DIED, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-                futex_wake(word, 1, ~0u);
+                futex_wake(owned, 1, ~0u);
                 return;
             }
         }
     };
     for (u32 steps = 0; next != head && steps < 2048; ++steps) {
         u64 entry = next;
-        if (!mem::get(entry & ~1ull, &next)) return;
+        if (!mem::get_word(entry & ~1ull, &next)) return;
         if (entry != waiting) settle(entry);
     }
     if (waiting) settle(waiting);
@@ -573,13 +575,20 @@ inline void reap_threads() {
     os::thread_exit();
 }
 
+inline u64& local_base(Thread& t) { return mem::g.narrow ? t.gs : t.fs; }
+
+inline i64 wear_bases(const Thread& t) {
+    if (mem::g.narrow) return os::set_narrow(t.gs);
+    const i64 e = os::set_fs(t.fs);
+    return e || !t.gs ? e : os::set_gs(t.gs);
+}
+
 inline void thread_begin(u64 argument) {
     Thread& t = *reinterpret_cast<Thread*>(argument);
     t.tid = t.native = os::thread_id();
     if (t.set_parent) (void)mem::put(t.set_parent, t.tid);
     if (t.set_child) (void)mem::put(t.set_child, t.tid);
-    os::set_fs(t.fs);
-    if (t.gs) os::set_gs(t.gs);
+    wear_bases(t);
     __atomic_store_n(&t.started, 1u, __ATOMIC_RELEASE);
     os::futex_wake(&t.started);
     wear_upper(t.start_upper);
@@ -614,8 +623,9 @@ inline i64 new_thread(Thread& parent, const CloneArgs& c) {
         keep_upper(t->start_upper);
         t->mask = parent.mask;
         t->process = &g_process;
-        t->fs = (c.flags & CLONE_SETTLS) ? c.tls : parent.fs;
+        t->fs = parent.fs;
         t->gs = parent.gs;
+        if (c.flags & CLONE_SETTLS) local_base(*t) = c.tls;
         t->alternate.flags = SS_DISABLE;
         t->clear_tid = (c.flags & CLONE_CHILD_CLEARTID) ? c.child_tid : 0;
         t->set_child = (c.flags & CLONE_CHILD_SETTID) ? c.child_tid : 0;
@@ -643,6 +653,7 @@ struct Borrowed {
     u8 upper[UPPER_BYTES];
     u64 mask;
     u64 fs;
+    u64 gs;
     AltStack alternate;
     u32 pid;
 };
@@ -687,6 +698,7 @@ inline i64 borrow(Thread& t, const CloneArgs& c) {
     keep_upper(b.upper);
     b.mask = t.mask;
     b.fs = t.fs;
+    b.gs = t.gs;
     b.alternate = t.alternate;
     {
         Guard guard(g_process.lock);
@@ -708,7 +720,10 @@ inline i64 borrow(Thread& t, const CloneArgs& c) {
     }
     if (c.flags & CLONE_PARENT_SETTID) (void)mem::put(c.parent_tid, b.pid);
     if (c.flags & CLONE_CHILD_SETTID) (void)mem::put(c.child_tid, b.pid);
-    if ((c.flags & CLONE_SETTLS) && os::set_fs(c.tls) == 0) t.fs = c.tls;
+    if (c.flags & CLONE_SETTLS) {
+        local_base(t) = c.tls;
+        wear_bases(t);
+    }
     t.process = &b.process;
     if (c.stack) t.record.rsp = c.stack + c.stack_bytes;
     return 0;
@@ -734,7 +749,11 @@ inline void give_back(Thread& t, u64 handle, u64 wire, i64 status) {
     wear_upper(b.upper);
     t.mask = b.mask;
     t.alternate = b.alternate;
-    if (t.fs != b.fs && os::set_fs(b.fs) == 0) t.fs = b.fs;
+    if (t.fs != b.fs || t.gs != b.gs) {
+        t.fs = b.fs;
+        t.gs = b.gs;
+        wear_bases(t);
+    }
     b.thread = nullptr;
     b.lock.give();
 }

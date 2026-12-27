@@ -17,7 +17,11 @@ trap 'if [ -n "${KEEP:-}" ]; then echo "kept: $DIR"; else rm -rf "$DIR"; fi' EXI
 case "$WANTED" in all | *linux*)
     gcc -O2 -w -static tools/linux-samples/net.c -o "$DIR/net-static" 2>/dev/null
     gcc -O2 -w tools/linux-samples/net.c -o "$DIR/net-dynamic"
-    if command -v go >/dev/null; then CGO_ENABLED=0 GOCACHE="${GOCACHE:-$DIR/go}" GOFLAGS=-mod=mod go build -o "$DIR/go-net" tools/linux-samples/net.go; fi
+    gcc -m32 -O2 -w -static tools/linux-samples/net.c -o "$DIR/net32-static" 2>/dev/null
+    gcc -m32 -O2 -w tools/linux-samples/net.c -o "$DIR/net32-dynamic"
+    if command -v go >/dev/null; then
+        for size in amd64:go-net 386:go32-net; do CGO_ENABLED=0 GOARCH="${size%:*}" GOCACHE="${GOCACHE:-$DIR/go}" GOFLAGS=-mod=mod go build -o "$DIR/${size#*:}" tools/linux-samples/net.go; done
+    fi
     ;;
 esac
 case "$WANTED" in all | *mac*)
@@ -492,31 +496,33 @@ elif name == "offer":
         gone = True
     check(gone, "nobody can take anything now")
     m.leave()
-elif name == "linux":
+elif name in ("linux", "linux32"):
+    size, folder = ("32", "lib32/") if name == "linux32" else ("", "")
+    still, moving, golang = f"net{size}-static", f"net{size}-dynamic", f"go{size}-net"
     port, letters = serve(), echo_letters()
     forked, watched = free_port(), free_port()
-    programs = {n: os.path.join(root, n) for n in ("net-static", "net-dynamic", "go-net") if os.path.exists(os.path.join(root, n))}
-    for path in re.findall(r"(/\S+) \(0x", subprocess.run(["ldd", programs["net-dynamic"]], capture_output=True, text=True).stdout):
-        programs[os.path.basename(path)] = os.path.realpath(path)
+    programs = {n: os.path.join(root, n) for n in (still, moving, golang) if os.path.exists(os.path.join(root, n))}
+    for path in re.findall(r"(/\S+) \(0x", subprocess.run(["ldd", programs[moving]], capture_output=True, text=True).stdout):
+        programs[folder + os.path.basename(path)] = os.path.realpath(path)
     m = Machine(list(programs.items()) + [("page.txt", "Makefile")], card("virtio-net-pci", f",hostfwd=tcp:127.0.0.1:{forked}-:4001,hostfwd=tcp:127.0.0.1:{watched}-:4002"), memory="512M")
     m.see("page.txt", "the desk is up", 30)
-    for program in ("net-static", "net-dynamic"):
+    for program in (still, moving):
         m.run(f"{program} get 10.0.2.2 {port} /big.bin {program}.bin", f"net: {len(big)} of {len(big)} bytes in {program}.bin", f"{program}: {len(big) >> 20} MiB arrive", 60)
         m.run(f"{program} home", "net: 4000000 bytes went round between two processes, 0", f"{program}: two processes and eight threads talk at home", 30)
         m.run(f"{program} letters 10.0.2.2 {letters}", "net: 50 letters came back", f"{program}: letters go out and come back", 20)
         m.run(f"{program} get nobody.invalid 80 / x", "net: nobody.invalid: Name or service not known", f"{program}: a name nobody has is told by getaddrinfo", 30)
-    m.run("net-static trouble", "net: a closed port: Connection refused.*\n.*Broken pipe.*\n.*Address family not supported", "troubles have the names Linux gives them")
+    m.run(f"{still} trouble", "net: a closed port: Connection refused.*\n.*Broken pipe.*\n.*Address family not supported", "troubles have the names Linux gives them")
     for mode, to, inside in (("forked", forked, 4001), ("watched", watched, 4002)):
-        m.say(f"net-dynamic {mode} {inside} 12", f"net: {mode} echo at {inside}", f"the {mode} server is up")
+        m.say(f"{moving} {mode} {inside} 12", f"net: {mode} echo at {inside}", f"the {mode} server is up")
         crowd(m, to, f"the {mode} server")
         m.see("net: 12 visitors were served", f"and the {mode} server says so")
         m.key_back()
-    if "go-net" in programs:
-        m.run(f"go-net http://10.0.2.2:{port}/big.bin", f"go-net: {len(big)} bytes, sha256 {hashlib.sha256(big).hexdigest()[:16]}", "Go's own http client gets the right bytes", 60)
-        m.run("go-net http://nobody.invalid/", "go-net: .*no such host", "and Go asks for names itself", 30)
+    if golang in programs:
+        m.run(f"{golang} http://10.0.2.2:{port}/big.bin", f"go-net: {len(big)} bytes, sha256 {hashlib.sha256(big).hexdigest()[:16]}", "Go's own http client gets the right bytes", 60)
+        m.run(f"{golang} http://nobody.invalid/", "go-net: .*no such host", "and Go asks for names itself", 30)
     m.leave()
-    m.same("net-static.bin", big)
-    m.same("net-dynamic.bin", big)
+    m.same(f"{still}.bin", big)
+    m.same(f"{moving}.bin", big)
 elif name == "mac":
     port, watched = serve(), free_port()
     programs = {"net": "tools/macho-samples/bin/net", "go-line": os.path.join(root, "go-line")}
@@ -535,7 +541,7 @@ elif name == "mac":
     m.same("mac.bin", big)
 elif name == "windows":
     port, letters, served = serve(), echo_letters(), free_port()
-    m = Machine([("net.exe", "tools/pe-samples/bin/net.exe"), ("page.txt", "Makefile")], card("virtio-net-pci", f",hostfwd=tcp:127.0.0.1:{served}-:4001"), memory="512M")
+    m = Machine([("net.exe", "tools/pe-samples/bin/net.exe"), ("net32.exe", "tools/pe-samples/bin32/net.exe"), ("page.txt", "Makefile")], card("virtio-net-pci", f",hostfwd=tcp:127.0.0.1:{served}-:4001"), memory="512M")
     m.see("page.txt", "the desk is up", 30)
     m.run(f"net.exe get 10.0.2.2 {port} /big.bin windows.bin", f"net: {len(big)} bytes", f"{len(big) >> 20} MiB arrive for a Windows program", 60)
     m.run("net.exe home", r"net: home \d+ checks, 0 failed", "it passes its own checks at home", 40)
@@ -547,8 +553,12 @@ elif name == "windows":
     crowd(m, served, "the completion port server")
     m.see(r"net: 12 visitors were served, \d+ bytes", "and it says so")
     m.key_back()
+    m.run(f"net32.exe get 10.0.2.2 {port} /big.bin narrow.bin", f"net: {len(big)} bytes", "the same for a 32-bit Windows program", 60)
+    m.run("net32.exe home", r"net: home \d+ checks, 0 failed", "which passes its own checks too", 40)
+    m.run(f"net32.exe ports 10.0.2.2 {port} /big.bin 6", f"net: 6 downloads of {len(big)} bytes, 0 wrong", "and shares one completion port among six downloads", 90)
     m.leave()
     m.same("windows.bin", big)
+    m.same("narrow.bin", big)
 elif name == "pest":
     port = serve()
     m = Machine([("pest.apx", PEST), ("page.txt", "Makefile")], card("virtio-net-pci"))
@@ -697,7 +707,7 @@ elif name == "two":
 sys.exit(0 if all(results) else 1)
 PY
 
-case "$WANTED" in all) SESSIONS="two secret offer linux mac windows pest fallen virtio polled e1000 e1000e unplugged unplugged-virtio nocard" ;; *) SESSIONS="$WANTED" ;; esac
+case "$WANTED" in all) SESSIONS="two secret offer linux linux32 mac windows pest fallen virtio polled e1000 e1000e unplugged unplugged-virtio nocard" ;; *) SESSIONS="$WANTED" ;; esac
 export DIR ISO STELLARFS ACCEL CORES
 printf '%s\n' $SESSIONS | xargs -P "$JOBS" -I{} sh -c 'python3 "$DIR/session.py" {} "$DIR" "$ISO" "$STELLARFS" "$ACCEL" "$CORES" >"$DIR/{}.txt" 2>&1 || : >"$DIR/{}.bad"'
 BAD=0
