@@ -8,7 +8,7 @@ use canvas::paint::{Canvas, Sheet, paint, solid};
 use canvas::path::{floor, round};
 use canvas::shapes::Corners;
 use canvas::shell::{HIDDEN, IN_FRONT, MOST_SPACES, News, Order, Role, Taste};
-use canvas::talk::{Ask, HELD_ALT, HELD_CTRL, HELD_SHIFT, HELD_STAR, How, Key, Say, Seat, Shape, Step, Tell, Touch as Point};
+use canvas::talk::{Ask, HELD_ALT, HELD_CTRL, HELD_SHIFT, HELD_STAR, How, Key, Leaf, Say, Seat, Shape, Side, Step, Tell, Touch as Point};
 use canvas::{Area, Areas, Face, Writer};
 
 pub type Id = u32;
@@ -21,6 +21,7 @@ const MS: u64 = 1_000_000;
 const OPENING: u64 = 180;
 const FILLING: u64 = 200;
 const LEAVING: u64 = 130;
+const TURNING: u64 = 80;
 const DOUBLE: u64 = 400 * MS;
 const PATIENCE: u64 = 1000 * MS;
 const LEAST: (i32, i32) = (140, 60);
@@ -97,6 +98,7 @@ pub struct Window {
     name: String,
     title: String,
     role: Option<Role>,
+    tie: Option<Tie>,
     space: u8,
     hidden: bool,
     away: bool,
@@ -123,6 +125,13 @@ pub struct Window {
     asked: Option<u64>,
 }
 
+/// What a leaf belongs to, and how far from its corner it lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tie {
+    to: Id,
+    at: (i32, i32),
+}
+
 struct Switch {
     list: Vec<Id>,
     at: usize,
@@ -137,6 +146,8 @@ pub struct Stage<'a> {
     taste: Taste,
     windows: Vec<Window>,
     front: Option<Id>,
+    given: Option<u64>,
+    taker: Option<(Id, u64)>,
     shell: Option<Id>,
     here: u8,
     star_alone: bool,
@@ -177,11 +188,20 @@ fn half(v: i32) -> [u8; 2] {
 
 impl Window {
     fn opaque(&self, frame: Area, r: i32, area: Area) -> bool {
-        if !self.shown || self.away || self.role.is_some() || self.motion.is_some() {
+        if !self.shown || self.away || !self.plain() || self.motion.is_some() {
             return false;
         }
         let r = if self.fill == Fill::Whole { 0 } else { r };
         Area::new(frame.x, frame.y + r, frame.w, frame.h - 2 * r).covers(area) || Area::new(frame.x + r, frame.y, frame.w - 2 * r, frame.h).covers(area)
+    }
+
+    /// An ordinary window, which has a frame and can be moved.
+    fn plain(&self) -> bool {
+        self.role.is_none() && self.tie.is_none()
+    }
+
+    fn fixed(&self) -> bool {
+        self.least == self.most
     }
 
     fn usable(&self) -> bool {
@@ -217,6 +237,8 @@ impl<'a> Stage<'a> {
             taste: Taste::default(),
             windows: Vec::new(),
             front: None,
+            given: None,
+            taker: None,
             shell: None,
             here: 0,
             star_alone: false,
@@ -268,7 +290,7 @@ impl<'a> Stage<'a> {
         self.windows.iter().position(|w| w.id == id)
     }
 
-    fn tell(&mut self, id: Id, tell: Tell) {
+    pub fn tell(&mut self, id: Id, tell: Tell) {
         if self.windows.iter().any(|w| w.id == id && !w.leaving) {
             self.out.push(Out::Tell(id, tell));
         }
@@ -280,13 +302,13 @@ impl<'a> Stage<'a> {
 
     fn frame(&self, i: usize) -> Area {
         let w = &self.windows[i];
-        if w.role.is_some() { w.body } else { self.frame_of(w.body) }
+        if w.plain() { self.frame_of(w.body) } else { w.body }
     }
 
     /// The part of the screen that windows share; the shell's strip keeps the rest.
     fn room(&self) -> Area {
         let s = self.screen;
-        let taken = self.windows.iter().filter(|w| w.role == Some(Role::Strip) && !w.leaving).map(|w| w.body.h).max().unwrap_or(0);
+        let taken = self.windows.iter().filter(|w| w.role == Some(Role::Strip) && w.tie.is_none() && !w.leaving).map(|w| w.body.h).max().unwrap_or(0);
         Area::new(s.x, s.y, s.w, (s.h - taken).max(s.h / 2))
     }
 
@@ -307,7 +329,7 @@ impl<'a> Stage<'a> {
     }
 
     fn become_role(&mut self, id: Id, role: Role) {
-        let Some(i) = self.find(id) else { return };
+        let Some(i) = self.find(id).filter(|&i| self.windows[i].tie.is_none()) else { return };
         let mut w = self.windows.remove(i);
         w.role = Some(role);
         w.body = self.role_area(role, w.wished);
@@ -317,6 +339,7 @@ impl<'a> Stage<'a> {
         self.windows.insert(at, w);
         self.refresh(at);
         self.tell_size(at);
+        self.gather();
         if self.shell.is_none() {
             self.shell = Some(id);
             self.damage.add(self.screen);
@@ -329,7 +352,7 @@ impl<'a> Stage<'a> {
     fn make_room(&mut self) {
         for i in 0..self.windows.len() {
             let w = &self.windows[i];
-            if w.role.is_some() || w.leaving {
+            if !w.plain() || w.leaving {
                 continue;
             }
             let body = self.place(w.fill, self.fitted(w.free, w.least, w.most));
@@ -345,24 +368,187 @@ impl<'a> Stage<'a> {
 
     fn tell_shell(&mut self, i: usize) {
         let w = &self.windows[i];
-        let (Some(shell), None, true, false) = (self.shell, w.role, w.shown, w.leaving) else { return };
+        let (Some(shell), true, true, false) = (self.shell, w.plain(), w.shown, w.leaving) else { return };
         let news = News::Window { id: w.id, state: w.state(self.front), space: w.space, name: w.name.clone(), title: w.title.clone() };
         self.tell(shell, Tell::News(news));
     }
 
     fn set_away(&mut self, i: usize) {
         let w = &self.windows[i];
-        let away = w.hidden || w.role.is_none() && w.space != self.here;
+        let away = match w.tie {
+            Some(t) => self.find(t.to).is_some_and(|p| self.windows[p].away),
+            None => w.hidden || w.role.is_none() && w.space != self.here,
+        };
         if away != w.away {
             self.windows[i].away = away;
             self.windows[i].motion = None;
             self.refresh(i);
+            for leaf in self.leaves_of(self.windows[i].id) {
+                if let Some(i) = self.find(leaf) {
+                    self.set_away(i);
+                }
+            }
         }
     }
 
+    fn leaves_of(&self, id: Id) -> Vec<Id> {
+        self.windows.iter().filter(|w| w.tie.is_some_and(|t| t.to == id)).map(|w| w.id).collect()
+    }
+
+    /// The window at the end of the chain of leaves; for anything else itself.
+    fn root(&self, id: Id) -> Id {
+        let mut at = id;
+        while let Some(t) = self.find(at).and_then(|i| self.windows[i].tie) {
+            at = t.to;
+        }
+        at
+    }
+
+    fn grows_from(&self, leaf: Id, from: Id) -> bool {
+        let mut at = leaf;
+        while let Some(t) = self.find(at).and_then(|i| self.windows[i].tie) {
+            at = t.to;
+            if at == from {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Puts every leaf right above what it belongs to.
+    fn gather(&mut self) {
+        if self.windows.iter().all(|w| w.tie.is_none()) {
+            return;
+        }
+        let (mut leaves, mut all): (Vec<Window>, Vec<Window>) = core::mem::take(&mut self.windows).into_iter().partition(|w| w.tie.is_some());
+        while !leaves.is_empty() {
+            let leaf = leaves.remove(0);
+            let to = leaf.tie.map_or(0, |t| t.to);
+            let Some(parent) = all.iter().position(|w| w.id == to) else {
+                if leaves.iter().any(|w| w.id == to) {
+                    leaves.push(leaf);
+                } else {
+                    self.damage.add(leaf.seen);
+                }
+                continue;
+            };
+            let mut at = parent + 1;
+            let mut below = Vec::from([to]);
+            while let Some(w) = all.get(at).filter(|w| w.tie.is_some_and(|t| below.contains(&t.to))) {
+                below.push(w.id);
+                at += 1;
+            }
+            all.insert(at, leaf);
+        }
+        self.windows = all;
+        self.follow();
+        (0..self.windows.len()).filter(|&i| self.windows[i].tie.is_some()).collect::<Vec<_>>().into_iter().for_each(|i| self.refresh(i));
+    }
+
+    /// Leaves go where their windows go.
+    fn follow(&mut self) {
+        for i in 0..self.windows.len() {
+            let Some(t) = self.windows[i].tie else { continue };
+            let Some(p) = self.find(t.to) else { continue };
+            let (from, body) = (self.windows[p].body, self.windows[i].body);
+            let to = Area::new(from.x + t.at.0, from.y + t.at.1, body.w, body.h);
+            if to != body {
+                (self.windows[i].body, self.windows[i].free) = (to, to);
+                self.refresh(i);
+            }
+        }
+    }
+
+    fn leaf_area(&self, parent: Area, l: &Leaf) -> Area {
+        let room = self.room();
+        let from = l.from.moved(parent.x, parent.y);
+        let (w, h) = ((l.w as i32).min(room.w), (l.h as i32).min(room.h));
+        let slide = |at: i32, long: i32, most: i32| at.min(most - long).max(0);
+        match l.side {
+            Side::Below => {
+                let (above, below) = (from.y.min(room.h), room.h - from.bottom());
+                let (y, h) = if h <= below || below >= above { (from.bottom(), h.min(below.max(1))) } else { (from.y - h.min(above), h.min(above)) };
+                let y = if below <= 0 && above <= 0 { slide(y, h, room.h) } else { y };
+                Area::new(slide(from.x, w, room.w), y.max(0), w, h)
+            }
+            Side::Beside => {
+                let x = if from.right() + w <= room.w || from.x < w { from.right() } else { from.x - w };
+                Area::new(slide(x, w, room.w), slide(from.y, h, room.h), w, h)
+            }
+        }
+    }
+
+    pub fn open_leaf(&mut self, to: Id, l: &Leaf) -> Option<Id> {
+        let p = self.find(to).filter(|&p| self.windows.len() < MOST_WINDOWS && !self.windows[p].leaving)?;
+        let parent = &self.windows[p];
+        let body = self.leaf_area(parent.body, l);
+        let at = (body.x - parent.body.x, body.y - parent.body.y);
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut seat = [0; 16];
+        for (k, v) in [at.0, at.1].into_iter().enumerate() {
+            seat[2 * k..2 * k + 2].copy_from_slice(&(v.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes());
+        }
+        let w = Window {
+            id,
+            name: parent.name.clone(),
+            title: String::new(),
+            role: parent.role,
+            tie: Some(Tie { to, at }),
+            space: parent.space,
+            hidden: false,
+            away: parent.away,
+            sheet: Sheet::default(),
+            body,
+            free: body,
+            wished: (body.w, body.h),
+            fill: Fill::Free,
+            told: (body.w, body.h),
+            waiting: true,
+            next: None,
+            least: (1, 1),
+            most: (i32::MAX, i32::MAX),
+            shape: Shape::Arrow,
+            soon: false,
+            shown: false,
+            leaving: false,
+            fresh: false,
+            motion: None,
+            shot: None,
+            seen: Area::NONE,
+            turn: parent.turn,
+            seat,
+            asked: None,
+        };
+        self.windows.insert(p + 1, w);
+        self.gather();
+        self.tell(id, Tell::Open { w: body.w as u16, h: body.h as u16, scale: self.look.scale, seat });
+        Some(id)
+    }
+
+    /// Asks the leaves to go that a press at this window has nothing to do with.
+    fn shake(&mut self, pressed: Option<(Id, bool)>) {
+        let leaves: Vec<Id> = self.windows.iter().rev().filter(|w| w.tie.is_some() && w.shown && !w.leaving).map(|w| w.id).collect();
+        for leaf in leaves {
+            let hears = pressed.is_some_and(|(id, body)| id == leaf || self.grows_from(id, leaf) || body && self.grows_from(leaf, id));
+            if !hears {
+                self.tell(leaf, Tell::Close);
+            }
+        }
+    }
+
+    pub fn is_front(&self, id: Id) -> bool {
+        self.front == Some(self.root(id))
+    }
+
+    pub fn space_for_windows(&self) -> (i32, i32) {
+        let r = self.room();
+        (r.w, r.h - self.look.bar)
+    }
+
     fn front_from_the_top(&mut self) {
-        let next = self.windows.iter().rev().find(|w| w.usable() && matches!(w.role, None | Some(Role::Card | Role::Panel)));
-        let next = next.or_else(|| self.windows.iter().find(|w| w.usable() && w.role == Some(Role::Home))).map(|w| w.id);
+        let next = self.windows.iter().rev().find(|w| w.usable() && w.tie.is_none() && matches!(w.role, None | Some(Role::Card | Role::Panel)));
+        let next = next.or_else(|| self.windows.iter().find(|w| w.usable() && w.tie.is_none() && w.role == Some(Role::Home))).map(|w| w.id);
         match next {
             Some(id) => self.bring(id),
             None => {
@@ -375,7 +561,8 @@ impl<'a> Stage<'a> {
     }
 
     fn hide(&mut self, id: Id) {
-        let Some(i) = self.find(id).filter(|&i| self.windows[i].role.is_none() && !self.windows[i].hidden) else { return };
+        let Some(i) = self.find(id).filter(|&i| self.windows[i].plain() && !self.windows[i].hidden) else { return };
+        self.shake(None);
         self.windows[i].hidden = true;
         self.set_away(i);
         if self.front == Some(id) {
@@ -391,6 +578,7 @@ impl<'a> Stage<'a> {
         if space >= MOST_SPACES || space == self.here {
             return;
         }
+        self.shake(None);
         self.here = space;
         (0..self.windows.len()).for_each(|i| self.set_away(i));
         self.front_from_the_top();
@@ -401,7 +589,7 @@ impl<'a> Stage<'a> {
     }
 
     fn send_to_space(&mut self, id: Id, space: u8) {
-        let Some(i) = self.find(id).filter(|&i| self.windows[i].role.is_none() && space < MOST_SPACES) else { return };
+        let Some(i) = self.find(id).filter(|&i| self.windows[i].plain() && space < MOST_SPACES) else { return };
         self.windows[i].space = space;
         self.set_away(i);
         self.tell_shell(i);
@@ -413,7 +601,7 @@ impl<'a> Stage<'a> {
 
     /// Brings a window back from wherever it is: hidden, or in another space.
     fn fetch(&mut self, id: Id) {
-        let Some(i) = self.find(id).filter(|&i| self.windows[i].role.is_none() && self.windows[i].shown && !self.windows[i].leaving) else { return };
+        let Some(i) = self.find(id).filter(|&i| self.windows[i].plain() && self.windows[i].shown && !self.windows[i].leaving) else { return };
         let space = self.windows[i].space;
         self.windows[i].hidden = false;
         self.go_to_space(space);
@@ -430,13 +618,13 @@ impl<'a> Stage<'a> {
             Order::Role(role) => self.become_role(id, role),
             Order::Bring(id) => self.fetch(id),
             Order::Close(id) => {
-                if self.find(id).is_some_and(|i| self.windows[i].role.is_none()) {
+                if self.find(id).is_some_and(|i| self.windows[i].plain()) {
                     self.close(id);
                 }
             }
             Order::Hide(id) => self.hide(id),
             Order::Fill { id, how } => {
-                if let Some(i) = self.find(id).filter(|&i| self.windows[i].role.is_none()) {
+                if let Some(i) = self.find(id).filter(|&i| self.windows[i].plain()) {
                     self.set_fill(i, [Fill::Free, Fill::Whole, Fill::Left, Fill::Right][how as usize & 3]);
                 }
             }
@@ -471,7 +659,7 @@ impl<'a> Stage<'a> {
 
     fn refresh(&mut self, i: usize) {
         let w = &self.windows[i];
-        let now = if !w.shown || w.away { Area::NONE } else if w.role.is_some() { self.view(i).at } else { self.outer(self.view(i).at) };
+        let now = if !w.shown || w.away { Area::NONE } else if w.role.is_some() && w.tie.is_none() { self.view(i).at } else { self.outer(self.view(i).at) };
         let was = core::mem::replace(&mut self.windows[i].seen, now);
         self.damage.add(was);
         self.damage.add(now);
@@ -509,7 +697,7 @@ impl<'a> Stage<'a> {
         let step = look.by(30);
         let (x, y) = ((s.w - size.0) / 2, ((s.h - size.1 + look.bar) / 2 - look.by(20)).max(look.bar));
         let steps = 1 + ((s.w - look.gap - x - size.0).min(s.h - look.gap - y - size.1).max(0) / step).min(6);
-        let shift = (self.windows.iter().filter(|w| !w.leaving && w.role.is_none()).count() as i32 % steps) * step;
+        let shift = (self.windows.iter().filter(|w| !w.leaving && w.plain()).count() as i32 % steps) * step;
         let middle = Area::new(x + shift, y + shift, size.0, size.1);
         let (free, fill, turn) = self.seated(&ask.seat).unwrap_or((middle, Fill::Free, u32::MAX));
         let free = self.fitted(free, least, most);
@@ -521,6 +709,7 @@ impl<'a> Stage<'a> {
             name: ask.name.clone(),
             title: ask.title.clone(),
             role: None,
+            tie: None,
             space: self.here,
             hidden: false,
             away: false,
@@ -550,6 +739,7 @@ impl<'a> Stage<'a> {
         self.windows.insert(at, w);
         let seat = self.seat(at);
         self.windows[at].seat = seat;
+        self.gather();
         self.tell(id, Tell::Open { w: body.w as u16, h: body.h as u16, scale: look.scale, seat });
         Some(id)
     }
@@ -591,6 +781,9 @@ impl<'a> Stage<'a> {
     }
 
     fn tell_seat(&mut self, i: usize) {
+        if self.windows[i].tie.is_some() {
+            return;
+        }
         let seat = self.seat(i);
         if seat != self.windows[i].seat {
             self.windows[i].seat = seat;
@@ -625,26 +818,43 @@ impl<'a> Stage<'a> {
             }
             Say::Title(title) => {
                 self.windows[i].title = title;
-                self.windows[i].shot = None;
-                if self.windows[i].shown {
-                    let f = self.frame(i);
-                    self.damage.add(Area::new(f.x, f.y, f.w, self.look.bar));
-                }
+                self.new_bar(i);
                 self.tell_shell(i);
             }
             Say::Limits { least, most } => {
                 let look = self.look;
                 let side = |v: u16, or: i32| if v == 0 { or } else { look.by(v as i32) };
                 let w = &mut self.windows[i];
+                let was = w.fixed();
                 w.least = (side(least.0, 0).max(look.by(LEAST.0)), side(least.1, 0).max(look.by(LEAST.1)));
                 w.most = (side(most.0, i32::MAX).max(w.least.0), side(most.1, i32::MAX).max(w.least.1));
+                if was != w.fixed() {
+                    self.new_bar(i);
+                }
             }
             Say::Shape(shape) => {
                 self.windows[i].shape = shape;
                 self.look_at_pointer();
             }
             Say::Soon => self.windows[i].soon = true,
+            Say::Give { word } if self.is_front(id) => {
+                self.given = Some(word);
+                self.pass_front();
+            }
+            Say::Take { word } => {
+                self.taker = Some((id, word));
+                self.pass_front();
+            }
+            Say::Leaf(_) | Say::Keep { .. } | Say::Fetch | Say::Give { .. } => {}
             Say::Order(order) => self.obey(id, order),
+        }
+    }
+
+    fn new_bar(&mut self, i: usize) {
+        self.windows[i].shot = None;
+        if self.windows[i].shown {
+            let f = self.frame(i);
+            self.damage.add(Area::new(f.x, f.y, f.w, self.look.bar));
         }
     }
 
@@ -697,7 +907,7 @@ impl<'a> Stage<'a> {
             (w.body.w, w.body.h) = size;
             (w.free.w, w.free.h) = size;
             w.told = size;
-            if let Some(role) = w.role {
+            if let (Some(role), None) = (w.role, w.tie) {
                 w.wished = size;
                 self.windows[i].body = self.role_area(role, size);
             }
@@ -713,12 +923,19 @@ impl<'a> Stage<'a> {
         let frame = self.frame(i);
         let w = &mut self.windows[i];
         w.shown = true;
-        w.motion = Some(Motion::new(Box::shrunk(frame, 0.94), Box::of(frame), (0.0, 1.0), self.now, OPENING));
+        w.motion = Some(match w.tie {
+            Some(_) => Motion::new(Box::of(frame), Box::of(frame), (0.4, 1.0), self.now, TURNING),
+            None => Motion::new(Box::shrunk(frame, 0.94), Box::of(frame), (0.0, 1.0), self.now, OPENING),
+        });
         let id = w.id;
         self.refresh(i);
+        if self.windows[i].tie.is_some() {
+            self.look_at_pointer();
+            return;
+        }
         self.tell_shell(i);
         let role = self.windows[i].role;
-        let latest = self.windows.iter().filter(|w| w.usable() && w.role.is_none()).map(|w| w.turn).max();
+        let latest = self.windows.iter().filter(|w| w.usable() && w.plain()).map(|w| w.turn).max();
         if matches!(role, Some(Role::Strip | Role::Note)) || role == Some(Role::Home) && self.front.is_some() {
         } else if role.is_some() || self.windows[i].fresh {
             self.bring(id);
@@ -732,10 +949,23 @@ impl<'a> Stage<'a> {
     }
 
     pub fn gone(&mut self, id: Id) {
-        let Some(i) = self.find(id) else { return };
-        if self.windows[i].leaving {
+        if self.find(id).is_none_or(|i| self.windows[i].leaving) {
             return;
         }
+        let family: Vec<Id> = self.windows.iter().filter(|w| !w.leaving && self.grows_from(w.id, id)).map(|w| w.id).collect();
+        for &leaf in &family {
+            self.tell(leaf, Tell::Ended(String::from("what it belonged to is gone")));
+            self.out.push(Out::Drop(leaf));
+        }
+        let all = || family.iter().rev().copied().chain([id]);
+        for w in &mut self.windows {
+            w.leaving |= all().any(|a| a == w.id);
+        }
+        all().for_each(|id| self.take_down(id));
+    }
+
+    fn take_down(&mut self, id: Id) {
+        let Some(i) = self.find(id) else { return };
         self.down.retain(|k| k.1 != id);
         if self.over == Some(id) {
             self.over = None;
@@ -756,12 +986,12 @@ impl<'a> Stage<'a> {
         if self.front == Some(id) {
             self.front = None;
         }
-        let role = self.windows[i].role;
-        if let (Some(shell), None) = (self.shell, role) {
+        let (role, tied) = (self.windows[i].role, self.windows[i].tie.is_some());
+        if let (Some(shell), None, false) = (self.shell, role, tied) {
             self.tell(shell, Tell::News(News::Gone(id)));
         }
         if self.shell == Some(id) {
-            self.shell = self.windows.iter().find(|w| w.role.is_some() && w.id != id && !w.leaving).map(|w| w.id);
+            self.shell = self.windows.iter().find(|w| w.role.is_some() && w.tie.is_none() && w.id != id && !w.leaving).map(|w| w.id);
             self.damage.add(self.screen);
         }
         if !self.windows[i].shown || self.windows[i].away {
@@ -769,23 +999,23 @@ impl<'a> Stage<'a> {
         } else {
             let (at, now) = (self.view(i).at, self.now);
             let w = &mut self.windows[i];
-            w.leaving = true;
-            w.motion = Some(Motion::new(Box::of(at), Box::shrunk(at, 0.95), (1.0, 0.0), now, LEAVING));
+            w.motion = Some(if tied { Motion::new(Box::of(at), Box::of(at), (1.0, 0.0), now, TURNING) } else { Motion::new(Box::of(at), Box::shrunk(at, 0.95), (1.0, 0.0), now, LEAVING) });
             self.refresh(i);
         }
         if self.front.is_none() {
             self.front_from_the_top();
         }
-        if role == Some(Role::Strip) {
+        if role == Some(Role::Strip) && !tied {
             self.make_room();
         }
         self.look_at_pointer();
     }
 
     fn bring(&mut self, id: Id) {
+        let id = self.root(id);
         let Some(i) = self.find(id) else { return };
         let layer = self.windows[i].layer();
-        if self.front == Some(id) && self.windows.get(i + 1).is_none_or(|w| w.layer() > layer) {
+        if self.front == Some(id) && self.windows[i + 1..].iter().find(|w| w.tie.is_none()).is_none_or(|w| w.layer() > layer) {
             return;
         }
         self.set_front(id);
@@ -797,9 +1027,20 @@ impl<'a> Stage<'a> {
         self.windows.insert(last, w);
         self.refresh(last);
         self.tell_seat(last);
+        self.gather();
+    }
+
+    /// The two words may come in any order, for they come on two lines.
+    fn pass_front(&mut self) {
+        let Some((id, _)) = self.taker.filter(|t| self.given == Some(t.1)) else { return };
+        (self.given, self.taker) = (None, None);
+        if self.find(id).is_some_and(|i| self.windows[i].usable() && self.windows[i].plain() && self.windows[i].tie.is_none()) {
+            self.bring(id);
+        }
     }
 
     fn set_front(&mut self, id: Id) {
+        self.given = None;
         let old = self.front.replace(id);
         if old == Some(id) {
             return;
@@ -915,6 +1156,9 @@ impl<'a> Stage<'a> {
         let by = |v: i32| (v as i64 * scale as i64 / old as i64) as i32;
         let (shell, others): (Vec<usize>, Vec<usize>) = (0..self.windows.len()).partition(|&i| self.windows[i].role.is_some());
         for i in shell.into_iter().chain(others) {
+            if self.windows[i].tie.is_some() {
+                continue;
+            }
             let w = &self.windows[i];
             let in_sight = w.free.x >= 0 && w.free.y >= bar && w.free.right() <= before.w && w.free.bottom() <= before.h;
             let along = |at: i32, long: i32, was: i32, now: i32| at + ((now - was) as i64 * (at + long / 2).clamp(0, was) as i64 / was.max(1) as i64) as i32;
@@ -936,6 +1180,7 @@ impl<'a> Stage<'a> {
         self.make_room();
         self.damage.add(self.screen);
         self.look_at_pointer();
+        self.shake(None);
     }
 
     fn other_scale(&mut self, way: i32) {
@@ -944,28 +1189,35 @@ impl<'a> Stage<'a> {
         self.set_scale(next);
     }
 
-    fn knob_area(&self, frame: Area, knob: Knob) -> Area {
+    fn knob_area(&self, frame: Area, n: usize) -> Area {
         let size = self.look.button;
         let edge = (self.look.bar - size) / 2;
-        let n = knob as i32;
+        let n = n as i32;
         Area::new(frame.right() - edge - size - n * (size + self.look.by(4)), frame.y + edge, size, size)
     }
 
-    fn knobs(&self) -> &'static [Knob] {
-        if self.shell.is_some() { &[Knob::Close, Knob::Whole, Knob::Hide] } else { &[Knob::Close, Knob::Whole] }
+    /// From the right. A window of one size has no use for the knob that makes it fill the screen.
+    fn knobs(&self, i: usize) -> &'static [Knob] {
+        match (self.shell.is_some(), self.windows[i].fixed()) {
+            (true, false) => &[Knob::Close, Knob::Whole, Knob::Hide],
+            (true, true) => &[Knob::Close, Knob::Hide],
+            (false, false) => &[Knob::Close, Knob::Whole],
+            (false, true) => &[Knob::Close],
+        }
     }
 
     fn part(&self, i: usize, x: i32, y: i32) -> Option<Part> {
         let (w, f, look) = (&self.windows[i], self.frame(i), &self.look);
-        if w.role.is_some() {
+        if !w.plain() {
             return f.holds(x, y).then_some(Part::Body);
         }
-        let grip = if w.fill == Fill::Whole || w.least == w.most { 0 } else { look.grip };
+        let grip = if w.fill == Fill::Whole || w.fixed() { 0 } else { look.grip };
         if !f.grown(grip).holds(x, y) {
             return None;
         }
-        if let Some(knob) = self.knobs().iter().copied().find(|&k| self.knob_area(f, k).holds(x, y)) {
-            return Some(Part::Knob(knob));
+        let knobs = self.knobs(i);
+        if let Some(n) = (0..knobs.len()).find(|&n| self.knob_area(f, n).holds(x, y)) {
+            return Some(Part::Knob(knobs[n]));
         }
         let inside = look.by(3).min(grip);
         if grip > 0 && !f.grown(-inside).holds(x, y) {
@@ -1004,6 +1256,7 @@ impl<'a> Stage<'a> {
     }
 
     fn look_at_pointer(&mut self) {
+        self.follow();
         let (x, y) = self.spot();
         let hit = self.hit(x, y);
         let (over, knob) = match (self.hold, hit) {
@@ -1189,7 +1442,9 @@ impl<'a> Stage<'a> {
             }
             return;
         }
-        let Some((i, part)) = self.hit(x, y) else { return };
+        let hit = self.hit(x, y);
+        self.shake(hit.map(|(i, part)| (self.windows[i].id, part == Part::Body)));
+        let Some((i, part)) = hit else { return };
         let id = self.windows[i].id;
         if !matches!(self.windows[i].role, Some(Role::Strip | Role::Note)) {
             self.bring(id);
@@ -1201,7 +1456,7 @@ impl<'a> Stage<'a> {
                 self.point(id, Point::Down, button, clicks);
             }
             Part::Knob(knob) if button == 1 => self.hold = Hold::Knob(id, knob),
-            Part::Bar if button == 1 && clicks == 2 => {
+            Part::Bar if button == 1 && clicks == 2 && !self.windows[i].fixed() => {
                 let whole = self.windows[i].fill == Fill::Whole;
                 self.set_fill(i, if whole { Fill::Free } else { Fill::Whole });
             }
@@ -1276,7 +1531,7 @@ impl<'a> Stage<'a> {
 
     fn turn_to(&mut self, way: i32) {
         if self.switch.is_none() {
-            let list: Vec<Id> = self.windows.iter().rev().filter(|w| w.usable() && w.role.is_none()).map(|w| w.id).collect();
+            let list: Vec<Id> = self.windows.iter().rev().filter(|w| w.usable() && w.plain()).map(|w| w.id).collect();
             if list.is_empty() {
                 return;
             }
@@ -1351,7 +1606,7 @@ impl<'a> Stage<'a> {
     }
 
     fn front_window(&self) -> Option<Id> {
-        self.front.filter(|&id| self.find(id).is_some_and(|i| self.windows[i].role.is_none()))
+        self.front.filter(|&id| self.find(id).is_some_and(|i| self.windows[i].plain()))
     }
 
     fn shortcut(&mut self, code: u16, again: bool) -> bool {
@@ -1583,6 +1838,7 @@ impl<'a> Stage<'a> {
     }
 
     pub fn draw(&mut self, pixels: &mut [u32]) -> Vec<Area> {
+        self.follow();
         self.move_pointer_picture();
         let mut fresh = Areas::new();
         for a in self.damage.list() {
@@ -1590,7 +1846,7 @@ impl<'a> Stage<'a> {
         }
         self.damage.clear();
         for i in 0..self.windows.len() {
-            if self.windows[i].motion.is_some() && self.windows[i].shot.is_none() && self.windows[i].role.is_none() {
+            if self.windows[i].motion.is_some() && self.windows[i].shot.is_none() && self.windows[i].plain() {
                 self.take_shot(i);
             }
         }
@@ -1608,7 +1864,7 @@ impl<'a> Stage<'a> {
         if from.is_none() {
             on.picture(0, 0, &self.sky.picture(true), 255);
         }
-        let last = self.windows.iter().rposition(|w| w.role.is_none() && !w.away);
+        let last = self.windows.iter().rposition(|w| w.plain() && !w.away);
         for i in from.unwrap_or(0)..self.windows.len() {
             if Some(i) == last {
                 self.draw_ghost(on);
@@ -1633,6 +1889,16 @@ impl<'a> Stage<'a> {
         let w = &self.windows[i];
         let view = self.view(i);
         if !w.shown || w.away || view.alpha == 0 || !on.shows(self.outer(view.at)) {
+            return;
+        }
+        if w.tie.is_some() {
+            let k = Corners::all(self.look.corner / 2.0);
+            on.shadow(view.at.moved(0, self.look.drop / 2), k, self.look.soft / 2, Area::NONE, paint(0x02030A, (120 * view.alpha as u32 / 255) as u8));
+            match w.motion {
+                Some(_) => on.stretched(view.at, &w.sheet.picture(false), view.alpha),
+                None => on.round_picture(view.at, k, view.at.x, view.at.y, &w.sheet.picture(true)),
+            }
+            on.ring(view.at, k, 1.0, paint(look::EDGE, (40 * view.alpha as u32 / 255) as u8));
             return;
         }
         if w.role.is_some() {
@@ -1680,15 +1946,16 @@ impl<'a> Stage<'a> {
         on.round_picture(body, below, body.x, body.y, &w.sheet.picture(true));
         if on.shows(bar) {
             let ink = if front { look::INK } else { look::INK_BEHIND };
-            let knobs = self.knobs();
-            let side = f.right() - self.knob_area(f, knobs[knobs.len() - 1]).x + look.gap;
-            let room = (f.w - 2 * side) as f32;
-            let title = self.writer.cut(Face::Strong, look.letter, &self.windows[i].title, room);
+            let knobs = self.knobs(i);
+            let side = f.right() - self.knob_area(f, knobs.len() - 1).x + look.gap;
+            let left = look.by(12);
+            let title = self.writer.cut(Face::Strong, look.letter, &self.windows[i].title, (f.w - side - left) as f32);
             let wide = self.writer.wide(Face::Strong, look.letter, &title);
+            let x = ((f.w as f32 - wide) / 2.0).min(f.w as f32 - side as f32 - wide).max(left as f32);
             let base = f.y + round((look.bar as f32 + self.writer.letters().capital(Face::Strong, look.letter)) / 2.0);
-            self.writer.write(on, f.x as f32 + (f.w as f32 - wide) / 2.0, base, Face::Strong, look.letter, &title, solid(ink));
-            for &knob in knobs {
-                let a = self.knob_area(f, knob);
+            self.writer.write(on, f.x as f32 + x, base, Face::Strong, look.letter, &title, solid(ink));
+            for (n, &knob) in knobs.iter().enumerate() {
+                let a = self.knob_area(f, n);
                 let lit = self.knob == Some((id, knob));
                 let pressed = matches!(self.hold, Hold::Knob(..));
                 let round_ = Corners::all(a.w as f32 / 2.0);

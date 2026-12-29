@@ -1,0 +1,9 @@
+sheet gave 1000
+saved letter.txt with 48 letters
+saved other.txt with 6 letters
+no file chosen
+opened letter.txt
+Wrap Lines 1
+leaving 1001
+leaving 1000
+stage: 112 orders, 0 failed

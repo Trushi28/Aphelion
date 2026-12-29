@@ -312,10 +312,12 @@ pub fn understand(said: &str, k: &Known) -> Vec<Offer> {
         return Vec::new();
     }
     let mut all: Vec<(u32, Offer)> = Vec::new();
+    let named = k.things.iter().any(|t| t.sort == Sort::Program && fit(&t.name, line) == 100);
     for (words, make) in SAID {
         let score = words.iter().enumerate().map(|(i, w)| match fit(w, line) { 100 => 200, 80 if line.len() >= 2 => 84 - i.min(8) as u32, _ => 0 }).max().unwrap_or(0);
         if score > 0 {
-            all.push((score, make(k)));
+            let o = make(k);
+            all.push((if named && o.deed == Deed::Nothing { score.min(99) } else { score }, o));
         }
     }
     if let Some(sum) = reckon(line) {
@@ -438,6 +440,21 @@ mod tests {
         assert_eq!((first("12*7").title.as_str(), first("time").title.as_str()), ("84", "14:03"));
         assert_eq!(first("what time is it").does, "Saturday, 26 December 2026");
         assert!(first("am I online").does.contains("10.0.2.15"));
+    }
+
+    #[test]
+    fn a_program_goes_before_an_answer_of_the_same_name() {
+        let mut k = known();
+        for name in ["clock", "windows", "restart"] {
+            k.things.push(thing(name, Sort::Program));
+        }
+        k.things.push(thing("time", Sort::Page));
+        let clock = understand("clock", &k);
+        assert_eq!((&clock[0].deed, clock[1].title.as_str()), (&Deed::Open(k.things[5].clone()), "14:03"));
+        assert_eq!(understand("time", &k)[0].title, "14:03");
+        assert_eq!((&understand("windows", &k)[0].deed, &understand("restart", &k)[0].deed), (&Deed::Overview, &Deed::Restart));
+        k.windows.clear();
+        assert_eq!(understand("windows", &k)[0].deed, Deed::Open(k.things[6].clone()));
     }
 
     #[test]

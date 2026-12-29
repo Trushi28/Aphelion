@@ -43,6 +43,7 @@ inline i64 vmo_create(u64 pages, u64* out) { return call(userabi::SYS_VMO_CREATE
 inline i64 vm_map(u64 vmo, u64 address, u64 offset_pages, u64 pages, u64 protection) {
     return call(userabi::SYS_VM_MAP, vmo, address, offset_pages, pages, protection);
 }
+inline i64 vmo_size(u64 vmo) { return call(userabi::SYS_VMO_SIZE, vmo); }
 inline i64 vm_unmap(u64 address, u64 pages) { return call(userabi::SYS_VM_UNMAP, address, pages); }
 inline i64 vm_protect(u64 address, u64 pages, u64 protection) { return call(userabi::SYS_VM_PROTECT, address, pages, protection); }
 

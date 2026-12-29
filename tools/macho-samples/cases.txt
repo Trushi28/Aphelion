@@ -7,3 +7,6 @@ missing x
 suite
 suite-old
 go-mac a b
+objects
+objects-old
+parts

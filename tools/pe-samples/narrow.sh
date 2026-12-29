@@ -15,5 +15,5 @@ done
 $LD /dynamicbase:no /fixed /base:0x400000 "/out:$OUT/fixed.exe" "$W/console.obj" "$W/kernel32.lib"
 sh msvc.sh "$OUT" -O1 32
 MINGW_CC=i686-w64-mingw32-gcc MINGW_CXX=i686-w64-mingw32-g++ MINGW_DLLTOOL=i686-w64-mingw32-dlltool sh mingw.sh "$W/mingw" > /dev/null
-for f in stdio crt ucrt dyn sysio argv files threads gnucxx memory procs join typing song net snake pacman; do cp "$W/mingw/$f.exe" "$OUT/$f.exe"; done
+for f in stdio crt ucrt dyn sysio argv files threads gnucxx memory procs join typing song net snake pacman drawing windows notes extras boxes; do cp "$W/mingw/$f.exe" "$OUT/$f.exe"; done
 for f in dllmath dllchain dllplug dllfail dlldata dlllate thrdll; do cp "$W/mingw/$f.dll" "$OUT/$f.dll"; done

@@ -1,0 +1,77 @@
+look 1280 800 100
+wait 50
+title? Save as
+size? 540 400
+type story
+key enter
+wait 80
+title? Save as
+type story.txt
+key enter
+wait 80
+panes? 3
+key y
+wait 80
+title? Open
+type nothing.txt
+key enter
+wait 80
+panes? 3
+key enter
+wait 80
+panes? 2
+double 100 58
+wait 80
+key esc
+wait 80
+title? Open
+type ..
+key enter
+wait 50
+type boxes
+key enter
+wait 50
+key alt+k
+key down
+key down
+wait 50
+double 100 74
+wait 80
+title? Save as
+type elsewhere
+key enter
+wait 80
+title? Find
+key enter
+wait 50
+type other
+click 24 95
+wait 30
+key enter
+wait 50
+key esc
+wait 80
+title? Replace
+type one
+key tab
+type two
+click 370 61
+wait 50
+click 370 95
+wait 50
+key esc
+wait 80
+title? Font
+click 240 63
+click 100 25
+wait 50
+key enter
+wait 80
+title? Colour
+click 30 88
+wait 50
+key enter
+wait 80
+title? Colour
+click 30 28
+key esc

@@ -1,12 +1,14 @@
 #include "../userland/pehost/call.hpp"
 #include "../userland/pehost/host.hpp"
-#include "../userland/pehost/desktop.hpp"
+#include "../userland/pehost/tables.hpp"
+#include "pehost_stage.hpp"
 
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -31,6 +33,7 @@ constexpr u32 HOST_LOW = 0x60000000u, HOST_HIGH = 0x7A000000u;
 pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
 const char* g_dlls = nullptr;
 const char* g_work = nullptr;
+const char* g_stage = nullptr;
 bool g_faults = false;
 
 int protection(u32 prot) { return (prot & 1 ? PROT_READ : 0) | (prot & 2 ? PROT_WRITE : 0) | (prot & 4 ? PROT_EXEC : 0); }
@@ -63,6 +66,7 @@ bool protect(u8* at, u64 bytes, u32 prot) { return mprotect(at, bytes, protectio
 void unmap(u8* at, u64 bytes) { munmap(at, (bytes + PAGE - 1) & ~(PAGE - 1)); }
 
 void exit_process(u32 code) {
+    if (g_stage) stage::finish();
     fflush(stdout);
     fprintf(stderr, "exit status %d\n", static_cast<i32>(code));
     _exit(static_cast<int>(code & 0xFF));
@@ -376,6 +380,49 @@ struct Platform {
     u64 call(void* function, u64 a, u64 b, u64 c, void* top) { return pehost_call3(function, a, b, c, top); }
 };
 
+i64 pipe_make(u64, u64* reader, u64* writer) {
+    int two[2];
+    if (pipe2(two, O_NONBLOCK) != 0) return -1;
+    *reader = static_cast<u64>(two[0]);
+    *writer = static_cast<u64>(two[1]);
+    return 0;
+}
+i64 pipe_read(u64 h, void* to, u64 n) { return read(static_cast<int>(h), to, static_cast<size_t>(n)); }
+i64 pipe_write(u64 h, const void* from, u64 n) { return write(static_cast<int>(h), from, static_cast<size_t>(n)); }
+i64 io_wait(pehost::IoWait* e, u32 count, u64 ms) {
+    pollfd list[pehost::IO_WAIT_MAX];
+    for (u32 i = 0; i < count; ++i) list[i] = { static_cast<int>(e[i].handle), static_cast<short>((e[i].want & 1 ? POLLIN : 0) | (e[i].want & 2 ? POLLOUT : 0)), 0 };
+    const int n = poll(list, count, ms > 0x7FFFFFFF ? -1 : static_cast<int>(ms));
+    for (u32 i = 0; i < count; ++i) e[i].got = (list[i].revents & POLLIN ? 1u : 0u) | (list[i].revents & POLLOUT ? 2u : 0u) | (list[i].revents & (POLLHUP | POLLERR) ? 4u : 0u);
+    return n < 0 ? 0 : n;
+}
+
+u8* stage_map(u64 bytes) {
+    void* p = mmap(nullptr, static_cast<size_t>(bytes), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : static_cast<u8*>(p);
+}
+u8* stage_load(const char* path, u64* bytes) {
+    u8* text = whole_file(path, bytes);
+    if (!text) return nullptr;
+    u8* out = stage_map(*bytes + 1);
+    if (out) __builtin_memcpy(out, text, static_cast<size_t>(*bytes));
+    unmap(text, *bytes);
+    return out;
+}
+bool stage_save(const char* path, const u8* head, u64 head_bytes, const u8* body, u64 body_bytes) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    const bool fine = fwrite(head, 1, static_cast<size_t>(head_bytes), f) == head_bytes && fwrite(body, 1, static_cast<size_t>(body_bytes), f) == body_bytes;
+    return fclose(f) == 0 && fine;
+}
+u64 stage_now() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return static_cast<u64>(t.tv_sec) * 1000 + static_cast<u64>(t.tv_nsec) / 1000000;
+}
+constexpr stage::Door STAGE_DOOR{ &stage_map, [](u8* at, u64 bytes) { munmap(at, static_cast<size_t>(bytes)); }, &stage_now, [] { usleep(1000); }, &stage_load, &stage_save,
+                                  [](const char* text, u64 bytes) { (void)!write(1, text, static_cast<size_t>(bytes)); }, &exit_process };
+
 pehost::Runtime g_runtime;
 pehost::Prepared g_prepared;
 
@@ -415,6 +462,15 @@ void install(pehost::Runtime& r) {
     r.share_map = &share_map;
     r.share_close = &share_close;
     r.memory_limit = 128ull << 20;
+    if (!g_stage) return;
+    r.pipe_make = &pipe_make;
+    r.pipe_read = &pipe_read;
+    r.pipe_write = &pipe_write;
+    r.io_wait = &io_wait;
+    if (!stage::open(r, STAGE_DOOR, g_stage, "rust/canvas/data/letters.bin")) {
+        printf("the stage could not be opened\n");
+        exit(2);
+    }
 }
 
 }
@@ -427,6 +483,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--faults")) g_faults = true;
         else if (!strcmp(argv[i], "--dlls") && i + 1 < argc) g_dlls = argv[++i];
         else if (!strcmp(argv[i], "--work") && i + 1 < argc) g_work = argv[++i];
+        else if (!strcmp(argv[i], "--stage") && i + 1 < argc) g_stage = argv[++i];
         else if (!strcmp(argv[i], "--env") && i + 1 < argc && envs < 32) env[envs++] = argv[++i];
         else line = argv[i];
     }

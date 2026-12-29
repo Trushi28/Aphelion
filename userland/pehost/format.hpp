@@ -255,7 +255,7 @@ i64 format(S& sink, const char* f, VaList args, Style style = Style::Legacy) {
             sp.bits = 32;
             f += 3;
         } else if (f[0] == 'z' || f[0] == 't' || f[0] == 'j' || f[0] == 'I') {
-            sp.bits = 64;
+            sp.bits = f[0] == 'j' ? 64 : sizeof(uptr) * 8;
             ++f;
         }
         sp.conv = *f;

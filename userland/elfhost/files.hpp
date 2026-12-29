@@ -20,7 +20,7 @@ constexpr u64 RIGHT_ENUMERATE = 8;
 constexpr u64 RIGHT_DELEGATE = 256;
 constexpr u64 RIGHTS_ALL = lens::RIGHTS_ALL_BITS;
 
-enum class Kind : u8 { Free, Regular, Directory, PipeRead, PipeWrite, Console, Null, Zero, Random, Full, Event, Epoll, Terminal, Sound, Socket };
+enum class Kind : u8 { Free, Regular, Directory, PipeRead, PipeWrite, Console, Null, Zero, Random, Full, Event, Epoll, Terminal, Sound, Socket, Line, Sheet };
 
 struct Path {
     char text[PATH_CAP];
@@ -110,6 +110,12 @@ inline void close(File& f);
 
 }
 
+namespace panes {
+
+inline i64 open(File& f);
+
+}
+
 namespace fs {
 
 constexpr char SCRATCH[] = "tmp";
@@ -118,6 +124,7 @@ constexpr char HIDDEN[] = ".gone-";
 inline u64 g_work = 0;
 inline u64 g_library = 0;
 inline u64 g_delegate = 0;
+inline u64 g_panes = 0;
 inline constinit Path g_program{};
 inline constinit File g_files[MAX_FILES]{};
 inline constinit Lock g_files_lock{};
@@ -198,6 +205,8 @@ inline Kind device(const char* text) {
     if (same_text(text, "dev/full")) return Kind::Full;
     if (same_text(text, "dev/tty")) return Kind::Terminal;
     if (same_text(text, "dev/dsp")) return Kind::Sound;
+    if (g_panes && same_text(text, "dev/pane")) return Kind::Line;
+    if (g_panes && same_text(text, "dev/sheet")) return Kind::Sheet;
     if (same_text(text, "dev/random") || same_text(text, "dev/urandom")) return Kind::Random;
     return Kind::Free;
 }
@@ -340,9 +349,14 @@ inline void describe_device(Kind kind, Info* out) {
     u32 minor = kind == Kind::Null ? 3 : kind == Kind::Zero ? 5 : kind == Kind::Full ? 7 : 9;
     out->special = kind == Kind::Terminal ? 5u << 8 : (1u << 8) | minor;
     out->identity = kind == Kind::Terminal ? 20 : minor;
-    if (kind != Kind::Sound) return;
-    out->special = 14u << 8 | 3;
-    out->identity = 21;
+    if (kind == Kind::Sound) {
+        out->special = 14u << 8 | 3;
+        out->identity = 21;
+    }
+    if (kind == Kind::Line || kind == Kind::Sheet) {
+        out->special = 10u << 8 | (kind == Kind::Line ? 1 : 2);
+        out->identity = kind == Kind::Line ? 23 : 24;
+    }
 }
 
 inline bool scratch_made(const Path& path) {
@@ -621,7 +635,7 @@ private:
     File* file_;
 };
 
-constexpr bool is_stream(Kind k) { return k == Kind::PipeRead || k == Kind::PipeWrite || k == Kind::Console || k == Kind::Event || k == Kind::Epoll || k == Kind::Terminal || k == Kind::Sound || k == Kind::Socket; }
+constexpr bool is_stream(Kind k) { return k == Kind::PipeRead || k == Kind::PipeWrite || k == Kind::Console || k == Kind::Event || k == Kind::Epoll || k == Kind::Terminal || k == Kind::Sound || k == Kind::Socket || k == Kind::Line || k == Kind::Sheet; }
 
 inline u8 index_of(const File* f) { return static_cast<u8>(f - g_files); }
 
@@ -745,8 +759,8 @@ inline i64 finish_open(Process& p, const Path& path, const Place& place, const I
         if (handle) os::handle_close(handle);
         return ENFILE;
     }
-    if (f->kind == Kind::Sound) {
-        const i64 e = snd::open(*f);
+    if (f->kind == Kind::Sound || f->kind == Kind::Line || f->kind == Kind::Sheet) {
+        const i64 e = f->kind == Kind::Sound ? snd::open(*f) : panes::open(*f);
         if (e) {
             release(f);
             return e;
@@ -1041,7 +1055,10 @@ inline i64 info_of(File& f, Info* out) {
             out->links = 1;
             out->identity = f.identity;
             return 0;
-        default: describe_device(f.kind, out); return 0;
+        default:
+            describe_device(f.kind, out);
+            if (f.kind == Kind::Sheet) out->size = f.position;
+            return 0;
     }
 }
 

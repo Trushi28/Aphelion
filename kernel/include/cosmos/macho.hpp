@@ -170,7 +170,7 @@ struct Range {
     u32 bytes = 0;
 };
 
-enum class Section : u8 { Initializers, InitializerOffsets, Terminators, ThreadVariables, ThreadData, ThreadZero };
+enum class Section : u8 { Initializers, InitializerOffsets, Terminators, ThreadVariables, ThreadData, ThreadZero, Classes, Categories, Selectors, Protocols, Unwind, Frames, Stubs };
 
 struct Special {
     Section kind = Section::Initializers;
@@ -247,7 +247,20 @@ inline Status add_section(Image& m, const u8* p, const Segment& s) {
         case 0x11: x.kind = Section::ThreadData; break;
         case 0x12: x.kind = Section::ThreadZero; break;
         case 0x13: x.kind = Section::ThreadVariables; break;
-        default: return Status::Ok;
+        case 0x08: x.kind = Section::Stubs; break;
+        default: {
+            struct Named {
+                const char* name;
+                Section kind;
+            };
+            constexpr Named NAMED[] = { { "__objc_classlist", Section::Classes }, { "__objc_catlist", Section::Categories }, { "__objc_selrefs", Section::Selectors }, { "__objc_protolist", Section::Protocols },
+                                        { "__unwind_info", Section::Unwind }, { "__eh_frame", Section::Frames } };
+            const Named* found = nullptr;
+            for (const Named& n : NAMED)
+                if ((type == 0 || type == 5 || type == 11) && name_is(p, n.name)) found = &n;
+            if (!found) return Status::Ok;
+            x.kind = found->kind;
+        }
     }
     x.address = get64(p + 32);
     x.bytes = get64(p + 40);
@@ -255,7 +268,7 @@ inline Status add_section(Image& m, const u8* p, const Segment& s) {
     if (x.bytes == 0) return Status::Ok;
     if (m.specials == MAX_SPECIAL || x.align > 14 || !s.mapped) return Status::BadSection;
     if (x.address < s.address || x.bytes > s.bytes || x.address - s.address > s.bytes - x.bytes) return Status::BadSection;
-    u32 unit = x.kind == Section::ThreadVariables ? 24 : x.kind == Section::InitializerOffsets ? 4 : x.kind == Section::ThreadData || x.kind == Section::ThreadZero ? 1 : 8;
+    u32 unit = x.kind == Section::ThreadVariables ? 24 : x.kind == Section::InitializerOffsets ? 4 : x.kind == Section::ThreadData || x.kind == Section::ThreadZero || x.kind == Section::Unwind || x.kind == Section::Frames || x.kind == Section::Stubs ? 1 : 8;
     if (x.bytes % unit || x.address % (unit == 24 ? 8 : unit)) return Status::BadSection;
     m.special[m.specials++] = x;
     return Status::Ok;

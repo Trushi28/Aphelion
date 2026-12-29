@@ -1,6 +1,8 @@
 #pragma once
 #include "text.hpp"
 
+#pragma GCC push_options
+#pragma GCC optimize("O2")
 namespace mach::memory {
 
 constexpr u64 HEAD = 16;
@@ -283,3 +285,4 @@ inline char* strndup(const char* s, u64 n) {
 inline char* strdup(const char* s) { return strndup(s, strlen(s)); }
 
 }
+#pragma GCC pop_options

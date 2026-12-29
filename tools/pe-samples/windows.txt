@@ -1,0 +1,355 @@
+== classes
+registered 1 twice 0 error 1410
+found 1 extra 16 8 proc 1 brush 6
+missing 0 error 1411
+own 1 1 1
+by number 1 name 5 pla cut 3 pla atom 1
+extra 0 77 0 beyond 0 error 1413 class 0 9
+in use 0 error 1412
+gone 0 error 0
+unknown class 0 error 1411
+== a hidden window
+  W nccreate
+  W nccalcsize 0
+  W create
+  W size 0 200,100
+  W move
+== shown
+  W show 1
+  W changing 43
+  W activateapp 1
+  W ncactivate 1
+  W activate 1
+  W setfocus
+  W changed 47
+== a child
+  a nccreate
+  a nccalcsize 0
+  a create
+  a size 0 50,40
+  a move
+  W parentnotify 1
+  a show 1
+  a changing 57
+  a changed 57
+== another child, over it
+  b nccreate
+  b nccalcsize 0
+  b create
+  b size 0 50,40
+  b move
+  W parentnotify 1
+  b show 1
+  b changing 57
+  b changed 57
+== moved
+  a changing 5
+  a changed 5
+  a move
+== moved and bigger
+  b changing 14
+  b nccalcsize 1
+  b changed 14
+  b move
+  b size 0 60,30
+== same place
+  b changing 14
+== focus
+  W killfocus
+  a setfocus
+  a killfocus
+  b setfocus
+focus 1
+== disabled
+  b cancelmode
+  b killfocus
+  b enable 0
+focus 1 enabled 0
+  b enable 1
+== named
+  a settext
+  a gettext
+name 7 Another long 7  a gettext
+ cut 3 Ano
+== hidden
+  a show 0
+  a changing 97
+  a changed 97
+visible 0 1
+== style
+  b stylechanging -16
+  b stylechanged -16
+  b changing 27
+  b nccalcsize 1
+  b changed 27
+  b move
+  b size 0 58,28
+inside 58 28
+== child destroyed
+  W parentnotify 2
+  a destroy
+  a ncdestroy
+== hidden window
+  W show 0
+  W changing 83
+  W changed 87
+  W ncactivate 0
+  W activate 0
+  W activateapp 0
+== closed
+  W close
+  W destroy
+  b destroy
+  b ncdestroy
+  W ncdestroy
+left 0 0
+== order of windows
+born: a b c d
+c on top: c a b d
+c after d: a b d c
+b brought up: b a d c
+b at the bottom: a d c b
+at 15 15 a at 199 99 1 beyond 1
+first 1 last 1 owner 1 parent 1 item 1 none 1
+child 1 0 of itself 0
+found 1 next 1 nothing 1
+mapped 25 25 rect 30 30 60 60
+moved to 1 parent 1 root 1 up 1
+a went away: d c b
+prop 5 other 0 removed 5 then 0
+id 100 q data 0 44 style 50000000 94000000 class 5
+== painting
+nothing to do 0 0 0 0 0
+something 1 10 5 60 30 region 3
+less 10 15 60 30
+  W paint
+  W erase
+    part 10 15 60 30 erase 0
+again
+whole window
+  W paint
+  W erase
+    part 0 0 200 100 erase 0
+  a paint
+  a erase
+    part 0 0 50 40 erase 0
+with children
+  W paint
+  W erase
+    part 0 0 200 100 erase 0
+  a paint
+  a erase
+    part 0 0 50 40 erase 0
+only told
+taken back
+dc 0 0 200 100 window 1
+in the child 000000 outside ffffffff
+over the child 000000
+scrolled 1 0 90 200 100 to paint 1 0 90 200 100
+== messages
+only one kind 1 2 looked at 1 1 got 1 got 3 empty 1
+posted first 1 7 then quit 0 6 1
+to the thread 8 1
+own answer 8 inside 0 outside 0
+nobody 0 error 1400
+named 1 same 1 other 1
+timer 3 message 1 id 3 stopped 0 again 1
+tick 1 1
+named timer 1 stopped 1
+answer 42 asked from outside 1 in time 1 8
+thread heard 0 11 window 0
+thread heard 1 12 window 0
+thread quits with 13
+thread ended with 5
+waited 1 woken 0 status 1
+died with its window 1
+== keys
+  W keydown 65
+  W keydown 37
+  W keydown 13
+  W keyup 65
+  W char 97
+  W char 13
+table 1 of 3 copy 2
+  W command 301 code 1
+taken 1
+  W command 303 code 1
+taken 1
+taken 0
+gone 1
+== buttons
+codes 2020 2000 2040
+  W killfocus
+  W command 112 code 0 from a control
+check 1 0 three 1 2 0 1
+radio 0 1 0 1 then 0 0 1 1 set 1 0 0 1 box 1 state 1
+mouse
+pressed c captured 1
+outside 8
+let go outside
+  W command 112 code 0 from a control
+space
+  W command 112 code 0 from a control
+== one line of text
+born: [hello world] 0-0
+  W command 101 code 1024 from a control
+  W command 101 code 768 from a control
+set: [abc def] 0-0
+selected: [abc def] 4-7
+  W command 101 code 1024 from a control
+  W command 101 code 768 from a control
+replaced: [abc X] 5-5
+undo 1 1
+undone: [abc def] 4-7
+all: [abc def] 0-7
+typed: [new] 3-3
+back: [ne] 2-2
+home: [ne] 0-0
+delete: [e] 0-0
+right: [e] 1-1
+enter: [e] 1-1
+  W command 101 code 1024 from a control
+  W command 101 code 768 from a control
+  W command 101 code 1024 from a control
+  W command 101 code 768 from a control
+  W command 101 code 1281 from a control
+  W command 101 code 1024 from a control
+  W command 101 code 768 from a control
+  W command 101 code 1281 from a control
+  W command 101 code 1024 from a control
+  W command 101 code 768 from a control
+  W command 101 code 1281 from a control
+  W command 101 code 1024 from a control
+  W command 101 code 768 from a control
+limited: [e12] 3-3
+limit 3 changed 1 0 code 89
+read only: [e12] 3-3
+cut: [cut out] 4-4
+pasted twice: [me me cut out] 6-6
+backwards: [me me cut out] 1-3
+too far: [me me cut out] 2-13
+none: [me me cut out] 13-13
+numbers: [123] 3-3
+sign 1 text 6
+== many lines
+born: [one</two two</</four] 0-0
+lines 4 0 5 14 16 -1 lengths 3 7 0 from 0 1 3
+line 7 two two
+down: [one</two two</</four] 14-14
+down again: [one</two two</</four] 16-16
+end: [one</two two</</four] 20-20
+enter: [one</two two</</four</f] 23-23
+up: [one</two two</</four</f] 14-14
+back over an end: [one</two two</four</f] 12-12
+lines 4 code 8d
+== lists
+at 0 0 1 0 end 4
+sorted: zoo apple Orange pear mango (at -1)
+chosen 2
+found 2 whole -1 select 3 wrong -1
+after a wrong one: zoo apple Orange pear* mango (at 3)
+  W killfocus
+  W command 108 code 4 from a control
+keys
+  W command 108 code 1 from a control
+  W command 108 code 1 from a control
+after keys: zoo apple Orange pear mango* (at 4)
+data 55 long 6 deleted 4 data 55 wrong -1 empty 0
+many: n0 n1* n2* n3 n4* n5 (at 4)
+count 3 items 3: 1 2 4
+none: n0 n1 n2 n3 n4 n5 (at 4)
+== combo boxes
+count 4 at -1 set 2
+text item 2
+  W command 108 code 5 from a control
+  W command 107 code 3 from a control
+  W command 107 code 9 from a control
+  W command 107 code 1 from a control
+at 3 find 1 select 0 delete 3 at -1 open 0 1 0
+drop
+  W command 107 code 7 from a control
+down
+  W command 107 code 1 from a control
+down
+  W command 107 code 1 from a control
+enter
+  W command 107 code 9 from a control
+  W command 107 code 8 from a control
+at 2, drop
+  W command 107 code 7 from a control
+up
+  W command 107 code 1 from a control
+escape
+  W command 107 code 10 from a control
+  W command 107 code 8 from a control
+at 1, drop
+  W command 107 code 7 from a control
+  W command 107 code 1 from a control
+closed
+  W command 107 code 10 from a control
+  W command 107 code 8 from a control
+at 0
+at -1 text second edit 1
+== scroll bars
+set 90 at 90 was 90 range 0 99 got 1 0 99 10 40
+room 183 without a bar 200 with the other 200 1
+control 0 4
+== menus
+items 2 5 ids 101 0 104 4294967295
+states 0 1 8 803 510 none ffffffff
+text 12 Deep deep 4 Deep
+checked 0 8 ffffffff enabled 1 0
+radio 0 208 0
+info 1 id 102 state 8 type 200 sub 0 long 5 &Save
+inserted 1 at 105 changed 1 102 removed 1 count 5 sub 1 none 1
+set 1 got 1 menu 1 no menu 0
+gone with the window 0 0
+== dialogs
+told 5 focus first 1 nobody has it 1 number 42 1command 12 1024
+command 12 768
+ -7
+command 12 256
+focus 12 checked 0
+focus 1 default 0 selected 20000
+tab 13 back 2 past the dead one 12
+focus 12 checked 0
+command 1 0
+command 12 512
+command 13 0
+focus 13 checked 1
+focus 13 checked 1
+command 1 0
+command 2 0
+focus 13 checked 1
+command 1 0
+focus 13 checked 1
+command 1 0
+command 2 0
+focus 13 checked 1
+ended with 77 owner enabled 1
+without words 1 title 4 label   owner 1 item 7 [#32770] class 6 #32770
+gone with its owner 1
+== hooks and other people's windows
+  hook create
+  hook activate
+  hook focus
+  hook destroy
+unhooked 0 again 1
+text changed on the way
+wide 18 kinds 0 0
+name wide name
+== clipboard
+open 1 empty 1 closed 1 owner 1
+there 1 wide 1 picture 0
+  W renderformat 1
+late late
+name of a kind 1 same 1
+  W destroyclipboard
+== pair
+in front 1 focus 1 first woken 1 second woken 1 asleep 1
+== pair, the first one painted
+in front 1 focus 1 first woken 1 second woken 1 asleep 1
+== pair, then busy
+in front 1 focus 1 first woken 1 second woken 1 asleep 1
+windows done parts=33
+stage: 1 orders, 0 failed

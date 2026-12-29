@@ -45,6 +45,11 @@ struct Start {
 };
 inline constinit Start g_start{};
 
+/// What the frameworks add: names they know without listing them, and the classes inside an image.
+inline constinit const void* (*g_framework_name)(const char*) = nullptr;
+inline constinit void (*g_take_module)(const Module&) = nullptr;
+inline constinit void (*g_load_module)(const Module&) = nullptr;
+
 struct Turn {
     Turn() {
         u32 me = self()->id;
@@ -153,9 +158,15 @@ inline bool open_image(Module& m) {
 
 inline bool is_system_library(const char* name) {
     if (strncmp(name, "/usr/lib/system/", 16) == 0) return true;
-    if (strncmp(name, "/System/Library/Frameworks/CoreFoundation.framework/", 52) == 0) return true;
+    if (strncmp(name, "/System/Library/Frameworks/", 27) == 0) {
+        for (const char* known : { "CoreFoundation", "Foundation", "AppKit", "Cocoa", "CoreGraphics", "QuartzCore", "CoreText", "ApplicationServices" }) {
+            const u64 n = strlen(known);
+            if (strncmp(name + 27, known, n) == 0 && strncmp(name + 27 + n, ".framework/", 11) == 0) return true;
+        }
+        return false;
+    }
     if (strncmp(name, "/usr/lib/lib", 12) != 0) return false;
-    for (const char* known : { "System", "c.dylib", "m.dylib", "pthread.dylib", "dl.dylib", "info.dylib", "resolv", "util.dylib", "dbm.dylib", "poll.dylib", "proc.dylib" })
+    for (const char* known : { "System", "c.dylib", "m.dylib", "pthread.dylib", "dl.dylib", "info.dylib", "resolv", "util.dylib", "dbm.dylib", "poll.dylib", "proc.dylib", "objc.A.dylib", "objc.dylib" })
         if (strncmp(name + 12, known, strlen(known)) == 0) return true;
     return false;
 }
@@ -299,6 +310,13 @@ struct Stubs {
     ~Stubs() { seal(); }
 };
 
+/// Names of the frameworks: a program that never calls the missing one may still run.
+inline bool may_wait(const char* name) {
+    for (const char* first : { "_NS", "_CF", "_CG", "_CT", "_CA", "_UT", "_objc_", "_dispatch_", "_class_", "_LS", "_AX", "_IO", "_Sec" })
+        if (strncmp(name, first, strlen(first)) == 0) return true;
+    return false;
+}
+
 struct Missing {
     const char* name[MISSING];
     u32 count = 0;
@@ -350,15 +368,32 @@ inline bool fix_image(Module& m) {
         }
         return last;
     };
+    auto called = [&](u64 slot) {
+        for (u32 k = 0; k < i.specials; ++k) {
+            const macho::Special& s = i.special[k];
+            if (s.kind != macho::Section::Stubs) continue;
+            for (u64 at = s.address; at + 6 <= s.address + s.bytes; ++at) {
+                i32 away;
+                memcpy(&away, word(at + 2), 4);
+                if (word(at)[0] == 0xFF && word(at)[1] == 0x25 && at + 6 + static_cast<u64>(static_cast<i64>(away)) == slot) return true;
+            }
+        }
+        return false;
+    };
+    auto later = [&](const char* name, bool always, u64 slot) -> Found {
+        if (g_framework_name && !always && !called(slot))
+            if (const void* at = g_framework_name(name)) return { at, true };
+        if (!always && !may_wait(name)) return {};
+        void* stub = stubs.make(name);
+        room &= stub != nullptr;
+        return { stub, true };
+    };
     auto bind = [&](macho::BindKind kind) {
         return [&, kind](const macho::Bind& b) {
             Found f = look(b.name, b.ordinal);
+            if (!f.found && !b.weak_import && kind != macho::BindKind::Weak) f = later(b.name, kind == macho::BindKind::Lazy, b.address);
             if (f.found) {
                 put(b.address, reinterpret_cast<u64>(f.address) + static_cast<u64>(b.addend));
-            } else if (kind == macho::BindKind::Lazy && !b.weak_import) {
-                void* stub = stubs.make(b.name);
-                room &= stub != nullptr;
-                put(b.address, lx::at(stub));
             } else if (b.weak_import) {
                 put(b.address, 0);
             } else if (kind == macho::BindKind::Now) {
@@ -382,6 +417,7 @@ inline bool fix_image(Module& m) {
                 macho::Import want;
                 if (!macho::chain_import(i, c, l.import, &want)) return false;
                 Found f = look(want.name, want.ordinal);
+                if (!f.found && !want.weak_import) f = later(want.name, false, l.address);
                 if (f.found) put(l.address, reinterpret_cast<u64>(f.address) + static_cast<u64>(want.addend + l.addend));
                 else if (want.weak_import) put(l.address, 0);
                 else missing.add(want.name);
@@ -484,6 +520,7 @@ inline void start_module(Module& m) {
     m.started = true;
     for (u32 i = 0; i < m.image.dylibs; ++i)
         if (m.library[i] && m.library[i] != &g_system) start_module(*m.library[i]);
+    if (g_load_module) g_load_module(m);
     using Run = void (*)(i32, char**, char**, char**, void*);
     for (u32 i = 0; i < m.image.specials; ++i) {
         const macho::Special& s = m.image.special[i];
@@ -528,6 +565,7 @@ inline Module* add(const char* path, const char* name) {
     if (!m) return nullptr;
     bool ok = g_modules == first || add_libraries(first);
     for (u32 n = first; ok && n < g_modules; ++n) ok = fix_image(*g_module[n]) && set_up_locals(*g_module[n]);
+    for (u32 n = first; ok && g_take_module && n < g_modules; ++n) g_take_module(*g_module[n]);
     for (u32 n = first; ok && n < g_modules; ++n) ok = protect_image(*g_module[n]);
     if (ok) return m;
     while (g_modules > first) {

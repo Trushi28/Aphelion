@@ -1,0 +1,8 @@
+look 1280 800 100
+wait 50
+looks? a130b3a8
+on pane
+title? Drawing
+size? 330 370
+leaves? 0
+close

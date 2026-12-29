@@ -1,5 +1,5 @@
 #pragma once
-#include "entry.hpp"
+#include "kinds.hpp"
 
 namespace mach {
 
@@ -18,10 +18,11 @@ inline constinit const RuneLocale* g_runes_now = &g_runes;
 
 const dyld::Export g_exports[] = {
 #include "exports.inc"
+#include "frameworks.inc"
 };
 
 constexpr u32 EXPORTS = sizeof(g_exports) / sizeof(g_exports[0]);
-constexpr u32 EXPORT_SLOTS = 4096;
+constexpr u32 EXPORT_SLOTS = 8192;
 static_assert(EXPORTS * 2 < EXPORT_SLOTS);
 inline constinit u16 g_export_slot[EXPORT_SLOTS] = {};
 
@@ -48,6 +49,9 @@ inline const void* dyld::find_system(const char* name) {
         const Export& e = g_exports[g_export_slot[at] - 1];
         if (strcmp(e.name, name) == 0) return e.address;
     }
+    if (const void* at = oc::class_symbol(name)) return at;
+    for (const oc::Constant* c = oc::g_constants; c; c = c->next)
+        if (*name == '_' && strcmp(c->name, name + 1) == 0) return &c->value;
     return nullptr;
 }
 

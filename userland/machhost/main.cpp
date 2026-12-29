@@ -150,6 +150,7 @@ inline constinit char g_marks[4][PATH_MAX + 32] = {};
     g_environ = env;
     start_main_thread(lx::at(stack));
     start_streams();
+    oc::start_frameworks();
     random_bytes(&g_guard, sizeof(g_guard));
     g_guard &= ~0xFFull;
     if (!index_exports()) refuse("its table of functions names one twice");

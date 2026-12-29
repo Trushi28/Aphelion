@@ -368,10 +368,8 @@ It asks for functions of libraries that belong to a Windows desktop. `userland/p
 | dates and times in words | real, in US English (`calendar.hpp`) |
 | `wsprintfW`, identifiers, keyboard tables, movable memory, `PeekNamedPipe` | real |
 | the user's folders | `C:\Profile` with `AppData\Local`, `AppData\Roaming`, `Documents`, `Desktop` and `Saved Games`, and `C:\ProgramData`. `C:` is the constellation the program works in; a folder is made when it is first asked for. |
-| the clipboard | works inside one program; it is not shared |
-| a message box | its title and text are printed. A box with only an OK button counts as answered; a question returns 0, the documented failure. |
-| the registry | no key exists |
-| windows, monitors, device contexts, fonts | there are none, and the calls say so |
+| the clipboard | text is shared with every window on Aphelion; other kinds stay inside the program |
+| windows, message boxes, fonts, the registry | real, see [Windows and controls](#windows-and-controls-done). Without a screen for windows a message box is printed: one with only an OK button counts as answered, a question returns 0, the documented failure. |
 | sounds | real, see below |
 | opening a web page (`ShellExecuteA`) | "no program for this" |
 | `dbghelp.dll` | a program linked to it starts, but every call fails; `LoadLibrary` does not find it |
@@ -387,7 +385,7 @@ A program's own path is `C:\name.exe` when that file really is in the folder it 
 Limits:
 
 - `waveOutSetVolume` takes the louder of the two sides; there is no balance. The volume belongs to the program and does not change the Desk's loudness.
-- Reports to a window or a thread (`CALLBACK_WINDOW`, `CALLBACK_THREAD`) are refused, as there are no windows yet.
+- Reports to a window or a thread (`CALLBACK_WINDOW`, `CALLBACK_THREAD`) are refused.
 - `PlaySound` does not know resources or the names of system sounds, and plays no default sound for a missing file.
 - A sound of less than two seconds from `PlaySound` is heard but not listed among the voices.
 - No recording (`waveIn`), no MIDI, no DirectSound, XAudio2 or WASAPI. Many games use one of those.
@@ -424,12 +422,38 @@ What had to be written anew is what the two worlds do differently:
 
 The host sits at `0x7A000000`; programs and their memory lie below it. `docs/pe32-supported.txt` is the list of functions, made by the same rule as the 64-bit one, and `peinfo --supported32` reads it. `make test-pehost32` runs the 32-bit samples on Linux, and the boot self-test, the shell, sound and network lanes run them on Aphelion.
 
-Not there: windows and graphics, as for 64-bit programs, and 16-bit code.
+Not there: 16-bit code.
+
+### Windows and controls (done)
+
+A Windows program can open windows. Each one is an ordinary window of Cornea, with Aphelion's bar around it, and lies beside native ones. Nothing of Windows is copied: the controls are drawn anew in Aphelion's look, with its letters, and the messages behind them follow the documentation.
+
+| Part | Files |
+| --- | --- |
+| drawing: pens, brushes, regions, bitmaps, text, all 256 raster operations | `region.hpp`, `letters.hpp`, `gdi.hpp`, `dib.hpp`, `gdi32.hpp` |
+| windows, messages, hooks, timers, focus, scroll bars, menus | `pane.hpp`, `windows.hpp`, `input.hpp`, `frames.hpp`, `menus.hpp`, `user32.hpp` |
+| buttons, labels, text fields, lists, combo boxes, status bar, progress bar, slider | `controls.hpp`, `edit.hpp`, `lists.hpp`, `tools.hpp`, `look.hpp` |
+| dialogs, message boxes, Open, Save as, Find, Replace, Font, Colour | `dialogs.hpp`, `filebox.hpp` |
+| clipboard, resources, settings, text and path functions | `clip.hpp`, `resources.hpp`, `settings.hpp`, `words.hpp` |
+
+- **Where a window is.** A program is told a place on the screen that Cornea never sees: windows go where the user puts them. Menus, open lists and tips are leaves of their window (see [RING3.md](RING3.md)).
+- **Sharpness.** A program that says it knows about scaled screens draws in real points. All others draw as at 100 %, and their picture is enlarged.
+- **Settings.** The registry is a file anybody can read, `C:\Profile\settings.reg`, in the text form `regedit` writes. It holds only what programs put there. Two programs that write at the same time do not lose each other's keys.
+- **Files.** `C:\` is the constellation the program works in, so Open and Save as cannot leave it.
+
+Three programs written for this, `drawing.c`, `windows.c` and `extras.c`, print what every call did: 950 lines in all. The same files ran under Wine, and both sizes say the same on Aphelion, line for line. `notes.c` is a small application and `boxes.c` opens the dialogs; `make test-pehost` and `make test-pehost32` play them with keys and clicks from the `.play` files next to them, on a stand-in for Cornea (`tools/pehost_stage.hpp`). The session `apps` of `tools/ci-halo.sh` starts the first four from Halo's line on Aphelion itself. Wine's own Notepad, Minesweeper and Clock were tried by hand and work; they are not part of the repository.
+
+Limits:
+
+- No Direct3D, OpenGL, GDI+ or Direct2D, so no game that draws with them. No COM objects, no OLE, no drag and drop, no printing.
+- Of the common controls there are the status bar, the progress bar and the slider. Toolbars, tabs, trees, list views and property sheets are missing; a program that creates one gets an error.
+- The fonts are Aphelion's two, whatever name is asked for; fonts from files or from the program are not loaded. Widths differ from Windows, so text may break elsewhere.
+- Windows cannot be layered, transparent or cut to a shape; those calls are taken and change nothing. A program can neither minimise nor maximise its window. It can bring one of its windows before another of its own, but never before those of other programs. There is no icon beside the clock.
+- Templates and hooks for the file, find, font and colour dialogs are ignored, and one file is chosen at a time. Services, permissions and other users' settings do not exist in the registry.
+- The keyboard is a US one, and nothing composes Chinese, Japanese or Korean.
 
 ## Next
 
-- Goal after the whole Windows section: a small game on Aphelion (snake, then pacman). It needs keyboard input and a clock and a drawing surface for ring 3, none of which exist yet; see the roadmap.
-
 - W2 and W3: done, see above. The host runs freestanding `kernel32` programs and MinGW C programs that use the subset in W3.
 - W4: done, see above (a generated supported list and a ranked coverage report). Not done: recording missing imports on the machine itself; the host still logs them to the console at refusal.
-- W5a: done, see above (API-set names, `ucrtbase.dll`, built-in `LoadLibrary`). W5b: done, see above (DLL files, `DllMain`, forwarders, per-DLL TLS, a directory handle for the host). W5c: done, see above (real MSVC binaries, `vcruntime140`, the second kernel32 layer, a clock call, read-only files and directory listing). W5d is a milestone to fix the limits that have accumulated across W1 to W5c (see the roadmap): W5d.1 to W5d.7 are done, see above. The programs with windows come later in the plan.
+- W5a: done, see above (API-set names, `ucrtbase.dll`, built-in `LoadLibrary`). W5b: done, see above (DLL files, `DllMain`, forwarders, per-DLL TLS, a directory handle for the host). W5c: done, see above (real MSVC binaries, `vcruntime140`, the second kernel32 layer, a clock call, read-only files and directory listing). W5d is a milestone to fix the limits that have accumulated across W1 to W5c (see the roadmap): W5d.1 to W5d.7 are done, see above. Programs with windows: done, see above.

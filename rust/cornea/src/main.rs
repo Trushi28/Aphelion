@@ -12,7 +12,7 @@ use aphelion::channel::{Channel, Message};
 use aphelion::io::Stream;
 use aphelion::shared::Shared;
 use aphelion::{Error, Handle, Ready, Result, Start, Watch, println, time, wait_any};
-use canvas::talk::{Ask, Say, Tell, Touch};
+use canvas::talk::{Ask, LOOK, Say, Tell, Touch};
 use canvas::{LETTERS, Letters, Writer};
 use core::time::Duration;
 use cornea::sense;
@@ -35,6 +35,21 @@ struct Guest {
     memory: Option<Shared>,
     post: VecDeque<Tell>,
     letters: Option<Handle>,
+    kept: Option<Handle>,
+}
+
+/// What somebody copied last.
+#[derive(Default)]
+struct Kept {
+    text: Option<Shared>,
+    bytes: u32,
+    turn: u32,
+}
+
+enum Heard {
+    Fine,
+    Wrong,
+    Grown(Guest),
 }
 
 fn is_passing(t: &Tell) -> bool {
@@ -59,7 +74,11 @@ impl Guest {
 
     fn send(&mut self) -> bool {
         while let Some(t) = self.post.front() {
-            let handles = if matches!(t, Tell::Open { .. }) { self.letters.take().into_iter().collect() } else { Vec::new() };
+            let handles = match t {
+                Tell::Open { .. } => self.letters.take().into_iter().collect(),
+                Tell::Kept { .. } => self.kept.take().into_iter().collect(),
+                _ => Vec::new(),
+            };
             match self.talk.send(&t.write(), handles) {
                 Ok(()) => drop(self.post.pop_front()),
                 Err(Error::NotReady) => return self.post.len() < MOST_WAITING,
@@ -87,6 +106,7 @@ struct Cornea<'a> {
     senses: Stream,
     sheet: Shared,
     letters: Shared,
+    kept: Kept,
     pixels: usize,
     size: (i32, i32),
     due: u64,
@@ -112,9 +132,16 @@ impl Cornea<'_> {
                 Err(e) => return Err(e),
             };
             let mut handles = message.handles.into_iter();
-            let (Some(ask), Some(talk), None) = (Ask::read(&message.bytes), handles.next().and_then(Channel::from_handle), handles.next()) else { continue };
+            let (Some(talk), None) = (handles.next().and_then(Channel::from_handle), handles.next()) else { continue };
+            if message.bytes == LOOK {
+                let (w, h) = self.stage.space_for_windows();
+                let answer = Tell::Look { w: w as u16, h: h as u16, scale: self.stage.scale() };
+                let _ = talk.send(&answer.write(), self.letters.share_to_read().into_iter().collect());
+                continue;
+            }
+            let Some(ask) = Ask::read(&message.bytes) else { continue };
             match self.stage.open(&ask) {
-                Some(id) => self.guests.push(Guest { id, trusted, talk, memory: None, post: VecDeque::new(), letters: self.letters.share_to_read().ok() }),
+                Some(id) => self.guests.push(Guest { id, trusted, talk, memory: None, post: VecDeque::new(), letters: self.letters.share_to_read().ok(), kept: None }),
                 None => drop(talk.send(&Tell::Ended(String::from("there are too many windows")).write(), Vec::new())),
             }
         }
@@ -154,20 +181,25 @@ impl Cornea<'_> {
     }
 
     fn hear(&mut self) {
-        let mut left = Vec::new();
+        let (mut left, mut grown) = (Vec::new(), Vec::new());
         for g in &mut self.guests {
             for _ in 0..PATIENCE {
-                let fine = match g.talk.try_receive() {
-                    Ok(m) => obey(&mut self.stage, g, m, self.pixels),
+                let heard = match g.talk.try_receive() {
+                    Ok(m) => obey(&mut self.stage, &mut self.kept, g, m, self.pixels),
                     Err(Error::NotReady) => break,
-                    Err(_) => false,
+                    Err(_) => Heard::Wrong,
                 };
-                if !fine {
-                    left.push(g.id);
-                    break;
+                match heard {
+                    Heard::Fine => {}
+                    Heard::Grown(leaf) => grown.push(leaf),
+                    Heard::Wrong => {
+                        left.push(g.id);
+                        break;
+                    }
                 }
             }
         }
+        self.guests.append(&mut grown);
         self.drop_guests(&left);
     }
 
@@ -270,18 +302,58 @@ impl Cornea<'_> {
     }
 }
 
-fn obey(stage: &mut Stage<'_>, g: &mut Guest, m: Message, most: usize) -> bool {
-    let Some(say) = Say::read(&m.bytes) else { return false };
+/// Copies the text, so that the program it came from can end or change it.
+fn keep(kept: &mut Kept, from: Handle, bytes: u32) -> Option<()> {
+    let theirs = Shared::open(from).ok().filter(|s| s.len() >= bytes as usize)?;
+    let mut text = vec![0; bytes as usize];
+    theirs.read(0, &mut text);
+    core::str::from_utf8(&text).ok()?;
+    let ours = Shared::new(text.len().max(1)).ok()?;
+    ours.write(0, &text);
+    *kept = Kept { text: Some(ours), bytes, turn: kept.turn.wrapping_add(1) };
+    Some(())
+}
+
+fn obey(stage: &mut Stage<'_>, kept: &mut Kept, g: &mut Guest, m: Message, most: usize) -> Heard {
+    let Some(say) = Say::read(&m.bytes) else { return Heard::Wrong };
     if matches!(say, Say::Order(_)) && !g.trusted {
-        return false;
+        return Heard::Wrong;
     }
-    if let Say::Sheet { w, h } = say {
-        let pixels = w as usize * h as usize;
-        let memory = m.handles.into_iter().next().filter(|_| pixels <= most).and_then(|o| Shared::open(o).ok()).filter(|s| s.len() / 4 >= pixels);
-        if memory.is_none() {
-            return false;
+    let given = m.handles.into_iter().next();
+    match say {
+        Say::Sheet { w, h } => {
+            let pixels = w as usize * h as usize;
+            let memory = given.filter(|_| pixels <= most).and_then(|o| Shared::open(o).ok()).filter(|s| s.len() / 4 >= pixels);
+            if memory.is_none() {
+                return Heard::Wrong;
+            }
+            g.memory = memory;
         }
-        g.memory = memory;
+        Say::Leaf(leaf) => {
+            let Some(talk) = given.and_then(Channel::from_handle) else { return Heard::Wrong };
+            return match stage.open_leaf(g.id, &leaf) {
+                Some(id) => Heard::Grown(Guest { id, trusted: false, talk, memory: None, post: VecDeque::new(), letters: None, kept: None }),
+                None => {
+                    let _ = talk.send(&Tell::Ended(String::from("there are too many windows")).write(), Vec::new());
+                    Heard::Fine
+                }
+            };
+        }
+        Say::Keep { bytes } => {
+            let Some(from) = given else { return Heard::Wrong };
+            if stage.is_front(g.id) && keep(kept, from, bytes).is_none() {
+                return Heard::Wrong;
+            }
+            return Heard::Fine;
+        }
+        Say::Fetch => {
+            let text = kept.text.as_ref().filter(|_| stage.is_front(g.id)).and_then(|t| t.share_to_read().ok());
+            let bytes = if text.is_some() { kept.bytes } else { 0 };
+            g.kept = text;
+            stage.tell(g.id, Tell::Kept { turn: kept.turn, bytes });
+            return Heard::Fine;
+        }
+        _ => {}
     }
     let memory = &g.memory;
     stage.say(g.id, say, &mut |at, row| {
@@ -289,7 +361,7 @@ fn obey(stage: &mut Stage<'_>, g: &mut Guest, m: Message, most: usize) -> bool {
             s.read_pixels(at, row);
         }
     });
-    true
+    Heard::Fine
 }
 
 fn size_of(glass: &Stream, sheet: &Shared) -> Result<(i32, i32)> {
@@ -328,6 +400,7 @@ fn run(start: Start) -> Result<()> {
         senses,
         sheet,
         letters,
+        kept: Kept::default(),
         pixels: pixels * 4,
         size: (w, h),
         due: 0,

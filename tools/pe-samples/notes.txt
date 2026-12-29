@@ -1,0 +1,16 @@
+size 504 by 361
+status: added (1 in the list)
+status: added (2 in the list)
+chose 0
+done 1
+answer yes
+status: removed (1 in the list)
+kind 1
+kind 2
+blue
+popup 110
+size 700 by 480
+status: new (0 in the list)
+closing with [one//two]
+notes done 2
+stage: 71 orders, 0 failed

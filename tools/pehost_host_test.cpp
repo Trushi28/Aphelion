@@ -1,12 +1,13 @@
 #include <cosmos/pe.hpp>
 #include "../userland/pehost/call.hpp"
 #include "../userland/pehost/host.hpp"
-#include "../userland/pehost/desktop.hpp"
+#include "../userland/pehost/tables.hpp"
 #include "pe_samples.hpp"
 #include "pe_samples_mingw.hpp"
 #include "pe_samples_run.hpp"
 #include "pe_linux_threads.hpp"
 #include "pehost_town.hpp"
+#include "pehost_stage.hpp"
 
 extern "C" {
 int printf(const char*, ...);
@@ -224,7 +225,10 @@ bool g_err_null = false;
 
 void end_children();
 
+const char* g_stage = nullptr;
+
 void child_exit(u32 code) {
+    if (g_stage) stage::finish();
     end_children();
     i64 status = static_cast<i32>(code);
     lx(SYS_WRITE, static_cast<u64>(g_status_fd), reinterpret_cast<u64>(&status), 8);
@@ -940,6 +944,39 @@ void install_work_hooks() {
     g_runtime.fs_entry = on ? &child_fs_entry : nullptr;
 }
 
+u8* stage_map(u64 bytes) {
+    const i64 at = lx(SYS_MMAP, 0, bytes, 3, 0x22, ~0ull);
+    return mapped(at) ? reinterpret_cast<u8*>(at) : nullptr;
+}
+
+u8* stage_load(const char* path, u64* bytes) {
+    const i64 fd = lx(2, reinterpret_cast<u64>(path), 0x80000);
+    if (fd < 0) return nullptr;
+    constexpr u64 ROOM = 4 << 20;
+    u8* at = stage_map(ROOM);
+    i64 n = 0;
+    for (*bytes = 0; at && *bytes + 1 < ROOM && (n = lx(SYS_READ, static_cast<u64>(fd), reinterpret_cast<u64>(at + *bytes), ROOM - 1 - *bytes)) > 0;) *bytes += static_cast<u64>(n);
+    lx(SYS_CLOSE, static_cast<u64>(fd));
+    return at;
+}
+
+bool stage_save(const char* path, const u8* head, u64 head_bytes, const u8* body, u64 body_bytes) {
+    const i64 fd = lx(2, reinterpret_cast<u64>(path), 1 | 0x40 | 0x200, 0644);
+    if (fd < 0) return false;
+    bool fine = lx(SYS_WRITE, static_cast<u64>(fd), reinterpret_cast<u64>(head), head_bytes) == static_cast<i64>(head_bytes);
+    for (u64 done = 0; fine && done < body_bytes;) {
+        const i64 n = lx(SYS_WRITE, static_cast<u64>(fd), reinterpret_cast<u64>(body + done), body_bytes - done);
+        fine = n > 0;
+        done += static_cast<u64>(n);
+    }
+    lx(SYS_CLOSE, static_cast<u64>(fd));
+    return fine;
+}
+
+const char* g_letters = "rust/canvas/data/letters.bin";
+constexpr stage::Door STAGE_DOOR{ &stage_map, [](u8* at, u64 bytes) { lx(SYS_MUNMAP, reinterpret_cast<u64>(at), bytes); }, &host_ms, [] { child_sleep(1); }, &stage_load, &stage_save,
+                                  [](const char* text, u64 bytes) { child_write(1, text, static_cast<u32>(bytes)); }, &child_exit };
+
 const char* g_command_line = "pe.exe";
 
 pehost::ImportTable imports() { return *pehost::all_imports(); }
@@ -947,7 +984,7 @@ pehost::ImportTable imports() { return *pehost::all_imports(); }
 struct Result {
     bool have_status;
     i64 status;
-    char out[8192];
+    char out[65536];
     u32 out_length;
     char log[4096];
     u32 log_length;
@@ -980,6 +1017,10 @@ void run_child(const u8* file, usize size, Result* r) {
         g_platform.reset();
         g_platform.log_fd = pl[1];
         install_work_hooks();
+        if (g_stage && !stage::open(g_runtime, STAGE_DOOR, g_stage, g_letters)) {
+            printf("the stage could not be opened\n");
+            lx(SYS_EXIT_GROUP, 2);
+        }
         g_runtime.frame_table = &linux_threads::frame_table;
         linux_threads::arm();
         pehost::g_runtime = &g_runtime;
@@ -1614,6 +1655,7 @@ int main(int argc, char** argv) {
                     return 2;
                 }
             }
+            else if (equals(argv[i], "--stage") && i + 1 < argc) g_stage = argv[++i];
             else if (equals(argv[i], "--env") && i + 1 < argc && g_env_seed_count < MAX_SEEDS) g_env_seed[g_env_seed_count++] = argv[++i];
             else if (equals(argv[i], "--stdin") && i + 1 < argc) {
                 g_stdin_text = argv[++i];

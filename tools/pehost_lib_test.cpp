@@ -1,4 +1,4 @@
-#include "../userland/pehost/desktop.hpp"
+#include "../userland/pehost/tables.hpp"
 #include "pe_samples_mingw.hpp"
 #include "pe_linux_threads.hpp"
 #include <wchar.h>
@@ -2107,7 +2107,7 @@ void ucrt_tests() {
     expect(fpr(0, &crt::g_iob[1], "n=%d %s", 12, "ok") == 7 && g_rec.last_stream == 1 && same(g_rec.last_text, "n=12 ok") && fpr(4, &crt::g_iob[2], "e") == 1 && g_rec.last_stream == 2, "__stdio_common_vfprintf prints to the standard streams whatever the options");
     *crt::_errno() = 0;
     expect(fpr(0, &crt::g_iob[0], "x") == -1 && *crt::_errno() == crt::ERR_BADF && fpr(0, &crt::g_iob[1], "%n", 1) == -1 && *crt::_errno() == crt::ERR_INVAL, "an unusable stream or an unsupported conversion fails");
-    expect(u::__stdio_common_vfwprintf(0, &crt::g_iob[1], nullptr, nullptr, pehost::fmt::VaList{}) == -1, "wide printf reports failure");
+    expect(pehost::words::__stdio_common_vfwprintf(0, &crt::g_iob[1], nullptr, nullptr, pehost::fmt::VaList{}) == -1, "wide printf reports failure");
 
     char buf[16];
     auto fill = [&]() {

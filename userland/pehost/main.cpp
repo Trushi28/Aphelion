@@ -5,7 +5,7 @@
 #include <cosmos/handleabi.hpp>
 #include "call.hpp"
 #include "host.hpp"
-#include "desktop.hpp"
+#include "tables.hpp"
 #include "win32x.hpp"
 
 #ifndef __i386__
@@ -467,6 +467,7 @@ i64 file_copy_hook(i64 slot, u64* out) {
 
 u64 g_host = 0;
 u64 g_partner = 0;
+u64 g_panes = 0;
 
 struct Bundle {
     u64 slot[startup::SLOT_COUNT] = {};
@@ -557,6 +558,7 @@ i64 child_start_hook(const pehost::ChildStart& start, u64* process) {
         if (e == 0) e = handle_copy_hook(g_console_page, &bundle.slot[startup::SHARED]);
     }
     if (e == 0 && voice::g_line) e = handle_copy_hook(voice::g_line, &bundle.slot[startup::SOUND]);
+    if (e == 0 && g_panes) e = handle_copy_hook(g_panes, &bundle.slot[startup::PANES]);
     if (e == 0 && cometline::g_line) e = handle_copy_hook(cometline::g_line, &bundle.slot[startup::COMET]);
     if (e != 0) return e;
 
@@ -647,6 +649,22 @@ bool share_map_hook(u64 share, u64 at, u64 offset, u64 bytes, u32 prot) { return
 
 void share_close_hook(u64 share) { sys::handle_close(share); }
 
+u8* sheet_make_hook(u64 bytes, u64* object) {
+    const u64 pages = (bytes + PAGE - 1) / PAGE;
+    if (sys::vmo_create(pages, object) != 0) return nullptr;
+    const i64 at = sys::vm_map(*object, 0, 0, pages, RW);
+    if (at > 0) return reinterpret_cast<u8*>(at);
+    sys::handle_close(*object);
+    return nullptr;
+}
+
+const u8* object_map_hook(u64 object, u64* bytes) {
+    const i64 pages = sys::vmo_size(object);
+    const i64 at = pages > 0 ? sys::vm_map(object, 0, 0, static_cast<u64>(pages), 1) : 0;
+    *bytes = at > 0 ? static_cast<u64>(pages) * PAGE : 0;
+    return at > 0 ? reinterpret_cast<const u8*>(at) : nullptr;
+}
+
 pehost::Runtime g_runtime = { &exit_process, &write_console, &reserve_memory, &protect_memory, &sleep_ms, &read_file, &unmap_memory,
                               &read_clock, &file_open_hook, &file_read_hook, &file_close_hook, &dir_entry_hook, &read_stdin_hook,
                               &futex_wait_hook, &futex_wake_hook, &spawn_hook, &set_teb_hook,
@@ -734,6 +752,9 @@ extern "C" i64 aphelion_main(u64 channel, u64) {
     g_stdin_null = (g_start.parsed.nulls & startup::FLAG_NULL_INPUT) != 0;
     if (g_work == 0) g_runtime.fs_open = nullptr;
     if (g_work != 0) g_work_delegate = static_cast<u64>(sys::handle_info(g_work)) & RIGHT_DELEGATE;
+    g_runtime.panes = g_panes = g_start.handle[startup::PANES];
+    g_runtime.sheet_make = &sheet_make_hook;
+    g_runtime.object_map = &object_map_hook;
     install_io(g_runtime);
     g_runtime.standard_null[0] = g_stdin_null;
     g_runtime.standard_null[1] = output::g_out.discard;

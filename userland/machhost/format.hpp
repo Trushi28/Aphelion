@@ -90,7 +90,7 @@ inline Kind kind_of(const Spec& s) {
     switch (s.conversion) {
         case 'd': case 'i': case 'o': case 'u': case 'x': case 'X': return s.bits == 64 ? Kind::Long : Kind::Word;
         case 'c': return Kind::Word;
-        case 's': case 'p': case 'n': return Kind::Long;
+        case 's': case 'p': case 'n': case '@': return Kind::Long;
         case 'a': case 'A': case 'e': case 'E': case 'f': case 'F': case 'g': case 'G': return s.long_double ? Kind::Extended : Kind::Double;
         case 'm': case '%': return Kind::None;
         default: return Kind::None;
@@ -443,7 +443,7 @@ i32 format(S& sink, const char* f, VaList args) {
             case 'c':
                 if (s.wide) {
                     char part[4];
-                    u64 n = encode(part, static_cast<i32>(v.whole), utf8_now());
+                    u64 n = encode(part, static_cast<i32>(v.whole), utf8_now() || requires { S::UNITS; });
                     if (n == BAD_SEQUENCE) return -1;
                     framed(out, s, Prefix{}, static_cast<i64>(n), false, [&] { out.text(part, n); });
                 } else {
@@ -451,6 +451,14 @@ i32 format(S& sink, const char* f, VaList args) {
                 }
                 break;
             case 's':
+                if constexpr (requires { S::UNITS; }) {
+                    if (s.wide && v.whole) {
+                        u64 n = 0;
+                        const char* text = sink.units(reinterpret_cast<const u16*>(v.whole), s.precision, &n);
+                        framed(out, s, Prefix{}, static_cast<i64>(n), false, [&] { out.text(text, n); });
+                        break;
+                    }
+                }
                 if (s.wide && v.whole) {
                     if (!put_wide(out, s, reinterpret_cast<const i32*>(v.whole))) return -1;
                 } else {
@@ -464,6 +472,14 @@ i32 format(S& sink, const char* f, VaList args) {
             case 'a': case 'A': case 'e': case 'E': case 'f': case 'F': case 'g': case 'G':
                 put_real(out, s, s.long_double ? parts_of(v.extended) : parts_of(v.real));
                 break;
+            case '@':
+                if constexpr (requires { sink.object(v.whole, nullptr); }) {
+                    u64 n = 0;
+                    const char* text = sink.object(v.whole, &n);
+                    framed(out, s, Prefix{}, static_cast<i64>(n), false, [&] { out.text(text, n); });
+                    break;
+                }
+                [[fallthrough]];
             default: out.put(s.conversion); break;
         }
         if (out.total > 0x7FFFFFFF) return static_cast<i32>(fail(EOVERFLOW));

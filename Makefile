@@ -131,14 +131,14 @@ $(USER_DIR)/$(1).elf: $(USER_CRT) $(wildcard userland/$(1)/*.cpp) $(wildcard use
 endef
 $(foreach p,$(USER_PROGRAMS),$(eval $(call USER_PROGRAM,$(p))))
 
-MACH_FLAGS := -std=c++20 -O2 $(PROCESSOR) -ffp-contract=off -Wall -Wextra -Wno-psabi -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-tree-loop-distribute-patterns -fno-threadsafe-statics \
-              -fno-asynchronous-unwind-tables -fcf-protection=none -fvisibility=hidden -fpie -I$(KDIR)/include -Iuserland
-MACH_SOURCES := $(wildcard userland/machhost/*) userland/pehost/precise.hpp $(wildcard $(KDIR)/include/cosmos/*.hpp)
+MACH_FLAGS := -std=c++20 -Os $(PROCESSOR) -ffp-contract=off -Wall -Wextra -Wno-psabi -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector -fno-tree-loop-distribute-patterns -fno-threadsafe-statics \
+              -fno-strict-aliasing -fasynchronous-unwind-tables -fcf-protection=none -fvisibility=hidden -fpie -I$(KDIR)/include -Iuserland
+MACH_SOURCES := $(wildcard userland/machhost/*) userland/pehost/precise.hpp userland/include/outline.hpp $(wildcard $(KDIR)/include/cosmos/*.hpp)
 $(USER_DIR)/machhost.elf: $(MACH_SOURCES)
 	@mkdir -p $(dir $@)
 	$(USER_CXX) $(MACH_FLAGS) -c userland/machhost/main.cpp -o $(USER_DIR)/machhost.o
 	@sh tools/baseline.sh $(USER_DIR)/machhost.o
-	$(USER_CXX) $(MACH_FLAGS) -static-pie -nostdlib -s -Wl,--build-id=none -Wl,-z,noexecstack -Wl,--no-dynamic-linker -o $@ $(USER_DIR)/machhost.o -lgcc
+	$(USER_CXX) $(MACH_FLAGS) -static-pie -nostdlib -s -Wl,--build-id=none -Wl,-z,noexecstack -Wl,--no-dynamic-linker -Wl,--eh-frame-hdr -o $@ $(USER_DIR)/machhost.o -lgcc
 	@if readelf -SW $@ | grep -q init_array; then echo "machhost has start-up constructors, which nothing runs"; rm -f $@; exit 1; fi
 $(USER_DIR)/elfhost.elf: $(USER_DIR)/machhost.elf
 
@@ -553,6 +553,12 @@ test-pehost:
 	echo "except.exe: structured and C++ exceptions of the Microsoft ABI, hardware faults, longjmp and handlers pass under the host harness" || { echo "except.exe failed under the host harness"; cat $(BUILD)/pe-except.txt; exit 1; }
 	@$(BUILD)/pehost_host_test --run tools/pe-samples/bin/gnucxx.exe > $(BUILD)/pe-gnucxx.txt 2>&1; grep -q 'gnucxx done failures=0' $(BUILD)/pe-gnucxx.txt && grep -q 'gnucxx filter c0000005' $(BUILD)/pe-gnucxx.txt && grep -q '0xc0000005' $(BUILD)/pe-gnucxx.txt && \
 	echo "gnucxx.exe: a C++ program built by MinGW, with its own runtime inside, throws and catches under the host harness" || { echo "gnucxx.exe failed under the host harness"; cat $(BUILD)/pe-gnucxx.txt; exit 1; }
+	@for sample in drawing:3 windows:4 notes:2 extras:5 boxes:6; do \
+		name=$${sample%%:*}; mkdir -p $(BUILD)/pe-$$name-work; \
+		$(BUILD)/pehost_host_test --run tools/pe-samples/bin/$$name.exe --work $(BUILD)/pe-$$name-work --stage tools/pe-samples/$$name.play 2>&1 | tr -d '\r' > $(BUILD)/pe-$$name.txt; \
+		{ cat tools/pe-samples/$$name.txt; echo "[host] exit status $${sample##*:} (0x$${sample##*:})"; } | diff -a - $(BUILD)/pe-$$name.txt > $(BUILD)/pe-$$name.diff || { echo "$$name.exe does not say what tools/pe-samples/$$name.txt says"; cat $(BUILD)/pe-$$name.diff; exit 1; }; \
+	done; \
+	echo "drawing.exe, windows.exe, notes.exe, extras.exe, boxes.exe: programs with windows draw, answer keys and mouse, and say line for line what they should"
 	@mkdir -p $(BUILD)/pe-memory-work && test -z "$$(ls -A $(BUILD)/pe-memory-work)" || { echo "$(BUILD)/pe-memory-work is not empty, so memory.exe cannot be judged by what it leaves there"; exit 1; }
 	@$(BUILD)/pehost_host_test --run tools/pe-samples/bin/memory.exe --dlls tools/pe-samples/bin --work $(BUILD)/pe-memory-work > $(BUILD)/pe-memory.txt 2>&1; grep -q 'memory done failures=0' $(BUILD)/pe-memory.txt && grep -q 'exit status 14' $(BUILD)/pe-memory.txt && test -z "$$(ls -A $(BUILD)/pe-memory-work)" && \
 	echo "memory.exe: a program that reserves memory, maps files, writes code and runs it, imports data from a DLL and delay-loads another passes under the host harness" || { echo "memory.exe failed under the host harness"; cat $(BUILD)/pe-memory.txt; exit 1; }
@@ -563,12 +569,14 @@ test-pehost:
 	$(BUILD)/peinfo --coverage --supported docs/pe-supported.txt $(BUILD)/pe-alone/dyn.exe > $(BUILD)/pe-alone.txt; test $$? -eq 1 && grep -q 'dllchain.dll!add3' $(BUILD)/pe-alone.txt && \
 	echo "coverage report: a program whose DLL is not beside it is reported as missing that DLL's imports" || { echo "the coverage report for a program without its DLL is wrong"; cat $(BUILD)/pe-alone.txt; exit 1; }
 
-PEHOST32_WANTED := argv:3 console:9 crt:7 dyn:7 except:12 files:4 fixed:9 gnucxx:5 memory:14 stdio:0 sysio:6 teb:0 threads:0 tlscb:0 ucrt:7
+PEHOST32_WANTED := argv:3 boxes:6 console:9 crt:7 drawing:3 dyn:7 except:12 extras:5 files:4 fixed:9 gnucxx:5 memory:14 notes:2 stdio:0 sysio:6 teb:0 threads:0 tlscb:0 ucrt:7 windows:4
 
-.PHONY: build-pehost32
-build-pehost32:
+.PHONY: build-pehost32 have-m32
+have-m32:
 	@mkdir -p $(BUILD)/pe32
 	@printf '#include <vector>\nint main() {}\n' | g++ -m32 -x c++ - -o $(BUILD)/pe32/probe 2>/dev/null || { echo "the 32-bit C++ library is missing: install g++-multilib (Debian, Ubuntu) or lib32-gcc-libs from multilib (Arch)" >&2; exit 1; }
+
+build-pehost32: have-m32
 	g++ -std=c++20 -O1 -g -w -fno-pic -no-pie -pthread $(unit_inc_pehost32) $(unit_src_pehost32) -o $(BUILD)/pe32/run
 
 test-pehost32:
@@ -605,13 +613,14 @@ test-names:
 	g++ -std=c++20 -O1 -g -w -fsanitize=address,undefined -fno-sanitize-recover=undefined $(unit_inc_names) $(unit_src_names) -lresolv -o $(BUILD)/names_host_test
 	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/names_host_test
 
-test-machhost: $(USER_DIR)/machhost.elf
+test-machhost: $(USER_DIR)/machhost.elf have-m32
 	@mkdir -p $(BUILD)
 	@rm -rf $(BUILD)/machhost-work && mkdir $(BUILD)/machhost-work
 	$(USER_CXX) $(MACH_FLAGS) -c $(unit_src_machhost) -o $(BUILD)/machhost_lib_core.o
 	g++ -std=c++20 -O1 -g -w tools/machhost_lib_test.cpp $(BUILD)/machhost_lib_core.o -o $(BUILD)/machhost_lib_test
 	$(BUILD)/machhost_lib_test $(CURDIR)/$(BUILD)/machhost-work
-	sh tools/machhost-samples.sh $(USER_DIR)/machhost.elf
+	g++ -m32 -std=c++20 -O1 -g -w -D_FILE_OFFSET_BITS=64 $(unit_inc_machhost) tools/machhost_stage.cpp -o $(BUILD)/machhost_stage
+	sh tools/machhost-samples.sh $(USER_DIR)/machhost.elf $(BUILD)/machhost_stage
 
 test-elfhost: $(USER_DIR)/machhost.elf
 	@mkdir -p $(BUILD)

@@ -17,6 +17,7 @@ i64 cord_finish(u64 cord, u64 how);
 
 i64 object_create(u64 pages, u64* out);
 i64 object_map(u64 object, u64 address, u64 offset, u64 pages, u32 prot);
+i64 object_pages(u64 object);
 i64 channel_create(u64* pair);
 i64 channel_send(u64 channel, const void* bytes, u64 length, const u64* handles, u64 count);
 i64 channel_recv(u64 channel, void* bytes, u64 capacity, u64* handles, u64 room, bool wait);

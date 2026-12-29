@@ -251,6 +251,7 @@ inline void finish_process(u32 code) {
 
 inline void leave_thread(sync::Slot& s, u32 code) {
     notify(modules::REASON_THREAD_DETACH);
+    if (g_desktop.thread_ends) g_desktop.thread_ends();
     win32::fls_thread_exit(win32::syncd::fls_values_of(detail::current_teb()));
     u64 handle_to_close = 0;
     u32 remaining = 0;

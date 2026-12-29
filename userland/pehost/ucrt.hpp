@@ -100,11 +100,6 @@ PEHOST_CDECL inline File* __acrt_iob_func(u32 index) { return index < 3 ? &msvcr
 
 PEHOST_CDECL inline i32 __stdio_common_vfprintf(u64, File* fp, const char* f, void*, fmt::VaList ap) { return msvcrt::print_to(fp, f, ap, fmt::Style::Universal); }
 
-PEHOST_CDECL inline i32 __stdio_common_vfwprintf(u64, File*, const u16*, void*, fmt::VaList) {
-    msvcrt::errno_ref() = msvcrt::ERR_INVAL;
-    return -1;
-}
-
 PEHOST_CDECL inline i32 __stdio_common_vsprintf(u64 options, char* buffer, uptr count, const char* f, void*, fmt::VaList ap) {
     msvcrt::detail::BufferSink sink{ buffer, count, 0 };
     i64 r = fmt::format(sink, f, ap, fmt::Style::Universal);
@@ -301,7 +296,7 @@ inline const ImportTable* runtime_imports() {
         PEHOST_SHARED(__C_specific_handler),
 #endif
         PEHOST_SHARED(__setusermatherr),
-        PEHOST_UCRT(__acrt_iob_func), PEHOST_UCRT(__stdio_common_vfprintf), PEHOST_UCRT(__stdio_common_vfwprintf),
+        PEHOST_UCRT(__acrt_iob_func), PEHOST_UCRT(__stdio_common_vfprintf),
         PEHOST_UCRT(__stdio_common_vsprintf), PEHOST_UCRT(__stdio_common_vsscanf), PEHOST_UCRT(__stdio_common_vfscanf), PEHOST_UCRT(_configure_narrow_argv), PEHOST_UCRT(_configure_wide_argv),
         PEHOST_UCRT(__p___argc), PEHOST_UCRT(__p___argv), PEHOST_UCRT(__p___wargv), PEHOST_UCRT(__p__environ),
         PEHOST_UCRT(__p__wenviron), PEHOST_UCRT(_get_initial_narrow_environment), PEHOST_UCRT(_get_initial_wide_environment),

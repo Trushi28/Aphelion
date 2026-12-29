@@ -8,7 +8,7 @@ HALO_ISO="${HALO_ISO:-build/aphelion-halo.iso}"
 DESK_ISO="${DESK_ISO:-build/aphelion-desk.iso}"
 STELLARFS="${STELLARFS:-build/stellarfs}"
 PROGRAMS="${PROGRAMS:-build/rust}"
-SESSIONS="${SESSIONS:-drawn plain mouse}"
+SESSIONS="${SESSIONS:-drawn plain mouse apps macs}"
 case "$ACCEL" in tcg|kvm) ;; *) echo "unknown ACCEL: $ACCEL (tcg or kvm)" >&2; exit 2 ;; esac
 export CORES ACCEL LOG_DIR HALO_ISO DESK_ISO STELLARFS
 DIR="$(mktemp -d)"
@@ -29,6 +29,16 @@ fs mkfs "$DIR/disk.img"
 fs mkdir "$DIR/disk.img" /r
 fs put "$DIR/disk.img" /r/swatch.apx "$PROGRAMS/swatch.apx"
 fs put "$DIR/disk.img" /r/shopping.txt "$DIR/shopping.txt"
+cp "$DIR/disk.img" "$DIR/apps.img"
+fs mkdir "$DIR/apps.img" /w
+for s in windows drawing extras notes; do
+    fs put "$DIR/apps.img" "/w/$s.exe" "tools/pe-samples/bin/$s.exe"
+    fs put "$DIR/apps.img" "/w/${s}32.exe" "tools/pe-samples/bin32/$s.exe"
+done
+cp "$DIR/disk.img" "$DIR/macs.img"
+fs mkdir "$DIR/macs.img" /w
+for s in notes drawing parts; do fs put "$DIR/macs.img" "/w/mac$s" "tools/macho-samples/bin/$s"; done
+fs put "$DIR/macs.img" /w/list.exe tools/pe-samples/bin/notes.exe
 
 cat > "$DIR/drive.py" <<'PY'
 import functools, http.server, json, os, re, shutil, socket, subprocess, sys, threading, time
@@ -527,9 +537,109 @@ since = line("turn off\r")
 expect(r"\[power\] poweroff", "the computer switching off", since)
 PY
 
+cat > "$DIR/apps.py" <<'PY'
+ACCENT = (0x3B73E8).to_bytes(3, "big")
+
+
+def told(name, since):
+    return [m.strip() for m in re.findall(r"(?m)^\[user \d+\] \[%s\] ?(.*)$" % name, plain(since)) if m.strip()]
+
+
+def edge(shot):
+    i = shot.data.find(ACCENT * 100)
+    while i >= 0 and i % 3:
+        i = shot.data.find(ACCENT * 100, i + 1)
+    return None if i < 0 else (i // 3 % W, i // 3 // W)
+
+
+expect(r"\[usb\] ready: 1 keyboard", "a keyboard", 0)
+pump(1)
+for name in ("windows", "drawing", "extras", "windows32", "drawing32", "extras32"):
+    since = say("start " + name)
+    expect(r"\[%s\] \w+ done" % name, "the end of " + name, since, 20)
+    pump(0.3)
+    with open("tools/pe-samples/%s.txt" % name.replace("32", "")) as f:
+        want = [l.strip() for l in f if l.strip() and not l.startswith("stage: ")]
+    got = told(name, since)
+    wrong = [(a, b) for a, b in zip(want, got) if a != b]
+    if wrong or len(got) < len(want):
+        finish("%s says %d lines of %d, and first something else at %r" % (name, len(got), len(want), wrong[:1]))
+for name in ("notes", "notes32"):
+    since = say("start " + name)
+    window("Notes", since)
+    pump(0.5)
+    since = len(transcript)
+    tap("milk")
+    expect(r"added \(1 in the list\)", "a line typed into %s and taken with Enter" % name, since)
+    for c in "bread":
+        keys(c)
+    x, y = edge(until(edge, "the frame around the field that has the keyboard"))
+    since = click(x + 344, y + 20)
+    expect(r"added \(2 in the list\)", "a button of %s pressed with the mouse" % name, since)
+    since = keys("alt", "f4")
+    expect(r"\[%s\] notes done 2" % name, "%s closing when it is asked to" % name, since)
+PY
+
+cat > "$DIR/macs.py" <<'PY'
+def said(what, meaning, since, wait=12):
+    return expect(r"(?m)^\[user \d+\] \[\w+\] ?" + what, meaning, since, wait)
+
+
+expect(r"\[usb\] ready: 1 keyboard", "a keyboard", 0)
+pump(1)
+since = say("start macparts")
+said(r"parts: \d+ checks, 0 failed", "a Mac program that finds all its views, controls and texts in order", since, 20)
+pump(0.3)
+since = say("start macdrawing")
+window("Drawing", since)
+said(r"drawing: \d+ checks, 0 failed", "a Mac program whose drawings are right", since)
+since = keys("alt", "f4")
+expect(r"\[halo\] window \d+ is gone", "its window closing", since)
+pump(0.3)
+
+since = say("start macnotes")
+window("Untitled", since)
+pump(0.6)
+since = tap("kept by a mac")
+keys("ctrl", "s")
+window("Save", since)
+pump(0.5)
+since = tap("mac.txt")
+said(r"saved mac.txt with 14 letters", "a file saved by a Mac program", since)
+pump(0.5)
+since = keys("ctrl", "a")
+keys("backspace")
+for c in "word":
+    keys(c)
+keys("ctrl", "a")
+keys("ctrl", "c")
+keys("ctrl", "o")
+window("Open", since)
+pump(0.6)
+keys("down")
+click(400, 300)
+pump(0.6)
+keys("home")
+since = keys("ret")
+said(r"opened mac.txt", "the panel in front again after a press behind it, and the file that was saved", since)
+pump(0.4)
+
+since = say("start list")
+window("Notes", since)
+pump(0.6)
+since = keys("ctrl", "v")
+keys("ret")
+said(r"status: added \(1 in the list\)", "a Windows program taking the word a Mac program copied", since)
+since = keys("alt", "f4")
+said(r"notes done 1", "the Windows program closing", since)
+pump(0.6)
+since = keys("alt", "f4")
+expect(r"\[halo\] window \d+ is gone", "the Mac program closing when it is asked to", since)
+PY
+
 for s in $SESSIONS; do
     mkdir "$DIR/$s"
-    cp "$DIR/disk.img" "$DIR/$s/disk.img"
+    case "$s" in apps | macs) mv "$DIR/$s.img" "$DIR/$s/disk.img" ;; *) cp "$DIR/disk.img" "$DIR/$s/disk.img" ;; esac
     ( python3 -I "$DIR/drive.py" "$s" "$DIR/$s" "$DIR/web" > "$DIR/$s.out" 2>&1 || echo "$s" >> "$DIR/failed" ) &
 done
 wait

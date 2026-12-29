@@ -120,6 +120,12 @@ struct Thread {
     char date[32];
     Tm tm;
     void* books;
+    void* pool;
+    void* thrown;
+    void* loop;
+    void* handed;
+    void* canvas;
+    void* canvases;
 };
 
 inline Thread* self() {

@@ -1,6 +1,8 @@
 #pragma once
 #include "base.hpp"
 
+#pragma GCC push_options
+#pragma GCC optimize("O2")
 namespace mach {
 
 inline u64 strlen(const char* s) {
@@ -314,3 +316,4 @@ inline char* strsignal(i32 s) {
 }
 
 }
+#pragma GCC pop_options

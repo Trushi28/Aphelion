@@ -1,0 +1,114 @@
+== settings
+missing 2 made 0 how 1 again 0 how 2
+set 0 0 0 0 0 0
+name 0 kind 1 size 12 text right
+small 234 size 12 asked 0 size 12 none 2
+thin 0 6 plain wide 0 12 plain raw 0 3 010200ff count 0 4 7
+other kind 1630 right kind 0 7 4
+keys 0 6 0 0
+key a 1
+key b 1
+ends with 259 at 2
+values 6: [] [Count] [Name] [Path] [Raw] [Thin]
+info 0 keys 2 longest 1 values 6 longest 5 bytes 24
+drop 2 again 0
+full key 1 empty key 0
+tree 0 gone 2 close 0
+== words
+27 27 [1    22|33   |00044|+55| 66] [1    22|33   |00044|+55| 66]
+28 28 [4000000000 beef BEEF 0xff 10] [4000000000 beef BEEF 0xff 10]
+31 31 [thin|wide|cu|   right|left    |] [thin|wide|cu|   right|left    |]
+3 3 [ab%] [ab%]
+25 25 [-5000000000 123456789a 77] [-5000000000 123456789a 77]
+51 49 [3.142     2.50|10.0    |1.234568e+004 0.0001 1e+020] [3.142     2.50|10.0    |1.234568e+04 0.0001 1e+20]
+10 10 [    42|2.4] [    42|2.4]
+3 3 [123] [123]
+w 23 one two -3     4 005a z
+a 19 one two -3    | 4 %
+odd 24 [wide|cu|     r|l     |q|] none 6 [(null)] signs 6 [ab|c|d] numbers 22 [007|8|0000000000001234]
+n -1 too l
+1 0 0
+1 0 1
+0 -7 0
+1 0 1
+Qq 123
+SHOUT ff
+== paths
+C:\one\two.txt: name two.txt ending [.txt] folder 1 [C:\one] bare [C:\one\two] stripped [two.txt] slashed [C:\one\two.txt\] relative 0 root 0
+C:\one\: name one\ ending [] folder 1 [C:\one] bare [C:\one\] stripped [one\] slashed [C:\one\] relative 0 root 0
+C:\: name C:\ ending [] folder 0 [C:\] bare [C:\] stripped [C:\] slashed [C:\] relative 0 root 1
+plain: name plain ending [] folder 1 [] bare [plain] stripped [plain] slashed [plain\] relative 1 root 0
+a.b.c: name a.b.c ending [.c] folder 1 [] bare [a.b] stripped [a.b.c] slashed [a.b.c\] relative 1 root 0
+..\x.y\z: name z ending [] folder 1 [..\x.y] bare [..\x.y\z] stripped [z] slashed [..\x.y\z\] relative 1 root 0
+C:\one + two = 1 [C:\one\two]
+C:\one\ + ..\two = 1 [C:\two]
+C:\one + \two = 1 [C:\two]
+C:\one + D:\two = 1 [D:\two]
+C:\one\.\two + ..\..\three = 1 [C:\three]
+C:\one + nothing = 1 [C:\one]
+C:\one + ..\..\..\up = 1 [C:\up]
+one + ..\up = 1 [\up]
+one\two + ..\..\.\up\ = 1 [\up\]
+["C:\a b\c.exe"] [C:\a b\c.exe] ["C:\a b\c.exe"]
+== sums
+0.0000000000 1.0000000000 0.0000000000 0.0000000000 1.000000e+000
+0.4794255386 0.8775825619 0.5463024898 0.4636476090 1.051271e+000
+0.8414709848 0.5403023059 1.5574077247 0.7853981634 1.105171e+000
+0.9092974268 -0.4161468365 -2.1850398633 1.1071487178 1.221403e+000
+0.0000000000 -1.0000000000 -0.0000000000 1.2626272557 1.369108e+000
+-0.9489846194 0.3153223624 -3.0095696739 -0.8960553846 8.824969e-001
+-0.5063656411 0.8623188723 -0.5872139152 1.5607966601 2.202647e+004
+0.0000000000 1.5707963268
+0.5235987756 1.0471975512
+1.5707963268 0.0000000000
+2.7610862765 -2.3561944902 3.1415926536
+0.47943 0.87758
+== tools
+status 1 parts 1 set 1 now 3: 80 200 -1
+text 1 length 6 read 6 second first ready simple 0 1 bad part 0
+low 1 wide 1
+progress 0 0 step 30 40 by 40 65 over 65 100 range 640000 50 10 50 steps 15 10 round 25
+slider 0 0 100 page 20 line 1
+range 5 page 4 over 25 tiny 1 back 4 at 8
+ pages 4 4 lines 1 1
+scroll 2 0 at 5
+scroll 8 0 at 5
+scroll 3 0 at 11
+scroll 8 0 at 11
+scroll 7 0 at 25
+scroll 8 0 at 25
+scroll 6 0 at 5
+scroll 8 0 at 5
+scroll 8 0 at 5
+scroll 8 0 at 5
+scroll 1 0 at 7
+scroll 8 0 at 7
+scroll 1 0 at 9
+scroll 8 0 at 9
+page 6 shrunk 8
+layers 1 1 1
+layer 2 data 22
+layer 1 data 33
+layer 1 back 100
+layer 2 back 101
+sum 103
+layer 2 data 22
+layer 1 data 33
+layer 1 back 100
+layer 2 back 101
+sum 103
+layer 1 data 33
+layer 1 back 100
+sum 101
+layer 3 data 44
+layer 3 back 100
+sum 103
+layer 1 data 55
+layer 3 data 44
+layer 3 back 100
+layer 1 back 103
+sum 104
+off 1 again 0 sum 100
+gone 1
+extras done parts=5
+stage: 1 orders, 0 failed

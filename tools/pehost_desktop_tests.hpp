@@ -1,5 +1,6 @@
 #pragma once
 #include "pehost_console_tests.hpp"
+#include "pehost_broken_tests.hpp"
 
 namespace desktop_tests {
 
@@ -398,7 +399,7 @@ void place_tests(Runtime& rt) {
                failed_with(OpenProcessToken(1234, 8, &token), ERROR_INVALID_HANDLE) && (size = 32, token = CreateEventA(nullptr, 1, 0, nullptr)) && failed_with(GetUserProfileDirectoryA(token, home, &size), ERROR_INVALID_HANDLE) && CloseHandle(token) == 1,
            "folders: the user's own folder, for a live token");
     u64 key = 9;
-    expect(RegOpenKeyExW(0x80000001u, w(u"Software"), 0, 0x20019, &key) == 2 && key == 0 && RegQueryValueExW(0, w(u"x"), nullptr, nullptr, nullptr, nullptr) == 6 && RegCloseKey(0) == 6, "absent: there is no registry, so no key is found");
+    expect(RegOpenKeyExW(0x80000001u, w(u"Software"), 0, 0x20019, &key) == 2 && key == 0 && RegQueryValueExW(0, w(u"x"), nullptr, nullptr, nullptr, nullptr) == 6 && RegCloseKey(0) == 6, "settings: a key nobody made is not found, and a handle nobody gave is refused");
 }
 
 void other_tests(Runtime& rt) {
@@ -406,9 +407,14 @@ void other_tests(Runtime& rt) {
     void* memory = GlobalAlloc(0x42, 64);
     expect(memory && GlobalLock(memory) == memory && static_cast<u8*>(memory)[63] == 0 && GlobalUnlock(memory) == 0 && last_error() == 0 && failed_with(GlobalLock(&rt) != nullptr, ERROR_INVALID_HANDLE) && HeapValidate(GetProcessHeap(), 0, memory) == 1 && HeapValidate(GetProcessHeap(), 0, &rt) == 0 && HeapValidate(GetProcessHeap(), 0, nullptr) == 1, "memory: movable memory and heap checks");
     const u64 kept = reinterpret_cast<u64>(memory);
-    expect(failed_with(SetClipboardData(13, kept) != 0, desktop::ERROR_CLIPBOARD_CLOSED) && OpenClipboard(0) == 1 && failed_with(OpenClipboard(0), ERROR_ACCESS_DENIED) && EmptyClipboard() == 1 && SetClipboardData(13, kept) == kept && GetClipboardData(13) == kept && GetClipboardData(1) == 0 && failed_with(SetClipboardData(1, 0x1234) != 0, ERROR_INVALID_PARAMETER) &&
-               CloseClipboard() == 1 && failed_with(CloseClipboard(), desktop::ERROR_CLIPBOARD_CLOSED),
+    constexpr u32 NOT_OPEN = 1418, NOT_FOUND = 1168;
+    *static_cast<u16*>(memory) = 'k';
+    expect(failed_with(SetClipboardData(13, kept) != 0, NOT_OPEN) && OpenClipboard(0) == 1 && OpenClipboard(0) == 1 && failed_with(OpenClipboard(GetDesktopWindow()), ERROR_ACCESS_DENIED) && EmptyClipboard() == 1 && SetClipboardData(13, kept) == kept && GetClipboardData(13) == kept && failed_with(GetClipboardData(8) != 0, NOT_FOUND) &&
+               failed_with(SetClipboardData(8, 0x1234) != 0, ERROR_INVALID_HANDLE) && CloseClipboard() == 1 && failed_with(CloseClipboard(), NOT_OPEN) && failed_with(SetClipboardData(13, kept) != 0, NOT_OPEN),
            "clipboard: a program can paste what it copied");
+    OpenClipboard(0);
+    const char* thin_text = reinterpret_cast<const char*>(GetClipboardData(1));
+    expect(thin_text && !strcmp(thin_text, "k") && IsClipboardFormatAvailable(1) == 1 && IsClipboardFormatAvailable(2) == 0 && CloseClipboard() == 1, "clipboard: wide text can be pasted as plain text");
     OpenClipboard(0);
     EmptyClipboard();
     expect(!g_world.heap.owns(memory) && GetClipboardData(13) == 0 && CloseClipboard() == 1, "clipboard: emptying it frees what it held");
@@ -447,9 +453,44 @@ void other_tests(Runtime& rt) {
     start(rt);
     expect(MessageBoxW(0, w(u"The text"), w(u"Title"), 0x10) == 1 && g_term.screen == "Title\nThe text\n" && failed_with(MessageBoxW(0, w(u"Sure?"), nullptr, 4), ERROR_NOT_SUPPORTED), "windows: a message is printed, and a question nobody can answer is not answered");
     g_term.screen.clear();
-    expect(Beep(440, 1) == 1 && g_term.screen == "\a" && failed_with(Beep(5, 1), ERROR_INVALID_PARAMETER) && PlaySoundA("x.wav", 0, 0) == 0 && ShellExecuteA(0, nullptr, "http://x", nullptr, nullptr, 1) <= 32 && GetDC(0) == 0 && FindWindowW(nullptr, nullptr) == 0 && GetDesktopWindow() == 0 && SymInitialize(~0ull, nullptr, 0) == 0, "windows: the bell rings; pictures, sounds and windows are honestly missing");
+    expect(Beep(440, 1) == 1 && g_term.screen == "\a" && failed_with(Beep(5, 1), ERROR_INVALID_PARAMETER) && PlaySoundA("x.wav", 0, 0) == 0 && ShellExecuteA(0, nullptr, "http://x", nullptr, nullptr, 1) <= 32 && SymInitialize(~0ull, nullptr, 0) == 0, "windows: the bell rings; sound files, links and debug symbols are honestly missing");
+    const uptr screen = GetDC(0);
+    set_last_error(0);
+    expect(screen != 0 && GetDeviceCaps(screen, 12) == 32 && ReleaseDC(0, screen) == 1 && GetDesktopWindow() != 0 && failed_with(FindWindowW(w(u"nothing like it"), nullptr) != 0, 0) && failed_with(GetWindowThreadProcessId(0x1234, nullptr) != 0, 1400) && failed_with(SendMessageW(0x1234, 0, 0, 0) != 0, 1400), "windows: there is a screen without a desktop, and a wrong window is refused");
     set_last_error(0);
     expect(LoadLibraryA("dbghelp.dll") == 0 && last_error() == ERROR_MOD_NOT_FOUND && LoadLibraryA("USER32") != 0 && LoadLibraryA("bcrypt.dll") != 0, "windows: a library that could only fail is not offered to a program that asks");
+}
+
+console_tests::Text whole_file(const char* path) {
+    char room[4096] = {};
+    u32 n = 0;
+    const uptr h = CreateFileA(path, 0x80000000u, 3, nullptr, 3, 0, 0);
+    if (h == static_cast<uptr>(-1)) return console_tests::Text("<none>");
+    (void)ReadFile(h, room, sizeof(room) - 1, &n, nullptr);
+    (void)CloseHandle(h);
+    return console_tests::Text(room, n);
+}
+
+void settings_tests(Runtime& rt) {
+    start(rt);
+    uptr key = 0;
+    const u32 one = 1, two = 2;
+    u32 got = 0, size = 4;
+    expect(RegCreateKeyExW(0x80000001u, w(u"Software\\Mine"), 0, nullptr, 0, 0xF003F, nullptr, &key, nullptr) == 0 && RegSetValueExW(key, w(u"a"), 0, 4, reinterpret_cast<const u8*>(&one), 4) == 0 && RegFlushKey(key) == 0, "settings: a program keeps a number");
+    const console_tests::Text mine = whole_file("C:\\Profile\\settings.reg");
+    expect(contains(mine.at, "[HKEY_CURRENT_USER\\Software\\Mine]\r\n\"a\"=dword:00000001"), "settings: and anybody can read it");
+    const char more[] = "\r\n[HKEY_CURRENT_USER\\Software\\Other]\r\n\"b\"=dword:00000005\r\n";
+    const uptr h = CreateFileA("C:\\Profile\\settings.reg", 0x40000000u, 3, nullptr, 3, 0, 0);
+    (void)SetFilePointer(h, 0, nullptr, 2);
+    expect(WriteFile(h, more, sizeof(more) - 1, &got, nullptr) == 1 && CloseHandle(h) == 1 && RegSetValueExW(key, w(u"a"), 0, 4, reinterpret_cast<const u8*>(&two), 4) == 0 && RegCloseKey(key) == 0, "settings: another program writes to the same file meanwhile");
+    const console_tests::Text both = whole_file("C:\\Profile\\settings.reg");
+    expect(contains(both.at, "\"a\"=dword:00000002") && !contains(both.at, "\"a\"=dword:00000001") && contains(both.at, "[HKEY_CURRENT_USER\\Software\\Other]\r\n\"b\"=dword:00000005"), "settings: what both of them wrote is kept");
+    expect(RegGetValueW(0x80000001u, w(u"software\\OTHER"), w(u"B"), 0xFFFF, nullptr, &got, &size) == 0 && got == 5 && RegDeleteTreeW(0x80000001u, w(u"Software\\Other")) == 0 && !contains(whole_file("C:\\Profile\\settings.reg").at, "Other"), "settings: the first program sees it and may delete it");
+    const auto create = rt.fs_create;
+    rt.fs_create = [](const char*, u32, u32, FsInfo*) -> i64 { return -13; };
+    size = 4;
+    expect(RegCreateKeyExW(0x80000001u, w(u"Software\\Alone"), 0, nullptr, 0, 0xF003F, nullptr, &key, nullptr) == 0 && RegSetValueExW(key, w(u"c"), 0, 4, reinterpret_cast<const u8*>(&two), 4) == 0 && RegCloseKey(key) == 0 && RegGetValueW(0x80000001u, w(u"Software\\Alone"), w(u"c"), 0xFFFF, nullptr, &got, &size) == 0 && got == 2 && !contains(whole_file("C:\\Profile\\settings.reg").at, "Alone"), "settings: where nothing can be written a program keeps its own as long as it runs");
+    rt.fs_create = create;
 }
 
 void run() {
@@ -488,6 +529,8 @@ void run() {
     key_tests(rt);
     place_tests(rt);
     other_tests(rt);
+    settings_tests(rt);
+    broken_tests::run(rt);
     console::g_console = console::State{};
     fresh(&rt);
     sync::reset();

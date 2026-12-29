@@ -79,6 +79,7 @@ i64 cord_finish(u64 cord, u64 how) { return sys::cord_finish(cord, how); }
 
 i64 object_create(u64 pages, u64* out) { return sys::vmo_create(pages, out); }
 i64 object_map(u64 object, u64 address, u64 offset, u64 pages, u32 prot) { return sys::vm_map(object, address, offset, pages, prot); }
+i64 object_pages(u64 object) { return sys::vmo_size(object); }
 i64 channel_create(u64* pair) { return sys::channel_create(pair); }
 i64 channel_send(u64 channel, const void* bytes, u64 length, const u64* handles, u64 count) { return sys::channel_send(channel, bytes, length, handles, count); }
 i64 channel_recv(u64 channel, void* bytes, u64 capacity, u64* handles, u64 room, bool wait) { return sys::channel_recv(channel, bytes, capacity, handles, room, wait ? handleabi::RECV_BLOCK : 0); }
@@ -256,6 +257,7 @@ extern "C" i64 aphelion_main(u64 channel, u64) {
     fork::g_host_file = g_start.handle[startup::HOST];
     voice::g_line = g_start.handle[startup::SOUND];
     cometline::g_line = g_start.handle[startup::COMET];
+    fs::g_panes = g_start.handle[startup::PANES];
     snd::g_door = &song::DOOR;
     if (!file) return refuse(name, "the start-up message names no program");
     if (parsed.command_line) return refuse(name, "a Linux program takes arguments, not a command line");

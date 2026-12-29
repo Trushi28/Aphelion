@@ -151,9 +151,18 @@ struct Runtime {
     i64 (*pipe_peek)(u64 handle, u64 skip, void* buffer, u64 length) = nullptr;
     const voice::Door* sound = nullptr;
     const NetDoor* net = nullptr;
+    u64 panes = 0;
+    u8* (*sheet_make)(u64 bytes, u64* object) = nullptr;
+    const u8* (*object_map)(u64 object, u64* bytes) = nullptr;
 };
 
 inline Runtime* g_runtime = nullptr;
+
+struct Desktop {
+    void (*pause)() = nullptr;
+    void (*thread_ends)() = nullptr;
+};
+inline constinit Desktop g_desktop{};
 
 struct Import {
     const char* dll;

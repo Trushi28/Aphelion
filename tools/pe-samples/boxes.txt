@@ -1,0 +1,22 @@
+save 1 error 0 [C:\boxes\story.txt] title [story.txt] name at 9 ending at 15 kind 1 other 0
+made 1
+again 1 error 0 [C:\boxes\story.txt] title [story.txt] name at 9 ending at 15 kind 1 other 0
+open 0 error 0 [] title [] name at 9 ending at 15 kind 1 other 0
+into 1 error 0 [C:\boxes\story.txt] title [story.txt] name at 9 ending at 15 kind 3 other 0
+now in \boxes
+no room 0 error 3003 needs 23
+title 0 [story.txt] room for 10 none -1
+finder 1
+find 9 [start] with []
+find d [other] with []
+find 45 [other] with []
+finder 1
+find 11 [one] with [two]
+find 21 [one] with [two]
+find 41 [one] with [two]
+font 1 [Arial] high -16 weight 700 slanted 1 points 120
+colour 1 404080
+colour 0 404080
+cleared 1
+boxes done
+stage: 77 orders, 0 failed

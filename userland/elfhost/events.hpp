@@ -67,6 +67,13 @@ inline u64 waiting_in(const File& f) {
 
 inline bool is_pipe(const File& f) { return f.kind == Kind::PipeRead || f.kind == Kind::PipeWrite; }
 
+inline u32 end_wants(const File& f, u32 want) {
+    u32 all = handleabi::WAIT_HANGUP;
+    if (f.kind != Kind::PipeWrite && (want & READS)) all |= handleabi::WAIT_READABLE;
+    if (f.kind != Kind::PipeRead && (want & WRITES)) all |= handleabi::WAIT_WRITABLE;
+    return all;
+}
+
 inline u32 always_ready(const File& f, u32 want) {
     u32 can = 0;
     if (fs::wants_read(f.flags)) can |= READS;
@@ -137,10 +144,11 @@ inline i64 query(Thread& t, Source* source, u32 count) {
         if (r < 0 && r != handleabi::ERR_TIMEDOUT) return fs::error_of(r);
         for (u32 i = 0; i < held; ++i) {
             Source& s = source[owner[i]];
-            bool reads = s.file->kind == Kind::PipeRead;
+            const bool line = s.file->kind == Kind::Line, reads = s.file->kind == Kind::PipeRead || line;
             bool gone = (entry[i].got & handleabi::WAIT_HANGUP) != 0;
+            if (gone && line) s.got |= READS & s.want;
             if (gone) s.got |= reads ? HUP : ERR | (WRITES & s.want);
-            if ((entry[i].got & handleabi::WAIT_READABLE) && !(gone && waiting_in(*s.file) == 0)) s.got |= READS & s.want;
+            if ((entry[i].got & handleabi::WAIT_READABLE) && !(gone && !line && waiting_in(*s.file) == 0)) s.got |= READS & s.want;
             if (entry[i].got & handleabi::WAIT_WRITABLE) s.got |= WRITES & s.want;
         }
         held = 0;
@@ -149,11 +157,8 @@ inline i64 query(Thread& t, Source* source, u32 count) {
     for (u32 i = 0; i < count; ++i) {
         Source& s = source[i];
         s.got = 0;
-        if (is_pipe(*s.file)) {
-            bool reads = s.file->kind == Kind::PipeRead;
-            u32 want = handleabi::WAIT_HANGUP;
-            if (reads && (s.want & READS)) want |= handleabi::WAIT_READABLE;
-            if (!reads && (s.want & WRITES)) want |= handleabi::WAIT_WRITABLE;
+        if (is_pipe(*s.file) || s.file->kind == Kind::Line) {
+            const u32 want = end_wants(*s.file, s.want);
             entry[held] = { s.file->handle, want, 0 };
             owner[held++] = i;
             if (held == handleabi::MAX_WAIT_ENTRIES) {
@@ -193,8 +198,7 @@ inline i64 sleep(Thread& t, const Source* source, u32 count, u64 poked, bool sli
         u32 want = 0;
         u64 handle = f.kind == Kind::Terminal ? tty::keys() : f.handle;
         if (f.kind == Kind::Socket) want = net::watched(f, source[i].want, &handle);
-        else if (f.kind == Kind::PipeRead) want = handleabi::WAIT_HANGUP | ((source[i].want & READS) ? handleabi::WAIT_READABLE : 0);
-        else if (f.kind == Kind::PipeWrite) want = handleabi::WAIT_HANGUP | ((source[i].want & WRITES) ? handleabi::WAIT_WRITABLE : 0);
+        else if (is_pipe(f) || f.kind == Kind::Line) want = end_wants(f, source[i].want);
         else if (f.kind == Kind::Event && (source[i].want & READS)) want = handleabi::WAIT_READABLE;
         else if (f.kind == Kind::Event || f.kind == Kind::Epoll || f.kind == Kind::Sound) slice = true;
         else if (f.kind == Kind::Terminal && (source[i].want & READS)) want = handleabi::WAIT_READABLE | handleabi::WAIT_HANGUP;

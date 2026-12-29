@@ -46,6 +46,11 @@ for u in $UNITS; do
     make -s unit-deps UNIT="$u" > "$TMP/deps"
     if [ "$u" = apxpack ] || [ "$u" = elf ]; then find userland -type f >> "$TMP/deps"; fi
     if [ "$u" = elf ]; then echo tools/elf-samples/linux.cpp >> "$TMP/deps"; fi
+    if [ "$u" = pehost ] || [ "$u" = pehost32 ]; then find tools/pe-samples -maxdepth 1 -type f \( -name '*.play' -o -name '*.txt' \) >> "$TMP/deps"; fi
+    if [ "$u" = pehost ]; then
+        find tools/pe-samples/bin -type f >> "$TMP/deps"
+        printf '%s\n' tools/peinfo.cpp docs/pe-supported.txt >> "$TMP/deps"
+    fi
     if [ "$u" = pehost32 ]; then
         find tools/pe-samples/bin32 -type f >> "$TMP/deps"
         printf '%s\n' tools/pehost32-sample.sh tools/peinfo.cpp docs/pe32-supported.txt >> "$TMP/deps"
@@ -53,7 +58,8 @@ for u in $UNITS; do
     if [ "$u" = macho ] || [ "$u" = machhost ]; then find tools/macho-samples/bin -type f >> "$TMP/deps"; fi
     if [ "$u" = machhost ]; then
         find userland/machhost -type f >> "$TMP/deps"
-        printf '%s\n' tools/machhost_lib_test.cpp tools/machhost-samples.sh >> "$TMP/deps"
+        find tools/macho-samples -maxdepth 1 -type f \( -name '*.play' -o -name '*.txt' \) >> "$TMP/deps"
+        printf '%s\n' tools/machhost_lib_test.cpp tools/machhost-samples.sh tools/machhost_stage.cpp tools/pehost_stage.hpp rust/canvas/data/letters.bin >> "$TMP/deps"
     fi
     hit="$(grep -Fx -f "$TMP/deps" "$TMP/changed" | head -n 1 || true)"
     if [ -n "$hit" ]; then

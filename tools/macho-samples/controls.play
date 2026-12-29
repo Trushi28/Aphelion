@@ -1,0 +1,63 @@
+look 1280 800 100
+wait 50
+on pane
+title? Controls
+size? 560 446
+click 180 58
+type Ada
+key enter
+wait 30
+looks? 2c24236b
+click 150 90
+type secret
+key enter
+click 30 125
+click 340 125
+press 75 154
+drag 120 154
+release 160 154
+key tab
+click 90 190
+wait 30
+looks? 45512f57
+leaves? 1
+key down
+key down
+key enter
+wait 30
+looks? 4a7d76f7
+leaves? 0
+click 260 190
+click 390 184
+click 390 184
+click 390 196
+click 440 190
+click 100 280
+key down
+wheel -60
+wait 30
+looks? 96d112a5
+click 100 280
+click 450 330
+key x
+key shift+y
+key ctrl+k
+press 400 300
+drag 410 300
+release 420 380
+move 430 330
+wheel 40
+move 200 300
+move 430 330
+wait 600
+looks? 56665688
+leaves? 1
+click 430 330
+leaves? 0
+size 700 560
+wait 30
+looks? af64bd7e
+click 180 58
+key ctrl+a
+type Grace
+key ctrl+q

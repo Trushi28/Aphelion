@@ -36,7 +36,8 @@ inline bool is(const char* s, const char* whole) {
 
 inline bool provided(const char* home) {
     constexpr const char* HOMES[] = { "kernel32.dll", "msvcrt.dll", "ucrtbase.dll", "vcruntime140.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "shell32.dll",
-                                      "ole32.dll", "bcrypt.dll", "rpcrt4.dll", "userenv.dll", "winmm.dll", "ws2_32.dll", "mswsock.dll" };
+                                      "ole32.dll", "bcrypt.dll", "rpcrt4.dll", "userenv.dll", "winmm.dll", "ws2_32.dll", "mswsock.dll",
+                                      "msimg32.dll", "comctl32.dll", "comdlg32.dll", "shcore.dll", "shlwapi.dll", "uxtheme.dll", "dwmapi.dll" };
     for (const char* h : HOMES) {
         if (is(home, h)) return true;
     }
@@ -60,6 +61,16 @@ inline const char* numbered(const char* home, u32 ordinal) {
     constexpr const char* FIRST[] = { "accept", "bind", "closesocket", "connect", "getpeername", "getsockname", "getsockopt", "htonl", "htons", "ioctlsocket", "inet_addr", "inet_ntoa",
                                       "listen", "ntohl", "ntohs", "recv", "recvfrom", "select", "send", "sendto", "setsockopt", "shutdown", "socket" };
     constexpr const char* NAMES[] = { "gethostbyaddr", "gethostbyname", "getprotobyname", "getprotobynumber", "getservbyname", "getservbyport", "gethostname" };
+    if (is(home, "comctl32.dll")) {
+        switch (ordinal) {
+            case 17: return "InitCommonControls";
+            case 410: return "SetWindowSubclass";
+            case 411: return "GetWindowSubclass";
+            case 412: return "RemoveWindowSubclass";
+            case 413: return "DefSubclassProc";
+            default: return nullptr;
+        }
+    }
     if (!is(home, "ws2_32.dll")) return nullptr;
     if (ordinal >= 1 && ordinal <= 23) return FIRST[ordinal - 1];
     if (ordinal >= 51 && ordinal <= 57) return NAMES[ordinal - 51];

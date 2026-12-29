@@ -85,7 +85,7 @@ The exact messages are in [RING3.md](RING3.md#sound). Windows programs reach all
 - What plays is heard about 40 to 130 milliseconds later. That is fine for music and too slow for playing an instrument.
 - Any program that is given the line may use the microphone. The top line always shows who listens.
 - A program can leave its voice without a name, and then the panel does not list it. `hush` ends it all the same. Listening cannot be hidden this way.
-- macOS programs have no sound yet; it needs the frameworks that come with programs with windows.
+- macOS programs have no sound yet.
 
 ## Tests
 

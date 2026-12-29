@@ -144,6 +144,8 @@ inline i64 read_file(Thread& t, File& f, u64 to, u64 bytes) {
         case Kind::Event: return events::read_counter(t, f, to, bytes);
         case Kind::Socket: return net::read(t, f, net::one(to, bytes));
         case Kind::Epoll:
+        case Kind::Line:
+        case Kind::Sheet:
         case Kind::Sound: return EINVAL;
         case Kind::Directory: return EISDIR;
         case Kind::Null: return 0;
@@ -172,7 +174,9 @@ inline i64 write_file(Thread& t, File& f, u64 from, u64 bytes) {
         case Kind::Terminal: return tty::write(t, from, bytes);
         case Kind::Event: return events::write_counter(t, f, from, bytes);
         case Kind::Socket: return net::send(t, f, net::one(from, bytes), 0, nullptr);
-        case Kind::Epoll: return EINVAL;
+        case Kind::Epoll:
+        case Kind::Line:
+        case Kind::Sheet: return EINVAL;
         case Kind::Sound: return snd::write(t, f, from, bytes);
         case Kind::Console: return console_out(from, bytes);
         case Kind::Null:

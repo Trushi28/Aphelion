@@ -1,0 +1,40 @@
+launched NSApplicationDidFinishLaunchingNotification
+window 1 key 1 frame {{0, 0}, {560, 420}}
+typing A
+typing Ad
+typing Ada
+typed Ada
+Hello, Ada!
+secret has 6 letters
+With sugar 1
+Large 2
+slid 25
+slid 50
+slid 72
+picked Pear 1
+segment 1
+step 1
+step 2
+step 1
+switch 1
+row 1
+row 2
+row 1
+sketch down 103 84 clicks 1
+sketch up 103 84
+sketch key x code 7 flags 0
+sketch key Y code 16 flags 2
+sketch key k code 40 flags 10
+sketch down 53 114 clicks 1
+sketch up 63 114
+sketch wheel -40
+sketch down 83 84 clicks 1
+sketch up 83 84
+now {{0, 0}, {700, 534}}
+typing G
+typing Gr
+typing Gra
+typing Grac
+typing Grace
+goodbye
+stage: 63 orders, 0 failed

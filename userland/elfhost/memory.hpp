@@ -512,6 +512,21 @@ inline i64 map(u64 hint, u64 bytes, u32 prot, Where where, bool anonymous, bool 
     return map_locked(base, bytes, prot, anonymous, false, shared);
 }
 
+inline i64 map_object(u64 object, u64 offset, u64 bytes, u32 prot) {
+    if (bytes == 0 || bytes > highest()) return EINVAL;
+    bytes = page_up(bytes);
+    Guard guard(g.lock);
+    u64 base = 0;
+    if (g.runs >= MAX_RUNS || !gap(bytes, &base)) return ENOMEM;
+    if (const i64 e = map_locked(base, bytes, prot, false, false); e < 0) return e;
+    if (os::object_map(object, base, offset / PAGE, bytes / PAGE, usable(prot)) != static_cast<i64>(base)) {
+        erase_area(first_ending_after(base));
+        return ENOMEM;
+    }
+    add_run(base, base + bytes);
+    return static_cast<i64>(base);
+}
+
 inline i64 unmap(u64 base, u64 bytes) {
     if ((base & (PAGE - 1)) || bytes == 0 || base >= highest() || bytes > highest() - base) return EINVAL;
     Guard guard(g.lock);

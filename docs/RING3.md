@@ -373,6 +373,11 @@ The request is `PANE`, version (1), the length of the name, width, height, a sea
 | `D` turn (32 bits), areas | these areas (at most 30, none means everything) are finished and can be shown |
 | `T` title, `L` least and most size, `P` shape of the pointer | |
 | `W` | tell me when it is time for the next frame |
+| `J` area, side, width, height | with a handle, its end of a new channel: a leaf, see below |
+| `K` bytes (32 bits) | with a handle: the memory object holds text for the shared clipboard, 1 MiB at most; only the window in front may do this |
+| `G` | give me what is on the shared clipboard |
+| `U` number (64 bits) | from the window in front: the window that knows this number may come before me |
+| `V` number (64 bits) | I know this number |
 
 | Cornea says | |
 |---|---|
@@ -383,7 +388,16 @@ The request is `PANE`, version (1), the length of the name, width, height, a sea
 | `p` seat | to be kept, and sent along when the window has to be asked for again |
 | `c` | the user wants the window closed; the program closes the channel when it is ready |
 | `l` | input was left out because the program did not listen |
+| `y` turn, bytes | the shared clipboard, in a handle that can only be read; the turn counts how often it changed |
 | `e` reason | the window is gone |
+
+**Leaves.** A menu, an open list or a tip may be larger than its window. Such a leaf hangs on an area of its window, below it or beside it (`J` with side 0 or 1), and Cornea chooses the side with more room. It has a channel like a window, with the same messages, but no bar and no place in the overview, and it never takes the keyboard. A click elsewhere sends it `c`, and it goes with its window.
+
+**One window for another.** A program cannot push itself to the front. It can pass the front from one of its windows to another: the one in front says `U` with a random number, the other says `V` with the same, in either order. The offer ends as soon as any other window comes to the front. Hosts of Windows and macOS programs use it to bring a dialog back when somebody clicks on the window behind it.
+
+**A window of one size.** If `L` names the same least and most size, the window has no button to fill the screen and its edges do not move.
+
+**Asking without a window.** `LOOK` and version (1), sent on the `panes` slot with one handle, gets one answer, `i`: the size of the screen, the scale and the letters. Windows programs want to know this before they open anything.
 
 When the channel closes without `e`, Cornea has fallen. The program asks again with its last seat, for up to 20 seconds, and the user sees the window in its old place.
 

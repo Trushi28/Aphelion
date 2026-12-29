@@ -10,6 +10,9 @@ pub const MOST_NAME: usize = 48;
 pub const MOST_TITLE: usize = 120;
 pub const MOST_AREAS: usize = 30;
 pub const MOST_SIDE: i32 = 8192;
+pub const MOST_KEPT: usize = 1 << 20;
+/// Asks on the line, with a channel, what the screen is like; the answer is one `Tell::Look`.
+pub const LOOK: [u8; 5] = *b"LOOK\x01";
 
 pub type Seat = [u8; 16];
 
@@ -40,6 +43,24 @@ pub enum Shape {
 
 const SHAPES: [Shape; 10] = [Shape::Arrow, Shape::Hand, Shape::Text, Shape::Cross, Shape::Move, Shape::Wide, Shape::Tall, Shape::Falling, Shape::Rising, Shape::None];
 
+/// Where a leaf lies. It turns to the other side when there is no room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Side {
+    #[default]
+    Below = 0,
+    Beside = 1,
+}
+
+/// A small pane without a frame that belongs to another one, such as a menu. The area is the thing it opens from, counted from the corner of that pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Leaf {
+    pub from: Area,
+    pub side: Side,
+    pub w: u16,
+    pub h: u16,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Say {
     Sheet { w: u16, h: u16 },
@@ -48,6 +69,12 @@ pub enum Say {
     Limits { least: (u16, u16), most: (u16, u16) },
     Shape(Shape),
     Soon,
+    Leaf(Leaf),
+    Keep { bytes: u32 },
+    Fetch,
+    /// The window in front lets the one that knows this number come before it.
+    Give { word: u64 },
+    Take { word: u64 },
     Order(Order),
 }
 
@@ -106,8 +133,15 @@ pub enum Tell {
     Front(bool),
     Close,
     Missed,
+    Look { w: u16, h: u16, scale: u16 },
+    Kept { turn: u32, bytes: u32 },
     Ended(String),
     News(News),
+}
+
+/// How far a leaf lies from the corner of the pane it belongs to, as the seat in its `Open` says it.
+pub fn leaf_place(seat: &Seat) -> (i32, i32) {
+    (i16::from_le_bytes([seat[0], seat[1]]) as i32, i16::from_le_bytes([seat[2], seat[3]]) as i32)
 }
 
 pub fn plain(text: &str, most: usize) -> String {
@@ -229,6 +263,14 @@ impl Say {
             Say::Limits { least, most } => Out::new(b'L').half(least.0).half(least.1).half(most.0).half(most.1).0,
             Say::Shape(s) => Out::new(b'P').byte(*s as u8).0,
             Say::Soon => Out::new(b'W').0,
+            Say::Leaf(l) => {
+                let near = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as u16;
+                Out::new(b'J').half(near(l.from.x)).half(near(l.from.y)).half(near(l.from.w)).half(near(l.from.h)).byte(l.side as u8).half(l.w).half(l.h).0
+            }
+            Say::Keep { bytes } => Out::new(b'K').bytes(&bytes.to_le_bytes()).0,
+            Say::Fetch => Out::new(b'G').0,
+            Say::Give { word } => Out::new(b'U').bytes(&word.to_le_bytes()).0,
+            Say::Take { word } => Out::new(b'V').bytes(&word.to_le_bytes()).0,
             Say::Order(o) => o.write(),
         }
     }
@@ -262,6 +304,27 @@ impl Say {
                 r.end(Say::Shape(s))
             }
             b'W' => r.end(Say::Soon),
+            b'J' => {
+                let mut near = || r.half().map(|v| v as i16 as i32);
+                let from = Area::new(near()?, near()?, near()?, near()?);
+                let side = *[Side::Below, Side::Beside].get(r.byte()? as usize)?;
+                let (w, h) = (r.half()?, r.half()?);
+                let fine = from.w >= 0 && from.h >= 0 && w > 0 && h > 0 && w as i32 <= MOST_SIDE && h as i32 <= MOST_SIDE;
+                r.end(Say::Leaf(Leaf { from, side, w, h })).filter(|_| fine)
+            }
+            b'K' => {
+                let bytes = r.word()?;
+                r.end(Say::Keep { bytes }).filter(|_| bytes as usize <= MOST_KEPT)
+            }
+            b'G' => r.end(Say::Fetch),
+            b'U' => {
+                let word = r.long()?;
+                r.end(Say::Give { word })
+            }
+            b'V' => {
+                let word = r.long()?;
+                r.end(Say::Take { word })
+            }
             _ => Order::read(b).map(Say::Order),
         }
     }
@@ -282,6 +345,8 @@ impl Tell {
             Tell::Front(on) => Out::new(b'f').byte(*on as u8).0,
             Tell::Close => Out::new(b'c').0,
             Tell::Missed => Out::new(b'l').0,
+            Tell::Look { w, h, scale } => Out::new(b'i').half(*w).half(*h).half(*scale).0,
+            Tell::Kept { turn, bytes } => Out::new(b'y').bytes(&turn.to_le_bytes()).bytes(&bytes.to_le_bytes()).0,
             Tell::Ended(why) => Out::new(b'e').bytes(plain(why, MOST_TITLE).as_bytes()).0,
             Tell::News(n) => n.write(),
         }
@@ -310,6 +375,8 @@ impl Tell {
             b'f' => Tell::Front(r.byte()? != 0),
             b'c' => Tell::Close,
             b'l' => Tell::Missed,
+            b'i' => Tell::Look { w: r.half()?, h: r.half()?, scale: r.half()? },
+            b'y' => Tell::Kept { turn: r.word()?, bytes: r.word()? },
             b'e' => return r.text(MOST_TITLE).map(Tell::Ended),
             _ => return News::read(b).map(Tell::News),
         };
@@ -341,6 +408,11 @@ mod tests {
             Say::Limits { least: (1, 2), most: (3, 4) },
             Say::Shape(Shape::Rising),
             Say::Soon,
+            Say::Leaf(Leaf { from: Area::new(-5, 20, 300, 0), side: Side::Beside, w: 120, h: 400 }),
+            Say::Keep { bytes: MOST_KEPT as u32 },
+            Say::Fetch,
+            Say::Give { word: 0x0102_0304_0506_0708 },
+            Say::Take { word: u64::MAX },
         ]
     }
 
@@ -358,6 +430,8 @@ mod tests {
             Tell::Front(true),
             Tell::Close,
             Tell::Missed,
+            Tell::Look { w: 1280, h: 760, scale: 125 },
+            Tell::Kept { turn: 9, bytes: 70_000 },
             Tell::Ended("too many windows".into()),
         ]
     }
@@ -396,6 +470,10 @@ mod tests {
         assert_eq!(Say::read(&Say::Sheet { w: 8193, h: 5 }.write()), None);
         assert_eq!(Say::read(&[&b"D\0\0\0\0"[..], &[0; 8 * (MOST_AREAS + 1)]].concat()), None);
         assert_eq!(Say::read(b"T\xFF"), None);
+        assert_eq!(Say::read(&Say::Keep { bytes: MOST_KEPT as u32 + 1 }.write()), None);
+        for l in [Leaf { w: 0, h: 5, ..Leaf::default() }, Leaf { w: 5, h: 8193, ..Leaf::default() }, Leaf { w: 5, h: 5, from: Area::new(0, 0, -1, 0), side: Side::Below }] {
+            assert_eq!(Say::read(&Say::Leaf(l).write()), None);
+        }
         assert_eq!(Ask::read(&Ask { w: 0, h: 1, ..Ask::default() }.write()), None);
     }
 

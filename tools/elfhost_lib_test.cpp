@@ -130,6 +130,7 @@ struct Object {
     u64 at;
     u64 pages;
     bool used;
+    u32 more;
 };
 Object g_object[OBJECTS];
 u32 g_objects = 0;
@@ -142,6 +143,8 @@ struct Wire {
     u32 length[WIRE_DEPTH];
     u32 first, count;
     bool open;
+    u32 more;
+    u64 given[WIRE_DEPTH];
 };
 Wire g_wires[WIRES];
 
@@ -199,6 +202,7 @@ i64 handle_close(u64 handle) {
     if (handle & OBJECT) {
         Object& o = g_object[handle & (OBJECTS - 1)];
         if (!o.used) return handleabi::ERR_BADHANDLE;
+        if (o.more) return --o.more, 0;
         linux_call(lx::SYS_munmap, o.at, o.pages * 4096);
         o = Object{};
         --g_objects;
@@ -207,6 +211,7 @@ i64 handle_close(u64 handle) {
     if (handle & WIRE) {
         Wire& w = g_wires[handle & (WIRES - 1)];
         if (!w.open) return handleabi::ERR_BADHANDLE;
+        if (w.more) return --w.more, 0;
         w.open = false;
         return 0;
     }
@@ -250,6 +255,11 @@ i64 object_map(u64 object, u64 address, u64 offset, u64 pages, u32 prot) {
     return at;
 }
 
+i64 object_pages(u64 object) {
+    const Object& o = g_object[object & (OBJECTS - 1)];
+    return (object & OBJECT) && o.used ? static_cast<i64>(o.pages) : handleabi::ERR_BADHANDLE;
+}
+
 i64 channel_create(u64* pair) {
     lx::Guard guard(g_table);
     if (town::g_open) {
@@ -281,12 +291,13 @@ i64 channel_send(u64 channel, const void* bytes, u64 length, const u64* given, u
     const u32 at = static_cast<u32>(channel & (WIRES - 1));
     if (!(channel & WIRE) || !g_wires[at].open) return handleabi::ERR_BADHANDLE;
     Wire& to = g_wires[at ^ 1];
-    if (length > 256 || count) return handleabi::ERR_TOOBIG;
+    if (length > 256 || count > 1) return handleabi::ERR_TOOBIG;
     if (!to.open) return handleabi::ERR_CLOSED;
     if (to.count == WIRE_DEPTH) return handleabi::ERR_AGAIN;
     const u32 slot = (to.first + to.count++) % WIRE_DEPTH;
     __builtin_memcpy(to.text[slot], bytes, length);
     to.length[slot] = static_cast<u32>(length);
+    to.given[slot] = count ? given[0] : 0;
     return 0;
 }
 
@@ -306,13 +317,24 @@ i64 channel_recv(u64 channel, void* bytes, u64 capacity, u64* given, u64 many, b
     const u32 n = w.length[w.first];
     if (n > capacity) return handleabi::ERR_TOOBIG;
     __builtin_memcpy(bytes, w.text[w.first], n);
+    const u64 with = w.given[w.first];
+    if (with && !many) return handleabi::ERR_TOOBIG;
+    if (with) given[0] = with;
     w.first = (w.first + 1) % WIRE_DEPTH;
     --w.count;
-    return n;
+    return static_cast<i64>(static_cast<u64>(with != 0) << 32 | n);
 }
 
 i64 handle_copy(u64 handle, u64 rights, u64* out) {
     lx::Guard guard(g_table);
+    if (handle & (OBJECT | WIRE)) {
+        Object& o = g_object[handle & (OBJECTS - 1)];
+        Wire& w = g_wires[handle & (WIRES - 1)];
+        if ((handle & OBJECT) ? !o.used : !w.open) return handleabi::ERR_BADHANDLE;
+        ++((handle & OBJECT) ? o.more : w.more);
+        *out = handle;
+        return 0;
+    }
     auto r = lens::narrow(*g_domain, Lens(handle), lens::Rights::from_bits(static_cast<u32>(rights)));
     if (r.ok()) *out = r.value().raw;
     return plain(r);
@@ -322,6 +344,18 @@ i64 handle_info(u64) { return static_cast<i64>(lens::RIGHTS_ALL_BITS); }
 
 i64 handle_wait(handleabi::WaitEntry* entries, u64 count, u64 timeout_ms) {
     if (count == 0 || count > handleabi::MAX_WAIT_ENTRIES) return userabi::ERR_INVAL;
+    if (entries[0].handle & WIRE) {
+        const u64 since = host_ns();
+        for (;; usleep(100)) {
+            const u32 at = static_cast<u32>(entries[0].handle & (WIRES - 1));
+            const Wire &w = g_wires[at], &far = g_wires[at ^ 1];
+            const u32 now = (w.count ? handleabi::WAIT_READABLE : 0) | (far.open && far.count < WIRE_DEPTH ? handleabi::WAIT_WRITABLE : 0) | (far.open ? 0 : handleabi::WAIT_HANGUP);
+            entries[0].got = now & (entries[0].want | handleabi::WAIT_HANGUP);
+            for (u64 i = 1; i < count; ++i) entries[i].got = 0;
+            if (entries[0].got) return 1;
+            if (timeout_ms != orbital::FOREVER && host_ns() - since >= timeout_ms * 1000000) return handleabi::ERR_TIMEDOUT;
+        }
+    }
     lens::Wait waits[handleabi::MAX_WAIT_ENTRIES];
     lens::Stream* streams[handleabi::MAX_WAIT_ENTRIES];
     for (u64 i = 0; i < count; ++i) {
@@ -1964,6 +1998,107 @@ void chorus_close(const voice::Line&) { ++g_chorus.closed; }
 
 constexpr voice::Door CHORUS{ &chorus_open, &chorus_hear, &chorus_say, &chorus_close };
 
+void pane_checks() {
+    using namespace lx;
+    constexpr u64 NAME = STRUCT_AT + 600, HEAD = STRUCT_AT, VECTOR = STRUCT_AT + 64, EXTRA = STRUCT_AT + 128, FDS = STRUCT_AT + 200;
+    const auto open_named = [&](const char* name, u64 flags) {
+        __builtin_memcpy(mine(NAME), name, text_length(name) + 1);
+        return host_call(SYS_open, g_mine + NAME, flags, 0);
+    };
+    const u32 objects = g_objects;
+    bool good = open_named("/dev/pane", O_RDWR) == ENOENT && open_named("/dev/sheet", O_RDWR) == ENOENT;
+    expect(good, "without a desktop there is neither a pane device nor a sheet");
+    u64 ends[2] = {};
+    good = os::channel_create(ends) == 0;
+    fs::g_panes = ends[0];
+    const i64 line = open_named("/dev/pane", O_RDWR | O_CLOEXEC), sheet = open_named("/dev/sheet", O_RDWR | O_CLOEXEC);
+    good = good && line >= 0 && sheet >= 0 && host_call(SYS_ioctl, line, panes::NEW_LINE, g_mine + FDS) == 0;
+    i32 pair[2] = { -1, -1 };
+    __builtin_memcpy(pair, mine(FDS), 8);
+    expect(good && pair[0] >= 0 && pair[1] >= 0 && pair[0] != pair[1], "a program reaches the desktop's line and makes lines of its own");
+
+    good = host_call(SYS_mmap, 0, 4096, 3, MAP_SHARED, sheet) == EINVAL && host_call(SYS_ftruncate, sheet, 0) == EINVAL && host_call(SYS_ftruncate, sheet, panes::MOST_SHEET + 1) == EINVAL;
+    good = good && host_call(SYS_ftruncate, sheet, 10000) == 0 && host_call(SYS_ftruncate, sheet, 10000) == 0 && host_call(SYS_ftruncate, sheet, 20000) == EINVAL;
+    const i64 at = host_call(SYS_mmap, 0, 10000, 3, MAP_SHARED, sheet);
+    good = good && at > 0 && host_call(SYS_mmap, 0, 12289, 3, MAP_SHARED, sheet) == EINVAL && host_call(SYS_mmap, 0, 4096, 3, MAP_PRIVATE, sheet) == EINVAL && host_call(SYS_mmap, 0, 4096, 5, MAP_SHARED, sheet) == EINVAL && host_call(SYS_mmap, 0, 4096, 3, MAP_SHARED, sheet, 12288) == EINVAL;
+    good = good && host_call(SYS_read, sheet, g_mine + DATA_AT, 4) == EINVAL && host_call(SYS_write, sheet, g_mine + DATA_AT, 4) == EINVAL && host_call(SYS_ioctl, sheet, panes::NEW_LINE, g_mine + FDS) == ENOTTY;
+    if (at > 0) __builtin_memcpy(reinterpret_cast<void*>(at + 8192), "picture", 8);
+    expect(good, "a sheet has one size, is mapped shared and whole, and is no ordinary file");
+
+    const auto message = [&](i64 fd, u64 number, u32 flags, u64 bytes, i64 with, u64 extra = panes::ENCLOSED, u32 kind = 1) {
+        const Vector v[2] = { { g_mine + DATA_AT, least(bytes, 3) }, { g_mine + DATA_AT + 3, bytes - least(bytes, 3) } };
+        const Message m{ 0, 0, 0, g_mine + VECTOR, 2, g_mine + EXTRA, extra, 0, 0 };
+        const panes::Enclosed c{ panes::ENCLOSED, 1, kind, static_cast<i32>(with), 0 };
+        __builtin_memcpy(mine(HEAD), &m, sizeof(m));
+        __builtin_memcpy(mine(VECTOR), v, sizeof(v));
+        if (number == SYS_sendmsg) __builtin_memcpy(mine(EXTRA), &c, sizeof(c));
+        return host_call(number, fd, g_mine + HEAD, flags);
+    };
+    const auto poll = [&](i64 fd, i16 want) {
+        const Poll p{ static_cast<i32>(fd), want, 0 };
+        __builtin_memcpy(mine(HEAD), &p, sizeof(p));
+        const i64 n = host_call(SYS_poll, g_mine + HEAD, 1, 0);
+        Poll got;
+        __builtin_memcpy(&got, mine(HEAD), sizeof(got));
+        return n < 0 ? n : static_cast<i64>(got.returned);
+    };
+    __builtin_memcpy(mine(DATA_AT), "a word for cornea", 17);
+    good = poll(pair[1], 5) == 4 && message(pair[0], SYS_sendmsg, 0x4000, 17, sheet) == 17 && poll(pair[1], 5) == 5;
+    __builtin_memset(mine(DATA_AT), 0, 32);
+    good = good && message(pair[1], SYS_recvmsg, 0x40000040, 256, 0) == 17 && memcmp(mine(DATA_AT), "a word for cornea", 17) == 0;
+    Message got;
+    panes::Enclosed with;
+    __builtin_memcpy(&got, mine(HEAD), sizeof(got));
+    __builtin_memcpy(&with, mine(EXTRA), sizeof(with));
+    good = good && got.extra_bytes == panes::ENCLOSED && got.flags == 0 && with.fd > 2 && with.kind == 1;
+    const i64 seen = good ? host_call(SYS_mmap, 0, 12288, 1, MAP_SHARED, with.fd) : 0;
+    good = good && seen > 0 && memcmp(reinterpret_cast<void*>(seen + 8192), "picture", 8) == 0 && host_call(SYS_mmap, 0, 4096, 3, MAP_SHARED, with.fd) == EACCES && host_call(SYS_fstat, with.fd, g_mine + HEAD) == 0 && *reinterpret_cast<u64*>(mine(HEAD + 48)) == 12288;
+    expect(good, "a word arrives whole with the sheet it carries, which the receiver may only read");
+
+    good = message(pair[1], SYS_recvmsg, 0x40, 256, 0) == EAGAIN && message(pair[0], SYS_sendmsg, 0, 257, 0, 0) == EMSGSIZE && message(pair[0], SYS_sendmsg, 0, 0, 0, 0) == EINVAL;
+    good = good && message(pair[0], SYS_sendmsg, 0, 5, 99) == EBADF && message(pair[0], SYS_sendmsg, 0, 5, 1) == EINVAL && message(pair[0], SYS_sendmsg, 0, 5, sheet, 12) == EINVAL && message(pair[0], SYS_sendmsg, 0, 5, sheet, 20, 2) == EINVAL;
+    good = good && message(sheet, SYS_sendmsg, 0, 5, 0, 0) == ENOTSOCK && host_call(SYS_read, pair[0], g_mine + DATA_AT, 4) == EINVAL && host_call(SYS_connect, pair[0], g_mine, 16) == ENOTSOCK;
+    u32 sent = 0;
+    while (sent < 100 && message(pair[0], SYS_sendmsg, 0x40, 200, sheet) == 200) ++sent;
+    good = good && sent == WIRE_DEPTH && message(pair[0], SYS_sendmsg, 0x40, 200, sheet) == EAGAIN && poll(pair[0], 5) == 0;
+    good = good && message(pair[1], SYS_recvmsg, 0x40, 50, 0) == 50;
+    __builtin_memcpy(&got, mine(HEAD), sizeof(got));
+    __builtin_memcpy(&with, mine(EXTRA), sizeof(with));
+    good = good && (got.flags & 0x20) && host_call(SYS_close, with.fd) == 0 && message(pair[1], SYS_recvmsg, 0x40, 256, 0, 0) == 200;
+    __builtin_memcpy(&got, mine(HEAD), sizeof(got));
+    good = good && got.flags == 8 && poll(pair[0], 5) == 4;
+    expect(good, "what does not fit is refused or said to be cut, and a full line asks to be waited for");
+    const u32 before = g_objects;
+    good = host_call(SYS_close, pair[0]) == 0 && (poll(pair[1], 1) & 0x11) == 0x11;
+    for (u32 i = 2; i < sent; ++i) {
+        good = good && message(pair[1], SYS_recvmsg, 0, 256, 0) == 200;
+        __builtin_memcpy(&with, mine(EXTRA), sizeof(with));
+        good = good && host_call(SYS_close, with.fd) == 0;
+    }
+    good = good && message(pair[1], SYS_recvmsg, 0, 256, 0) == 0 && message(pair[1], SYS_sendmsg, 0, 5, 0, 0) == EPIPE && host_call(SYS_close, pair[1]) == 0 && g_objects == before;
+    __builtin_memcpy(&with, mine(EXTRA), sizeof(with));
+    expect(good, "after the other end is gone its last words are still heard, then comes the end");
+    good = message(line, SYS_sendmsg, 0, 5, sheet) == 5 && g_wires[ends[1] & (WIRES - 1)].count == 1;
+    u8 word[256];
+    u64 given = 0;
+    good = good && os::channel_recv(ends[1], word, sizeof(word), &given, 1, false) == (1ll << 32 | 5) && os::handle_close(given) == 0;
+    expect(good, "the desktop hears what is said on its line");
+    g_refuse_maps = 1;
+    const i64 more = open_named("/dev/sheet", O_RDWR);
+    good = more >= 0 && host_call(SYS_ftruncate, more, 4096) == ENOMEM && host_call(SYS_ftruncate, more, 4096) == 0;
+    g_refuse_maps = 1;
+    good = good && host_call(SYS_mmap, 0, 4096, 3, MAP_SHARED, more) == ENOMEM;
+    const i64 again = host_call(SYS_mmap, 0, 4096, 3, MAP_SHARED, more);
+    good = good && again > 0 && host_call(SYS_munmap, again, 4096) == 0 && host_call(SYS_close, more) == 0;
+    good = good && host_call(SYS_munmap, at, 10000) == 0 && host_call(SYS_munmap, seen, 12288) == 0 && host_call(SYS_close, sheet) == 0 && host_call(SYS_close, line) == 0;
+    for (u32 fd = 3; fd < MAX_FDS; ++fd)
+        if (self().process->fd[fd].open && fs::g_files[self().process->fd[fd].file].kind == Kind::Sheet) (void)host_call(SYS_close, fd);
+    os::handle_close(ends[0]);
+    os::handle_close(ends[1]);
+    fs::g_panes = 0;
+    expect(good && g_objects == objects, "without memory a sheet is refused and can be tried again, and nothing stays behind");
+}
+
 void sound_checks() {
     using namespace lx;
     Chorus& c = g_chorus;
@@ -2663,6 +2798,7 @@ int main(int argc, char** argv) {
     terminal_checks();
     description_checks();
     sound_checks();
+    pane_checks();
     if (argc > 3 && runs == 0) return g_failures ? 1 : 0;
     timer_checks();
     failed_replace();

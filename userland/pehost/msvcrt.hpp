@@ -34,6 +34,8 @@ struct LConv {
 };
 
 inline i32 g_commode = 0;
+inline u32 g_locale_page = 0;
+inline i32 g_letter_most = 1;
 inline i32 g_app_type = 0;
 inline char** g_initenv = nullptr;
 inline char* g_nothing[1] = { nullptr };
@@ -777,6 +779,7 @@ PEHOST_CDECL inline void _unlock(i32) { sync::release(sync::g_sync.crt); }
 PEHOST_CDECL inline u32 ___lc_codepage_func() { return 0; }
 
 PEHOST_CDECL inline i32 ___mb_cur_max_func() { return 1; }
+PEHOST_CDECL inline i32* __p___mb_cur_max() { return &g_letter_most; }
 
 }
 
@@ -799,7 +802,7 @@ inline const ImportTable* msvcrt_table() {
         PEHOST_FN(localeconv), PEHOST_FN(_onexit), PEHOST_FN(atexit), PEHOST_FN(_cexit), PEHOST_FN(exit), PEHOST_FN(_exit),
         PEHOST_FN(abort), PEHOST_FN(_amsg_exit), PEHOST_FN(signal), PEHOST_FN(__set_app_type), PEHOST_FN(__setusermatherr),
         PEHOST_FN(_initterm), PEHOST_FN(_initterm_e), PEHOST_FN(__getmainargs), PEHOST_FN(_lock), PEHOST_FN(_unlock), PEHOST_FN(_beginthreadex), PEHOST_FN(_endthreadex), PEHOST_FN(_beginthread), PEHOST_FN(_endthread),
-        PEHOST_FN(___lc_codepage_func), PEHOST_FN(___mb_cur_max_func), PEHOST_FN(_XcptFilter), PEHOST_FN(longjmp),
+        PEHOST_FN(___lc_codepage_func), PEHOST_FN(___mb_cur_max_func), PEHOST_FN(__p___mb_cur_max), PEHOST_FN(_XcptFilter), PEHOST_FN(longjmp),
         { "msvcrt.dll", "_setjmp", reinterpret_cast<void*>(&SetJumpEntry) },
 #ifdef __i386__
         PEHOST_FRAMES("msvcrt.dll"),
@@ -809,7 +812,7 @@ inline const ImportTable* msvcrt_table() {
         { "msvcrt.dll", "_CxxThrowException", reinterpret_cast<void*>(&_CxxThrowExceptionEntry) }, { "msvcrt.dll", "__CxxFrameHandler", PEHOST_CXX_FRAME },
         { "msvcrt.dll", "__CxxFrameHandler3", PEHOST_CXX_FRAME },
 
-        PEHOST_DATA(_fmode, g_fmode), PEHOST_DATA(_commode, g_commode), PEHOST_DATA(__initenv, g_initenv),
+        PEHOST_DATA(_fmode, g_fmode), PEHOST_DATA(_commode, g_commode), PEHOST_DATA(__lc_codepage, g_locale_page), PEHOST_DATA(__mb_cur_max, g_letter_most), PEHOST_DATA(__initenv, g_initenv),
     };
 #undef PEHOST_FN
 #undef PEHOST_DATA

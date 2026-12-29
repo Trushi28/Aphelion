@@ -148,6 +148,8 @@ inline void block_all() {
     lx::call(lx::SIGPROCMASK, 0, lx::at(&all), 0, 8);
 }
 
+inline constinit void (*g_end_pool)(Thread*) = nullptr;
+
 [[noreturn]] inline void pthread_exit(void* result) {
     Thread* t = self();
     t->result = result;
@@ -157,6 +159,7 @@ inline void block_all() {
         t->cleanup = c->next;
         c->routine(c->argument);
     }
+    if (g_end_pool) g_end_pool(t);
     end_locals(t);
     run_key_ends(t);
     if (__atomic_sub_fetch(&g_thread_count, 1, __ATOMIC_ACQ_REL) == 0) exit(0);

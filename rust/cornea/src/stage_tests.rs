@@ -47,7 +47,7 @@ impl Room {
         while !self.stage.out.is_empty() {
             for o in core::mem::take(&mut self.stage.out) {
                 match o {
-                    Out::Drop(id) => drop(self.programs.remove(&id)),
+                    Out::Drop(id) => drop(self.programs.remove(&id).expect("dropped twice")),
                     Out::Tell(id, t) => {
                         let p = self.programs.get_mut(&id).expect("a closed program was told something");
                         match &t {
@@ -73,6 +73,13 @@ impl Room {
     fn open_at(&mut self, w: u16, h: u16, title: &str, seat: Seat, lazy: bool) -> Id {
         let id = self.stage.open(&Ask { w, h, title: title.into(), name: "test".into(), seat }).unwrap();
         self.programs.insert(id, Program { lazy, ..Program::default() });
+        self.hear();
+        id
+    }
+
+    fn leaf(&mut self, to: Id, from: Area, side: Side, w: u16, h: u16) -> Id {
+        let id = self.stage.open_leaf(to, &Leaf { from, side, w, h }).unwrap();
+        self.programs.insert(id, Program::default());
         self.hear();
         id
     }
@@ -149,6 +156,18 @@ impl Room {
 
     fn told(&mut self, id: Id) -> Vec<Tell> {
         core::mem::take(&mut self.programs.get_mut(&id).unwrap().told)
+    }
+
+    fn check_leaves(&self) {
+        for (i, w) in self.stage.windows.iter().enumerate() {
+            let Some(t) = w.tie else { continue };
+            if w.leaving {
+                continue;
+            }
+            let p = self.stage.find(t.to).expect("a leaf without its window");
+            assert!(p < i && self.stage.windows[p..i].iter().skip(1).all(|o| self.stage.root(o.id) == self.stage.root(w.id)), "a leaf strayed");
+        }
+        assert!(self.stage.front.is_none_or(|f| self.stage.root(f) == f), "a leaf is in front");
     }
 
     fn check_whole(&mut self, what: &str) {
@@ -265,6 +284,15 @@ fn edges_and_corners_size_a_window_within_its_limits() {
     assert_eq!(r.programs[&id].size, (140, 230));
     r.stage.say(id, Say::Limits { least: (200, 100), most: (200, 100) }, &mut |_, _| {});
     assert!(!matches!(r.stage.hit(b.x + 210 - 3, b.y + 100), Some((_, Part::Edge(_)))));
+    let (f, body) = (r.stage.frame(0), r.body(id));
+    assert_eq!(r.stage.knobs(0), [Knob::Close]);
+    let whole = r.stage.knob_area(f, 1);
+    assert_eq!(r.stage.hit(whole.x + 5, whole.y + 5).unwrap().1, Part::Bar);
+    r.to(f.x + 30, f.y + 10);
+    r.click();
+    r.click();
+    r.wait(300);
+    assert_eq!(r.body(id), body);
     r.check_whole("after sizing");
 }
 
@@ -320,7 +348,7 @@ fn closing_asks_first_and_insists_later() {
     let mut r = Room::new();
     let id = r.open(300, 200, "Stubborn");
     r.wait(300);
-    let k = r.stage.knob_area(r.stage.frame(0), Knob::Close);
+    let k = r.stage.knob_area(r.stage.frame(0), 0);
     r.to(k.x + 5, k.y + 5);
     r.wait(20);
     r.save("knob");
@@ -412,6 +440,34 @@ fn a_window_that_is_leaving_says_nothing_more() {
     r.stage.say(id, Say::Done { turn: 9, areas: vec![] }, &mut |_, _| asked += 1);
     assert_eq!((asked, r.stage.windows[0].title.as_str()), (0, "Leaving"));
     assert!(r.stage.out.is_empty());
+}
+
+#[test]
+fn the_front_window_can_hand_its_place_to_one_that_knows_the_word() {
+    let mut r = Room::new();
+    let (dialog, page, other) = (r.open(200, 150, "Dialog"), r.open(400, 300, "Page"), r.open(300, 200, "Other"));
+    r.wait(300);
+    r.stage.bring(page);
+    let say = |r: &mut Room, id, what| r.stage.say(id, what, &mut |_, _| {});
+    say(&mut r, dialog, Say::Take { word: 7 });
+    assert_eq!(r.stage.front, Some(page), "nobody comes to the front unasked");
+    say(&mut r, other, Say::Give { word: 7 });
+    assert_eq!(r.stage.front, Some(page), "only the window in front can give its place away");
+    say(&mut r, page, Say::Give { word: 8 });
+    assert_eq!(r.stage.front, Some(page), "and only to the one that knows the word");
+    say(&mut r, page, Say::Give { word: 7 });
+    assert_eq!(r.stage.front, Some(dialog), "the words may come in this order");
+    r.stage.bring(page);
+    say(&mut r, page, Say::Give { word: 9 });
+    say(&mut r, dialog, Say::Take { word: 9 });
+    assert_eq!(r.stage.front, Some(dialog), "or in the other");
+    r.stage.bring(page);
+    say(&mut r, page, Say::Give { word: 5 });
+    r.stage.bring(other);
+    say(&mut r, dialog, Say::Take { word: 5 });
+    assert_eq!(r.stage.front, Some(other), "a gift ends when the user picks another window");
+    r.wait(400);
+    r.check_whole("after handing the front around");
 }
 
 #[test]
@@ -598,7 +654,7 @@ fn random_use(seed: u64) {
         for step in 0..200 {
             let ids: Vec<Id> = r.programs.keys().copied().collect();
             let some = ids.get(roll(ids.len().max(1) as i32) as usize).copied();
-            match roll(if round % 2 == 0 { 26 } else { 32 }) {
+            match roll(if round % 2 == 0 { 28 } else { 34 }) {
                 0..=1 if ids.len() < 7 => drop(r.open_at(roll(700) as u16 + 1, roll(500) as u16 + 1, "Any window", [roll(3) as u8; 16], roll(4) == 0)),
                 2 if roll(3) == 0 => some.into_iter().for_each(|id| r.quit(id)),
                 3..=9 => r.to(roll(W), roll(H)),
@@ -625,12 +681,22 @@ fn random_use(seed: u64) {
                         let a = Area::new(roll(w.max(1)), roll(h.max(1)), roll(200), roll(100));
                         r.stage.say(id, Say::Done { turn: 1, areas: vec![a] }, &mut |_, row| row.fill(solid(step * 77)));
                         r.stage.say(id, Say::Title(format!("Title {step}")), &mut |_, _| {});
+                        r.stage.say(id, Say::Give { word: roll(3) as u64 }, &mut |_, _| {});
+                        r.stage.say(ids[roll(ids.len() as i32) as usize], Say::Take { word: roll(3) as u64 }, &mut |_, _| {});
                         r.stage.say(id, Say::Shape([Shape::Hand, Shape::Text, Shape::None][roll(3) as usize]), &mut |_, _| {});
                     }
                 }
                 23 if roll(3) == 0 => r.resize(400 + roll(500), 300 + roll(400)),
                 23 => r.sense(Kind::Lost, 0, 0, 0),
-                26.. => {
+                26..28 => {
+                    if let Some(id) = some.filter(|_| ids.len() < 9) {
+                        let from = Area::new(roll(400) - 50, roll(300) - 50, roll(100), roll(40));
+                        if let Some(leaf) = r.stage.open_leaf(id, &Leaf { from, side: [Side::Below, Side::Beside][roll(2) as usize], w: 1 + roll(300) as u16, h: 1 + roll(900) as u16 }) {
+                            r.programs.insert(leaf, Program { lazy: roll(4) == 0, ..Program::default() });
+                        }
+                    }
+                }
+                28.. => {
                     if let Some(id) = some {
                         let other = ids[roll(ids.len() as i32) as usize];
                         let role = [Role::Home, Role::Strip, Role::Note, Role::Card, Role::Panel][roll(5) as usize];
@@ -651,6 +717,7 @@ fn random_use(seed: u64) {
             }
             r.hear();
             r.draw();
+            r.check_leaves();
             if step % 8 == 0 {
                 r.check_whole(&format!("seed {seed:x} round {round} step {step}"));
             }
@@ -685,6 +752,93 @@ fn a_new_window_comes_to_the_front_even_when_its_program_is_slow() {
     r.wait(50);
     assert_eq!(r.stage.front, Some(b));
     assert_eq!(r.stage.windows.last().map(|w| w.id), Some(b));
+}
+
+#[test]
+fn a_leaf_opens_where_there_is_room_and_follows_its_window() {
+    let mut r = Room::new();
+    let a = r.open(400, 300, "A");
+    r.wait(300);
+    let b = r.body(a);
+    let bar = Area::new(10, 0, 60, 20);
+    let menu = r.leaf(a, bar, Side::Below, 200, 150);
+    assert_eq!(r.body(menu), Area::new(b.x + 10, b.y + 20, 200, 150));
+    let more = r.leaf(menu, Area::new(0, 40, 200, 20), Side::Beside, 180, 90);
+    assert_eq!(r.body(more), Area::new(b.x + 210, b.y + 60, 180, 90));
+    r.wait(300);
+    assert_eq!((r.stage.front, r.stage.windows.iter().map(|w| w.id).collect::<Vec<_>>()), (Some(a), vec![a, menu, more]));
+    r.check_whole("two leaves");
+    r.drag((b.x + 200, b.y - 15), (b.x + 140, b.y + 25));
+    assert_eq!((r.body(menu).x - r.body(a).x, r.body(more).y - r.body(a).y), (10, 60));
+    r.check_whole("leaves that moved");
+    r.quit(more);
+    r.quit(menu);
+    let (b, tall) = (r.body(a), r.body(a).h);
+    let low = r.leaf(a, Area::new(0, tall - 20, 100, 20), Side::Below, 100, 250);
+    assert_eq!((r.body(low).bottom(), r.body(low).h), (b.bottom() - 20, 250));
+    let long = r.leaf(a, Area::new(0, tall - 20, 100, 20), Side::Below, 100, 5000);
+    assert_eq!((r.body(long).y, r.body(long).bottom()), (0, b.bottom() - 20));
+    let wide = r.leaf(a, Area::new(b.w - 10, 0, 10, 20), Side::Beside, 700, 100);
+    assert!(r.body(wide).right() <= W && r.body(wide).x >= 0, "{:?}", r.body(wide));
+    r.check_whole("leaves that turned round");
+}
+
+#[test]
+fn a_press_elsewhere_asks_leaves_to_go() {
+    let mut r = Room::new();
+    let (other, a) = (r.open(200, 100, "Other"), r.open(400, 300, "A"));
+    r.wait(300);
+    let b = r.body(a);
+    let menu = r.leaf(a, Area::new(10, 0, 60, 20), Side::Below, 200, 150);
+    let more = r.leaf(menu, Area::new(0, 40, 200, 20), Side::Beside, 100, 90);
+    r.wait(300);
+    let asked = |r: &mut Room, x: i32, y: i32| {
+        r.told(menu);
+        r.told(more);
+        r.to(x, y);
+        r.click();
+        (r.told(menu).contains(&Tell::Close), r.told(more).contains(&Tell::Close))
+    };
+    assert_eq!(asked(&mut r, b.x + 230, b.y + 70), (false, false));
+    assert_eq!(asked(&mut r, b.x + 100, b.y + 100), (false, false));
+    assert_eq!(asked(&mut r, b.x + 300, b.y + 250), (false, false));
+    assert_eq!(r.stage.front, Some(a));
+    assert_eq!(asked(&mut r, b.x + 200, b.y - 15), (true, true));
+    assert_eq!(asked(&mut r, 2, H - 2), (true, true));
+    assert_eq!((r.stage.is_front(more), r.stage.is_front(other)), (true, false));
+    r.key(0x04, true, 0);
+    r.key(0x04, false, 0);
+    assert!(r.told(a).iter().any(|t| matches!(t, Tell::Key(_))) && !r.told(menu).iter().any(|t| matches!(t, Tell::Key(_))));
+    r.quit(a);
+    r.wait(300);
+    assert_eq!((r.programs.len(), r.stage.windows.len()), (1, 1));
+    r.check_whole("a window that took its leaves along");
+}
+
+#[test]
+fn leaves_are_no_windows_to_the_shell() {
+    let Shelled { mut r, home, strip } = shelled();
+    let a = r.open(300, 200, "A");
+    let b = r.open(300, 200, "B");
+    r.wait(300);
+    news(&mut r, home);
+    let menu = r.leaf(a, Area::NONE, Side::Below, 100, 50);
+    let start = r.leaf(strip, Area::new(5, 0, 30, STRIP), Side::Below, 200, 300);
+    r.wait(300);
+    assert!(news(&mut r, home).is_empty());
+    assert_eq!((r.body(start).bottom(), r.body(b).h), (H - STRIP, 200));
+    order(&mut r, home, Order::Hide(a));
+    r.wait(300);
+    assert!(r.stage.windows[r.stage.find(menu).unwrap()].away);
+    order(&mut r, home, Order::Bring(a));
+    r.wait(300);
+    assert!(!r.stage.windows[r.stage.find(menu).unwrap()].away);
+    let order_of = |r: &Room| r.stage.windows.iter().map(|w| w.id).collect::<Vec<_>>();
+    assert_eq!(order_of(&r), [home, b, a, menu, strip, start]);
+    order(&mut r, home, Order::Role(Role::Card));
+    r.stage.say(menu, Say::Order(Order::Role(Role::Card)), &mut |_, _| {});
+    assert!(r.stage.windows[r.stage.find(menu).unwrap()].tie.is_some());
+    r.check_whole("leaves and a shell");
 }
 
 struct Shelled {

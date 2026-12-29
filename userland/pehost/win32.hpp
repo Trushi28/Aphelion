@@ -176,7 +176,8 @@ inline Teb* current_teb() {
 inline u64 current_thread_id() { return current_teb()->client_thread; }
 
 inline const char* const MODULE_NAMES[] = { "kernel32.dll", "msvcrt.dll", "ucrtbase.dll", "vcruntime140.dll", "user32.dll", "gdi32.dll", "advapi32.dll", "shell32.dll",
-                                             "ole32.dll", "bcrypt.dll", "rpcrt4.dll", "userenv.dll", "winmm.dll", "ws2_32.dll", "mswsock.dll" };
+                                             "ole32.dll", "bcrypt.dll", "rpcrt4.dll", "userenv.dll", "winmm.dll", "ws2_32.dll", "mswsock.dll", "msimg32.dll", "comctl32.dll", "shcore.dll", "uxtheme.dll", "dwmapi.dll",
+                                             "comdlg32.dll", "shlwapi.dll", "ntdll.dll" };
 inline u8 MODULE_TOKENS[sizeof(MODULE_NAMES) / sizeof(MODULE_NAMES[0])][16];
 
 inline const char* module_name(u64 token) {
@@ -741,6 +742,7 @@ PEHOST_WINAPI inline void* SetUnhandledExceptionFilter(void* filter) {
 }
 
 PEHOST_WINAPI inline void Sleep(u32 milliseconds) {
+    if (g_desktop.pause) g_desktop.pause();
     if (milliseconds == 0 || !sync::available()) {
         if (g_runtime->sleep_ms) g_runtime->sleep_ms(milliseconds);
         return;

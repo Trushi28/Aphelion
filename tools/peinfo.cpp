@@ -95,6 +95,7 @@ u8* slurp(const char* path, usize* size) {
 
 char g_dir[512];
 constexpr u32 MAX_DEPTH = 4;
+constexpr u32 MAX_CHECKED = 512;
 
 bool provided_by_file(const Entry& e, u32 depth);
 
@@ -139,6 +140,13 @@ bool sibling_import(void* ctx, const char* dll, const char* name, u16 ordinal, u
     return true;
 }
 
+struct Checked {
+    char dll[TEXT];
+    bool ok;
+};
+Checked g_checked[MAX_CHECKED];
+u32 g_checked_count = 0;
+
 bool provided_by_file(const Entry& e, u32 depth) {
     if (depth > MAX_DEPTH || g_dir[0] == 0 || pe::modules::provided(pe::modules::canonical(e.dll))) return false;
     char path[TEXT + 520];
@@ -166,9 +174,20 @@ bool provided_by_file(const Entry& e, u32 depth) {
             pe::ExportResult r = pe::find_export(mapped, img->size_of_image, img->directories[pe::DIR_EXPORT], e.by_ordinal ? nullptr : e.name, e.ordinal, &ref);
             found = r == pe::ExportResult::Found;
             if (found && pe::relocate(*img, mapped, new_home(), nullptr) == pe::Status::Ok) {
-                Sibling sib{ depth, true };
-                pe::ImportReport report{};
-                found = pe::bind_imports(*img, mapped, sibling_import, &sib, &report) == pe::Status::Ok && sib.ok;
+                u32 at = 0;
+                while (at < g_checked_count && !equal(g_checked[at].dll, e.dll)) ++at;
+                if (at == g_checked_count && at < MAX_CHECKED) {
+                    Checked& mine = g_checked[g_checked_count++];
+                    u32 k = 0;
+                    for (const char* p = e.dll; *p; ++p) put(mine.dll, k, *p);
+                    mine.dll[k] = 0;
+                    mine.ok = true;
+                    Sibling sib{ depth, true };
+                    pe::ImportReport report{};
+                    const bool ok = pe::bind_imports(*img, mapped, sibling_import, &sib, &report) == pe::Status::Ok && sib.ok;
+                    mine.ok = ok;
+                }
+                found = at < MAX_CHECKED && g_checked[at].ok;
             }
         }
         free(mapped);
@@ -312,6 +331,7 @@ const char* collect_file(const char* path, bool* movable) {
     set_directory(path);
     g_entry_count = 0;
     g_entry_total = 0;
+    g_checked_count = 0;
     *movable = false;
     usize size = 0;
     u8* file = slurp(path, &size);

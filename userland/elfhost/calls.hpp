@@ -1,5 +1,6 @@
 #pragma once
 #include "fork.hpp"
+#include "panes.hpp"
 
 namespace lx::calls {
 
@@ -256,6 +257,7 @@ inline i64 device_control(Thread& t, i64 fd, u64 what, u64 value) {
     if (what == FIONREAD && f->kind == Kind::Socket) return mem::put(value, net::next_bytes(*f)) ? 0 : EFAULT;
     if (what == FIONREAD && f->kind == Kind::PipeRead) return mem::put(value, static_cast<u32>(events::waiting_in(*f))) ? 0 : EFAULT;
     if (what != FIONBIO && f->kind == Kind::Sound) return snd::control(*f, static_cast<u32>(what), value);
+    if (what != FIONBIO && (f->kind == Kind::Line || f->kind == Kind::Sheet)) return panes::control(*t.process, *f, what, value);
     if (what != FIONBIO) return f->kind == Kind::Terminal ? tty::control(t, what, value) : ENOTTY;
     u32 on = 0;
     if (!mem::get(value, &on)) return EFAULT;
@@ -314,6 +316,7 @@ inline i64 map(Thread& t, const Args& x) {
     fs::Held f(*t.process, static_cast<i32>(x.e));
     if (!f) return EBADF;
     if (f->kind == Kind::Zero) return mem::map(address, bytes, prot, where, true, type != MAP_PRIVATE);
+    if (f->kind == Kind::Sheet) return panes::map(*f, bytes, offset, prot, type != MAP_PRIVATE, where == mem::Where::Anywhere);
     if (f->kind != Kind::Regular) return ENODEV;
     if ((f->flags & O_PATH) || !fs::wants_read(f->flags)) return EACCES;
     if (type != MAP_PRIVATE && fs::wants_write(f->flags)) return ENODEV;
@@ -610,6 +613,7 @@ inline i64 for_fd(Thread& t, i64 fd, i64 answer) {
 
 inline i64 resize_file(File& f, i64 size) {
     if (size < 0) return EINVAL;
+    if (f.kind == Kind::Sheet && fs::wants_write(f.flags)) return panes::resize(f, size);
     if (f.kind != Kind::Regular || !fs::wants_write(f.flags) || (f.flags & O_PATH)) return EINVAL;
     Guard guard(f.lock);
     i64 e = os::file_resize(f.handle, static_cast<u64>(size));
@@ -741,6 +745,7 @@ inline i64 vectors(Thread& t, i64 fd, const Args& x, bool write) {
 inline i64 for_socket(Thread& t, u64 number, const Args& x) {
     fs::Held f(*t.process, static_cast<i32>(x.a));
     if (!f || (f->flags & O_PATH)) return EBADF;
+    if (f->kind == Kind::Line && (number == SYS_sendmsg || number == SYS_recvmsg)) return panes::message(t, *f, x.b, static_cast<u32>(x.c), number == SYS_sendmsg);
     if (f->kind != Kind::Socket) return ENOTSOCK;
     const u32 flags = static_cast<u32>(x.d);
     switch (number) {
