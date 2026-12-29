@@ -265,31 +265,34 @@ void console_write(const char* s, u32 n) {
     if (g_rx_irq) poll_rx();
 }
 
+/* Other cores write into the log all the time, so it is read from where it ended before the line was written. */
+static bool in_log(u64 from, const char* what) {
+    const u64 end = klog::tail();
+    u32 met = 0;
+    char part[64];
+    while (what[met] && from < end) {
+        const u32 n = klog::read(from, part, sizeof(part));
+        for (u32 i = 0; i < n && what[met]; ++i) met = part[i] == what[met] ? met + 1 : part[i] == what[0] ? 1 : 0;
+    }
+    return !what[met];
+}
+
 bool selftest() {
-    constexpr u32 LOOK_BACK = 512;
     constexpr char LINE[] = "[serial] this line waited for its turn\n";
     if (!g_present) return true;
     enter_writing();
-    u32 from = 0, held = 0;
+    bool waited = false;
     {
         TxGuard guard;
-        from = g_late_head;
-    }
-    write(LINE);
-    {
-        TxGuard guard;
-        held = g_late_head - from;
+        const u32 from = g_late_head, room = LATE - (from - g_late_tail);
+        write_raw(LINE);
+        waited = g_late_head - from == (room < sizeof(LINE) - 1 ? room : sizeof(LINE) - 1);
     }
     while (!leave_writing()) {}
     constexpr char NOTE[] = "[serial] this line is only in the log";
+    const u64 before = klog::tail();
     note("%s\n", NOTE);
-    u64 at = klog::tail();
-    at = at > LOOK_BACK ? at - LOOK_BACK : 0;
-    char log[LOOK_BACK];
-    const u32 kept = klog::read(at, log, LOOK_BACK);
-    bool noted = false;
-    for (u32 i = 0; i + sizeof(NOTE) - 1 <= kept && !noted; ++i) noted = __builtin_memcmp(log + i, NOTE, sizeof(NOTE) - 1) == 0;
-    return held >= sizeof(LINE) - 1 && noted;
+    return waited && in_log(before, NOTE);
 }
 
 void enter_panic() {
