@@ -25,7 +25,7 @@ grep -n an words.txt
 - **Shared files** under `/usr/share` are looked for in a folder `share` beside the program, after the working folder.
 - **The program's own folder** is also visible as `/program`, read-only.
 - **`/tmp`** is a folder named `tmp` in the working folder. The host makes it the first time a program needs it.
-- **`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and `/dev/urandom`** exist, and so does `/proc/self/exe`. `/dev/tty`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr` and `/dev/fd` name the terminal and the open descriptors. There is no other `/dev` or `/proc`.
+- **`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and `/dev/urandom`** exist, and so does `/proc/self/exe`. `/dev/tty`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr` and `/dev/fd` name the terminal and the open descriptors. There is no other `/dev` or `/proc`, except two names the macOS runtime uses for its windows.
 - **`/dev/dsp`** plays sound the old, simple way (OSS): write samples to it, set speed, channels and form with `ioctl`. It exists only when the computer has a speaker. See "Sound".
 - **Scripts** that start with `#!` run if the interpreter they name can be found.
 

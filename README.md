@@ -64,6 +64,8 @@ built in, described under [Goals](#goals).
 - Sound: a driver for Intel HD Audio and Chorus, a mixer in ring 3. Wave files and tunes written in words play while you work,
   `record` listens, and Windows and Linux programs can play too (never tried on a real speaker)
 - An `aphelion` crate for native programs in Rust
+- Programs of other systems, unmodified and in user space: Linux command-line programs, Windows programs with and without windows, and small macOS
+  programs, also with windows. What works and what does not is listed for [Linux](docs/LINUX.md), [Windows](docs/WINDOWS.md) and [macOS](docs/MACOS.md)
 - Helm, a line shell for repairs, scripts and tests: plain words (`list`, `read`, `copy`, `find`), typed rows flowing through pipes, rows you can point at
   with `@1`, blocks, words you teach it, sums with units, `undo` for files, colours and suggestions while you type, a
   guided tour, and full-screen programs such as `vim` and `less` on the same terminal. In Halo it is a window called Shell
@@ -78,17 +80,16 @@ None of the following exists yet. This is the direction:
 - **On-device AI model, written in Rust.** A lightweight local model with no Python in the stack.
 - **Voice assistant.** Speech recognition and command execution in the style of Siri, built as a
   separate service from the model.
-- **Binary loaders for ELF, PE (NT) and Mach-O**, so programs built for Linux, Windows and macOS can run.
 
 ## Roadmap
 
 - [x] Boot, memory management, SMP, scheduler
 - [x] Block drivers and Stellar FS
 - [x] User space: ring 3, system calls, processes, threads, handles and channels, memory objects, files and pipes
-- [x] ELF loader for command-line programs, 64-bit and 32-bit, static and dynamic: 52 commands, from `coreutils` and `bash` to `sqlite3` and `ninja`, give the same output as on Linux (tested in QEMU; `fork`, sockets, job control on a live terminal, and full-screen programs such as `vim` and `less` work)
+- [x] ELF loader for command-line programs, 64-bit and 32-bit, static and dynamic: 77 commands, from `coreutils` and `bash` to `sqlite3` and `ninja`, give the same output as on Linux (tested in QEMU; `fork`, sockets, job control on a live terminal, and full-screen programs such as `vim` and `less` work)
 - [x] PE loader for console programs, 64-bit and 32-bit: an unmodified MSVC-built `ninja.exe` builds a project on Aphelion, C++ programs run with Microsoft's own `msvcp140.dll`, and the official Windows build of NetHack 5 can be played, saved and continued (tested in QEMU)
 - [x] Windows for Windows programs, 64-bit and 32-bit: menus, buttons, text fields, lists, dialogs, clipboard and settings, beside native windows (tested in QEMU; 950 lines of what such programs see were compared with Wine; no Direct3D, no toolbars or list views)
-- [x] Mach-O loader for 64-bit x86 command-line programs: 64 commands, from `bash` and coreutils to `sqlite3`, give the same output and status on Aphelion as with the same loader on Linux (tested in QEMU, never compared with a real Mac; sockets work)
+- [x] Mach-O loader for 64-bit x86 command-line programs: 67 commands, from `bash` and coreutils to `sqlite3`, give the same output and status on Aphelion as with the same loader on Linux (tested in QEMU, never compared with a real Mac; sockets work)
 - [x] Windows for macOS programs, a small part of Objective-C, `Foundation` and `AppKit`: menus, buttons, text, tables, drawing, Open and Save, beside native windows and Windows ones (tested in QEMU with our own small samples, never compared with a real Mac; only programs that build their windows in code: no nib files, no Auto Layout, no Swift)
 - [x] A crate for native Rust programs, and moons, the background helpers (tested in QEMU; the crate is `no_std`, and the compiler itself does not run on Aphelion)
 - [x] Sound: Intel HD Audio playback and recording, mixed in ring 3, for native, Windows and Linux programs (tested in QEMU, where every sample is compared; no real speaker or microphone yet)
@@ -109,7 +110,7 @@ sudo pacman -S base-devel rust git nasm libisoburn mtools qemu-system-x86
 # Debian / Ubuntu
 sudo apt install build-essential git nasm xorriso mtools qemu-system-x86 qemu-utils
 # and Rust from https://rustup.rs if the packaged one is older than 1.87
-# for make test-pehost32, ci-linux.sh, ci-net.sh and ci-sound.sh: lib32-gcc-libs (Arch, multilib) or g++-multilib
+# for make test-pehost32, test-machhost, ci-linux.sh, ci-net.sh and ci-sound.sh: lib32-gcc-libs (Arch, multilib) or g++-multilib
 ```
 
 ```sh
@@ -121,7 +122,7 @@ make run            # boot in QEMU, with KVM if this computer has it, a sound ca
 make run-smp        # boot with 4 cores
 make run AUDIO=pa   # sound goes to PipeWire, PulseAudio, ALSA or macOS, whichever is found; name one to choose it, or none for silence
 make run MIC=1      # Aphelion may also use this computer's microphone (off if nothing is said)
-make run-nvme       # boot with an NVMe disk (SMP=4 for multi-core)
+make run-nvme       # boot with an NVMe disk (SMP=4 for four cores)
 make run-ahci       # boot with an AHCI/SATA disk
 make run-headless   # serial output only
 make run-test       # build the self-test image (build/aphelion-test.iso) and boot it headless; this is what CI runs
@@ -138,6 +139,14 @@ make test-usbtree   # the real hub and keyboard code on a fake bus where devices
 make test-usbstor   # the real USB storage layer against a fake stick: only the boot stick is ever written
 make test-names     # names and addresses of other computers, against the C library of this one
 make test-mm        # buddy allocator, kernel heap (including 4 threads), page tables and DMA table on the host
+make test-userland  # copies to and from user memory, the system call numbers, mappings and the start-up message
+make test-helm      # Helm, its parser and its words; test-desk and test-deskfar for the Desk, test-games for the rules of the games
+make test-nebula    # the realms; test-lens and test-lens-types for the handles underneath
+make test-hda       # the sound driver against a made-up chip
+make test-acpi      # the search for the power-off values in the firmware's tables
+make test-elfhost   # the Linux host next to the real Linux; test-elf for damaged files
+make test-pehost    # Windows programs on this computer, without Aphelion; test-pehost32 for 32-bit ones, test-pe for damaged files
+make test-machhost  # macOS programs on this computer, without Aphelion; test-macho for damaged files
 make bench-stellar  # filesystem scaling benchmark on sparse virtual disks up to 8 GiB
 make crash-fuzz     # kill QEMU at random instants, fsck the crashed disk, boot it again (FUZZ_KIND, FUZZ_CORES, FUZZ_ROUNDS)
 make reset-disk     # delete disk.img so the next run formats a fresh filesystem
@@ -315,7 +324,7 @@ It greets you as `aphelion <location> ▸`. Locations look like `ram:/notes`, `d
 
 | Realm | What it is |
 | --- | --- |
-| `ram` | memory-backed, writable, 2048 items and 48 MiB |
+| `ram` | memory-backed, writable, 2048 items and 96 MiB |
 | `disk` | the live Stellar volume |
 | `snap` | read-only Stellar snapshots, `snap:/<id>/...` |
 | `sys` | read-only text files: `version uptime memory cpus tasks realms storage log` |
@@ -385,6 +394,9 @@ and writes correctly to a file or the serial line.
 - Windows are covered by `tools/ci-panes.sh`, which compares the pixels, lets Cornea and the kernel fall, and measures 60 frames a second at
   1920x1080 under KVM. Nothing of this has been seen on a real screen.
 - The touchpad drivers have only met a made-up chip. In QEMU there is no such controller, so there the tests end at finding the touchpad in the ACPI tables.
+- Halo and the windows of Windows and macOS programs are covered by `tools/ci-halo.sh` and `tools/ci-explorer.sh`, which click and type like a user.
+- Programs of other systems are covered by `tools/ci-linux.sh` and `tools/ci-macos.sh`, which compare what the same program prints here and on Linux. No real
+  Windows and no real Mac was available for comparison.
 - Sound is covered by `tools/ci-sound.sh` on the HD Audio chip that QEMU emulates. It has not been run on a real one.
 - The network is covered by `tools/ci-net.sh` on the cards that QEMU emulates. It has not been run on a real one.
 - x2APIC mode checked on a physical machine. Under QEMU without KVM the kernel falls back to xAPIC.
@@ -404,7 +416,7 @@ kernel/
     shell/      Helm: parser, line editor, commands; the loop that keeps the Desk running on the text screen
     userland/   ring 3: processes, threads, syscalls, fault policy, bundled programs
   include/cosmos/
-userland/       programs that run in ring 3: C runtime, hello, echo, the mind of the Desk, the ground Helm stands on, the rules of the games, the PE host, the syscall fuzzer
+userland/       programs that run in ring 3: C runtime, hello, echo, the mind of the Desk, the ground Helm stands on, the rules of the games, the hosts for Windows (pehost), Linux (elfhost) and macOS programs (machhost), the syscall fuzzer
 rust/           the crate for native programs, the keeper of the moons, Chorus the mixer, Comet the network, Cornea the windows, Halo and the Desk, Helm in a window, the games, canvas to draw with, picture for PNG, BMP and JPEG, Sextant for the firmware's code, seal for https, samples, and copies of crates from others (vendor)
 tools/          host-side tests, the font bakers, the CI boot and shell checks
 docs/

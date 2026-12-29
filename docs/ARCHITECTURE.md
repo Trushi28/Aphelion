@@ -54,7 +54,8 @@ object, freeing a large block twice and freeing a pointer the heap does not own 
 link instead of misbehaving. `operator new` stops the kernel when memory runs out (there are no exceptions), while
 `kheap::alloc` returns `nullptr`. A slab that becomes empty goes back to Universe unless it is the only one with free
 space in its class. `kheap::stats()` reports live objects and bytes, slab and large-block pages, call counts and
-failed allocations. Nothing in the kernel allocates from it yet except its own tests; Nebula and Helm use it for their larger buffers.
+failed allocations. Everything in the kernel whose size is not known beforehand comes from it: files in memory, listings, memory
+objects, messages, the screen's backbuffer and Helm's rows.
 
 **Virtual (`Constellation`).** The Core is built fresh instead of continuing on Limine's
 tables (`mm/vmm.cpp`): reusing bootloader-reclaimable memory before replacing the tables that
@@ -116,7 +117,7 @@ gets no more time than others: if it does not sleep, it sinks through the rings 
 this out, and only Chorus has it.
 
 Finished Satellites (entry returns, `exit_current()` or `exit_with(status)`) go on a global zombie list and are
-reaped by whichever Sun idles next. Each Satellite has an id, and a ring of the last 32 exit records lets
+reaped by whichever Sun idles next. Each Satellite has an id, and a ring of the last 256 exit records lets
 `join(id, &status, timeout_ms)` return `Exited`, `TimedOut`, `Unknown` (never existed, or evicted from the ring) or
 `Self`.
 
@@ -255,7 +256,7 @@ mode with storage on**, so every configuration the Makefile generates names both
 (`mode=test`). `PROFILE=dev` (the default) passes `storage=auto` and boots the shell entry after 3 seconds, with the test entry one key press away in the Limine menu;
 `PROFILE=usb` passes `storage=usb` on the shell entry and `storage=off` on the test entry and boots the shell after 5
 seconds, so an ISO written to a stick never initialises an AHCI, NVMe or virtio driver and can reach only the USB
-window described below. `BOOT_DEFAULT=shell|test` and `MENU_TIMEOUT=<seconds>` override either
+window described above. `BOOT_DEFAULT=shell|test` and `MENU_TIMEOUT=<seconds>` override either
 profile. `make test-iso` builds `build/aphelion-test.iso`, the same menu with the test entry preselected, and CI builds that image with `MENU_TIMEOUT=0` for the boot and crash-fuzz jobs. In shell mode `kernel_main` skips the demo Satellites, the stress
 workers, the filesystem test suite and the scheduler self-test, keeps the bootloader-memory reclaim task and starts
 the Desk, or Helm with `face=line`. The disk is mounted when it already holds a Stellar volume. A completely blank disk (its first 64 sectors are all zero) is formatted automatically on a shell boot; a disk that holds anything else is never touched unless the user runs `kindle erase`, and the USB window is never formatted without `storage init erase`.
@@ -370,7 +371,7 @@ bring, hide and close other windows. Cornea ends the window of anybody else who 
 
 Halo is made of parts that know nothing of each other's work. `mind.rs` turns what somebody says into a list of offers, each with a sentence that says what it does; `face.rs` draws
 them and `plain.rs` writes them, so both faces mean the same. `scroll` gives a program that writes text a window, with a terminal emulator of its own (`term.rs`); it passes requests for windows on and
-stays out of sight when a program opens one itself. `visit` fetches a page (`rust/fetch`, which `bring` uses too), makes blocks of text of it (`html.rs`) and lays them out (`flow.rs`). `form.rs` knows the fields of a page and
+opens no window of its own when a program asks for one before it has written anything. `visit` fetches a page (`rust/fetch`, which `bring` uses too), makes blocks of text of it (`html.rs`) and lays them out (`flow.rs`). `form.rs` knows the fields of a page and
 what is sent when a button is pressed, `links.rs` takes the detour out of links that only count clicks, and `scripts.rs` writes `‹Tamil›` instead of a row of boxes where there are no letters for a script.
 `music` and `settings` are programs of their own. What you choose in Settings is a small page on the disk, `.desk/habits`; Halo reads it and tells Cornea and the others what concerns them.
 The panel (`panel.rs`) shows the voices Chorus reports. A voice without a name, such as the short sounds of a game, is heard but not listed; whoever listens to the microphone always is.
@@ -402,8 +403,9 @@ seen in QEMU.
 
 ### Kernel log and power
 
-`klog` is a 16 KiB ring fed by `serial::putc` with a try-lock, so a contended or interrupt-time write is dropped
-rather than blocking. Output the shell sends to the console bypasses it. `power::reboot` tries the ACPI FADT
+`klog` is a 16 KiB ring fed by `serial::putc`. A write waits a moment for somebody who is reading the ring. If the lock never
+becomes free, because its owner was interrupted or has fallen, the letters are left out of the ring, so printing can never hang
+the kernel. Output the shell sends to the console bypasses it. `power::reboot` tries the ACPI FADT
 reset register, the keyboard controller pulse, the PCI reset register at 0xCF9 and finally a triple fault.
 `power::poweroff` takes the ACPI route first: `acpi::init` reads the PM1a/PM1b control blocks and the SMI command
 port from the FADT and finds `Name (_S5_, Package () { SLP_TYPa, SLP_TYPb, ... })` in the DSDT (then the SSDTs) with a
@@ -421,7 +423,7 @@ component and no `/`. A path has at most 32 components and 512 bytes. `./a:b` na
 relative path.
 
 A `Realm` is an abstract class over opaque nodes: `root`, `find`, `info`, `list`, `read_all`, `write_all`,
-`create_file`, `make_dir`, `remove` and `rename`, plus `writable`, `available` and a space report. Four are built in. `ram` keeps up to 2048 items and 48 MiB in kernel-heap blocks. `disk` forwards to
+`create_file`, `make_dir`, `remove` and `rename`, plus `writable`, `available` and a space report. Four are built in. `ram` keeps up to 2048 items and 96 MiB in kernel-heap blocks. `disk` forwards to
 Stellar. `snap` exposes Stellar snapshots read-only as `snap:/<id>/...` by mapping the id to a snapshot scope.
 `sys` renders each file on demand from live kernel state and is read-only; its files have no fixed size, so reads
 accept a short or long answer and writers are refused.
@@ -588,6 +590,22 @@ use: the alternate screen, scroll regions, insert and delete, colours, cursor re
 program ends the shell leaves the alternate screen, resets the terminal and takes back the keys nobody read. Ctrl+C is
 passed on and, if a program has not taken it after a while, the program is stopped; Ctrl+\ stops it at once.
 
+### Programs of other systems
+
+The kernel starts one kind of program, APX. Everything else runs inside a *host*, an APX program that loads the foreign file into
+its own address space and answers its calls with Aphelion's handles. Whoever starts a program looks at the first bytes of the file
+and picks the host:
+
+| The file | Host | Where its calls arrive | Described in |
+|---|---|---|---|
+| PE (`MZ`), 64-bit or 32-bit | `pehost`, `pehost32` | in the functions its import table was pointed at | [WINDOWS.md](WINDOWS.md) |
+| ELF or a `#!` script | `elfhost` | in the [trap host](RING3.md#trap-host): the kernel hands every foreign `syscall` back to the process | [LINUX.md](LINUX.md) |
+| Mach-O | `elfhost`, which carries the macOS runtime `machhost` | in the runtime's own system library, which makes Linux calls | [MACOS.md](MACOS.md) |
+
+A host is no safer than the program inside it: both share memory and handles. What a program can reach is decided by the handles it
+was given, as for a native one. The hosts for Windows and macOS programs ask Cornea for windows with the same words as native
+programs, so these windows need nothing special in Cornea or Halo.
+
 ### Reading files fast
 
 A Stellar file block is 4 KiB and carries a checksum. `blockcache.hpp` keeps blocks that were read and verified, four ways
@@ -608,7 +626,7 @@ processor-time clocks on it.
 `tools/ci-shell.sh` boots the shell three times under QEMU (no disk, a blank virtio disk, and the same disk again
 after a restart) and types through both the serial port and the emulated PS/2 keyboard.
 
-`ci-boot.sh`, `ci-shell.sh`, `ci-desk.sh`, `ci-usb.sh` and `crash-fuzz.sh` take `ACCEL=tcg` (the default, an emulated CPU) or
+Every script in `tools` that boots Aphelion takes `ACCEL=tcg` (the default, an emulated CPU) or
 `ACCEL=kvm` (the host CPU). Both are needed: the emulated CPU follows Intel where AMD differs. `HPET=off` removes
 the HPET from a `ci-boot.sh` machine.
 
@@ -620,7 +638,7 @@ both of its displays, from the line shell and from the Desk, reading the screen 
 of CI.
 
 `tools/ci-linux.sh` and `tools/ci-macos.sh` run Linux and macOS programs on Aphelion and on the build machine and
-compare output and exit status. [LINUX.md](LINUX.md) and [MACOS.md](MACOS.md) describe the two hosts.
+compare output and exit status. `tools/ci-halo.sh` opens Windows and macOS programs with windows on the desktop.
 
 Helm's `usb` lists the xHCI controllers and the tree of devices, and with `storage=usb` the drives with the verdict
 for each. `storage` shows the USB window and the filesystem state. `storage init erase <MiB>` formats the

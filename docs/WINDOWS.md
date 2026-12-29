@@ -1,305 +1,149 @@
-# Windows executor
+# Windows programs
 
-Aphelion is not POSIX and does not try to be. Running Windows programs is a separate layer: a clean-room executor that loads PE images and answers their calls with Aphelion's own primitives. It is built in stages, and each stage is host-tested before anything runs in ring 3.
+Aphelion is not POSIX and not Windows, and does not try to be. Running Windows programs is a separate layer: a program in ring 3, the PE host (`userland/pehost`), loads an unmodified `.exe` into its own address space and answers its calls with Aphelion's own handles. The kernel knows no Windows call. It only looks at the first bytes of a file to pick the host.
 
-Licence rule for this layer: ReactOS, Wine, Sogen and NeptuneOS are behaviour references only. Their source is not read and no code is copied. Documented behaviour (Microsoft's published PE format and API contracts) and observation of real binaries are the inputs.
+Licence rule for this layer: ReactOS, Wine, Sogen and NeptuneOS are behaviour references only. Their source is not read and no code is copied. The inputs are Microsoft's published formats and API contracts and the behaviour of real programs.
 
-## W1: the PE loader (`kernel/include/cosmos/pe.hpp`)
+Everything here is tested in QEMU, with and without KVM. It has not run on a physical machine, and no real Windows was available for comparison.
 
-A pure header with no kernel dependencies, namespace `pe`. It never allocates. The kernel, a host tool and the tests all use the same code.
+## Running a program
+
+In Halo or on the Desk, choose the file or say its name. In Helm, type its path, or copy it to `ram:/apps` and type its name:
+
+```
+copy disk:/games/moth.exe ram:/apps/moth.exe
+moth one two
+```
+
+- A program is found with or without `.exe`. `run` in front of it also shows the exit status.
+- **The constellation it works in is `C:\`**, and it cannot leave it. The folder the program lies in is `A:\`, which can only be read.
+- `ram:/apps` is in memory and is filled again at every start. It holds the samples the self-test uses, among them `argv.exe`, `files.exe`, `threads.exe`, `snake.exe` and `pacman.exe`.
+- What a program lacks is said before it starts: every missing function is named with its library.
+
+`make peinfo` builds a tool that tells beforehand, on your own computer:
+
+```
+build/peinfo --supported docs/pe-supported.txt program.exe
+build/peinfo --coverage --supported docs/pe-supported.txt ~/windows-tools/*.exe
+```
+
+The first prints headers, sections and every import, and marks what is `MISSING`. The second reads many programs and ranks the missing functions by how many of them need each one. It counts names only: "all provided" means that the program loads, not that every call does what the program hopes, and what it looks for with `GetProcAddress` is not seen.
+
+[pe-supported.txt](pe-supported.txt) lists the functions, about 1,900 in 24 libraries, and [pe32-supported.txt](pe32-supported.txt) those for 32-bit programs. The lists are made from the host's own tables, and `make test-pehost` fails when they are out of date (`make pe-supported` writes them anew). Four functions marked `stub` exist only so that programs load; they always fail.
+
+A function is provided when a standard, the public documentation or a real program fixes what it returns. Where the answer would be a guess, it stays missing and is named.
+
+## Reading the file (`kernel/include/cosmos/pe.hpp`)
+
+A header without dependencies that never allocates. The kernel, the host, `peinfo` and the tests use the same code.
 
 | Function | What it does |
 | --- | --- |
-| `parse(file, size, &image)` | Validates every header, section and directory the loader will later touch and fills an `Image` (about 8 KiB, fits on a stack). On any failure the image is zeroed. |
+| `parse(file, size, &image)` | Validates every header, section and directory the loader will touch and fills an `Image` (about 8 KiB). On any failure the image is zeroed. |
 | `plan(image, runs, cap)` | Merged page runs: headers read-only, each section at its own protection, gaps read-only. Returns the full count even when `cap` is smaller. |
-| `map(image, file, size, buffer, bytes)` | Copies headers and section data into a zeroed flat image buffer of `size_of_image` bytes. |
+| `map(image, file, size, buffer, bytes)` | Copies headers and section data into a zeroed image of `size_of_image` bytes. |
 | `relocate(image, buffer, base, &applied)` | Applies DIR64, HIGHLOW and ABSOLUTE relocations for a 64 KiB-aligned base. |
-| `bind_imports(image, buffer, resolver, ctx, &report)` | Resolves every import by name or ordinal. Two passes: nothing is written to the IAT unless everything resolved. |
-| `tls_info(image, buffer, base, &tls)` | Template, zero fill, index slot and callback list, as absolute addresses for the stated base. |
+| `bind_imports(image, buffer, resolver, ctx, &report)` | Resolves every import by name or ordinal. Nothing is written unless everything resolved; otherwise the report counts what is missing and names the first 32. |
+| `tls_info(image, buffer, base, &tls)` | Template, zero fill, index slot and callbacks of the thread-local data. |
+| `find_export(...)` | Finds an export by name or ordinal and checks every table against the image. |
 
-### What is accepted
+Accepted are PE32+ for x86-64 and PE32 for i386, with at most 96 sections and 16 MiB of image. Section alignment is a power of two from 4096 to 1 MiB, file alignment one from 512 to 65536. Sections must ascend without overlap, every directory must lie inside one section or the headers, and the entry point in an executable section.
 
-- PE32+ for x86-64 and PE32 for i386 (see "32-bit programs"). A CLR directory returns `ManagedUnsupported`.
-- Section alignment a power of two from 4096 to 1 MiB and at least the file alignment; file alignment a power of two from 512 to 65536.
-- At most 96 sections and 16 MiB of image. The preferred base must be 64 KiB aligned and below the user limit.
-- Section addresses ascending and aligned; raw data aligned, inside the file, outside the headers and non-overlapping.
-- Every directory (except Security, which is a file offset) lies inside one section or the headers.
-- The entry point is inside an executable section. A DLL may have none.
+Refused on purpose:
 
-### What is refused, on purpose
+- A section that is writable and executable at once. Windows allows it and some packers rely on it.
+- .NET programs (`ManagedUnsupported`).
+- A 64-bit program that can only live at one address. A 32-bit one gets that address if it is free.
+- Relocations that touch the headers or gaps, and thread callbacks outside executable memory.
 
-- A section that is both writable and executable (`WritableExecutable`). Windows allows it and some packers rely on it; Aphelion keeps W^X unconditional.
-- Relocation entries that touch the headers, gaps, or cross the end of a section.
-- Images that cannot move at any base other than the preferred one (`NeedsFixedBase`). An image can move when it is not marked relocation-stripped and either has a relocation table or sets the dynamic-base flag. An image with the dynamic-base flag and no table is position independent: it moves with nothing to patch (`applied` is 0). This is what GNU ld emits for small freestanding programs.
-- A TLS callback outside executable memory.
+## Starting a program
 
-### Missing imports
+1. The host receives the [start-up message](RING3.md#the-start-up-contract) with the program file, its folder, the folder to work in, the standard streams and the lines to sound, network and windows. The arguments become a command line by the Microsoft quoting rules, and each `NAME=value` a variable.
+2. The file is parsed, mapped, relocated and bound. DLLs it imports are loaded first, see below.
+3. The thread block (TEB), the process block (PEB) with its process parameters, the thread-local data (up to 1 MiB) and a stack are made. The stack has the size the file asks for, between 64 KiB and 1 MiB.
+4. Every page gets its protection, `gs` (`fs` for 32-bit) points at the TEB, the thread callbacks run, and then the program.
 
-`bind_imports` returns `UnresolvedImport` and fills an `ImportReport`: counts of libraries, imports, resolved and missing, plus the first 32 missing entries with DLL name and function name or ordinal. The loader refuses to run the program and names the function, rather than starting it and crashing later through a null import slot. The resolver is called once per import in each pass.
+A program that cannot start ends with the status Windows uses: `0xC000007B` bad image, `0xC0000018` conflicting addresses, `0xC0000017` no memory, `0xC0000139` a function is missing, `0xC0000142` a DLL refused to start.
 
-### Tests
+The documented fields of TEB and PEB that start-up code reads are filled in. All others are zero.
 
-`make test-pe` builds `tools/pe_host_test.cpp` with ASan and UBSan. It contains:
-
-- a synthetic PE builder (four sections, imports, TLS, exceptions, relocations), about fifty directed malformed-header cases that each check the exact status, and a second builder for the limits (section count, alignments, image size, the user-limit boundary);
-- 4000 random section layouts checked against an independent invariant function and an independent page-plan checker;
-- every truncation of the sample images, byte-value sweeps over every header byte, table sweeps over the import, TLS and relocation tables with an exact-size image so ASan sees any overrun, and 300,000 random multi-field header rewrites;
-- four real images linked by `lld-link` (`tools/pe-samples/`, regenerated by `build.sh`, embedded as base64 in `tools/pe_samples.hpp`): a console program with TLS and a pointer table, the same program fixed-base, a program importing by name and by ordinal from an import library, and a DLL;
-- two real images linked by GNU ld through MinGW-w64 gcc (`embed-mingw.sh`, embedded in `tools/pe_samples_mingw.hpp`): a freestanding program that imports three functions from `kernel32.dll` and has no relocation table, and a stripped `printf` program (45 relocations, 40 imports from `kernel32.dll` and `msvcrt.dll`, two TLS callbacks). They are checked for parse, relocation, binding, a refused `msvcrt.dll`, TLS callbacks and every single-byte mutation of the small one.
-
-Mutation check: 348 single-token mutants of `pe.hpp` (comparison operators, `&&` and `||`, `+` and `-`, and every early `return Status::X` replaced by `Ok`) were run against the suite under ASan and UBSan with `-fno-sanitize-recover=undefined`. 323 are killed. The other 25 are equivalent: the changed bound is guarded by another check (for example `size <= 64` in `parse`, where a 64-byte file fails the PE offset check anyway), the array past `directory_count` is always zero, or the changed value only affects an empty copy. The first round of the check found gaps at the exact limits (96 sections, 255-character names, 256 libraries, 32767 imports, 16 TLS callbacks, 33 missing imports, empty relocation blocks, a plan into a short buffer) and a real bug: `plan` read past a short output array when merging runs. Each now has a directed test.
-
-The relocation rule added after the first MinGW run (`relocatable` in `Image`) has its own 9-mutant check, all killed.
-
-A differential run against `pefile` on lld output (default alignment, `/align:65536 /filealign:4096`, `/filealign:1024`) agreed on image base, entry, sizes, section table, protections, imports and relocation counts. That check is not part of `make test-pe`, because it needs Python and `pefile`.
-
-### Limits
-
-- Nothing in the kernel includes `pe.hpp` yet. W1 is the parser and loader logic only; W2 is the first user.
-- The MinGW images are built by one gcc version; their bytes are embedded, so the tests do not depend on a toolchain, but regenerating them with another version will change the images and may change the counts the tests assert.
-- Exports, forwarders, delay imports, bound imports, resources, the load config directory and exception unwinding data are validated for position only. W5 reads exports when DLLs are loaded.
-- The samples are produced by one linker (lld). Binaries from MSVC, MinGW or packers have more variety; the sweeps cover malformed input, not every legitimate layout.
-
-## W2: the PE host (`userland/pehost`)
-
-A Windows program runs inside an ordinary Aphelion process: `pehost.apx` is the process, the PE image is mapped into its address space, and the program's imports point at host functions. The kernel knows nothing about PE. The launcher gives the host one handle, a file with the Read and Delegate rights, as its argument.
-
-Load sequence (`host.hpp`, header-only, no libc, identical in the kernel build and the host test):
-
-1. `pe::parse`, then refuse DLLs (`STATUS_INVALID_IMAGE_FORMAT`) and images that cannot move (`STATUS_CONFLICTING_ADDRESSES`).
-2. Map the image into a memory object at a 64 KiB aligned base, `pe::map`, `pe::relocate` to that base, `pe::bind_imports` against the host's table. Any missing import is logged by DLL and name (ordinals as `#n`) with a count, and the program does not start (`STATUS_ENTRYPOINT_NOT_FOUND`).
-3. Read the TLS directory, then allocate a support block: two TEB pages (the Windows TEB is larger than one page and `TlsSlots` sits at 0x1480), a PEB page, the TLS pointer array and one TLS block (template copied, zero fill left zero, the module's TLS index slot set to 0).
-4. Allocate a stack of the image's reserve size, clamped to 64 KiB to 1 MiB, and fill TEB stack base and limit.
-5. Set the page protections from `pe::plan`: headers and read-only data R, code R+X, data RW. Everything is mapped RW until the imports are bound and the relocations applied, so a section that is read-only at run time can still be patched.
-6. Point GS at the TEB, switch to the new stack, call each TLS callback with reason 1 (process attach), then call the entry point with the PEB address in `rcx`. A program that returns uses its return value as the exit status.
-
-Exit statuses use the NT codes a Windows loader would report: `0xC000007B` bad image, `0xC0000018` conflicting addresses, `0xC0000017` no memory, `0xC0000139` entry point not found.
-
-TEB fields set: `StackBase` 0x08, `StackLimit` 0x10, `Self` 0x30, client process (1) and thread ids 0x40 and 0x48, `ThreadLocalStoragePointer` 0x58, `ProcessEnvironmentBlock` 0x60, `LastErrorValue` 0x68, `TlsSlots` 0x1480 (64 entries). PEB fields set: `ImageBaseAddress` 0x10 and `ProcessHeap` 0x30; the rest of the page is zero. The layouts come from Microsoft's published documentation of these structures; only the fields above are populated and a program that reads another field sees zero.
-
-Each host function has the Microsoft x64 calling convention (`ms_abi`). W2 provided `ExitProcess`, `GetStdHandle`, `WriteFile` (standard output and error go to the serial console), `GetLastError` and `SetLastError`; W3 added the rest, below.
-
-### Tests
-
-`make test-pehost` builds `tools/pehost_host_test.cpp` with ASan and UBSan (`-fno-sanitize-recover=undefined`) and runs real Windows programs natively on the Linux x86-64 test machine: the host loader runs in a forked child, GS is pointed at the TEB with `arch_prctl`, the stack is switched, and the program's `ExitProcess` and `WriteFile` land in host stubs that report through pipes. Because the stubs and the loader are the same files the kernel build uses, a pass here exercises the code that runs in ring 3.
-
-| Program | Linker | What it proves |
-| --- | --- | --- |
-| `console.exe` | lld | relocated pointer table (7 relocations), TLS data through `gs:[0x58]`, `WriteFile`; exits with 9 |
-| `k32.exe` | GNU ld (MinGW) | no relocation table, moves with nothing to patch; prints `Hello World` |
-| `teb.exe` | lld | from inside the program: TEB self pointer, PEB image base, stack bounds, TLS array, process id, entry stack alignment (8 mod 16) |
-| `tlscb.exe` | lld | two TLS callbacks run before the entry with the module base and reason 1; TLS data starts initialised, zero fill is zero, both are writable |
-
-Refusals are tested with a fixed-base image, a DLL, an image with missing imports by name and by ordinal, the MinGW `printf` program (its 34 `msvcrt` imports are named), truncated and empty files. A dry-run platform records every protection call and every call into the program, and the test checks that the protections tile the image exactly with no writable executable run, that the entry and callbacks lie in executable runs, that the TEB and PEB are consistent and that the TLS block equals the template. That check runs on 480,000 single-byte mutations of four programs and 120,000 random multi-field header rewrites (a quick mode, `-q`, runs a tenth of the sweeps): each mutated image either fails with one of the five statuses or loads consistently. Failing each allocation and each protection call in turn is also checked.
-
-The kernel boot self-test runs the same four programs through `pehost.apx` from the RAM realm and checks their exit statuses, and checks that a text file and an APX image handed to the host are refused with `0xC000007B`.
-
-### Limits
-
-- The Windows program and the host share one address space and one privilege level. The host stubs are reachable by any pointer the program holds; there is no isolation inside the process, and none is intended for W2.
-- The test machine must be Linux x86-64: the host test uses `fork`, `arch_prctl` and the Microsoft calling convention directly.
-
-## W3: kernel32 and msvcrt subsets, so a MinGW program runs
-
-The MinGW `hello world` (`x86_64-w64-mingw32-gcc new.c -o hello.exe`, 47 imports) now runs unmodified, in the host test and inside the kernel. The pieces, all header-only and free of libc so the host test and the ring-3 build compile the same text:
-
-| File | Contents |
+| File in `userland/pehost` | Contents |
 | --- | --- |
-| `heap.hpp` | `Heap`: boundary-tag allocator, 16-byte alignment, first fit, coalescing, in-place grow and shrink, `check()` for the invariants. Memory comes from the platform in chunks, 256 KiB and doubling, at most 64 of them. Pointers it did not hand out, interior pointers and double frees are refused, not acted on. |
-| `codec.hpp` | UTF-8 to UTF-16 and back. Lenient mode replaces each maximal ill-formed subpart with U+FFFD; strict mode fails. |
-| `format.hpp` | The `printf` core: flags `-+ #0`, width and precision (also `*`), `hh h l ll z t j I I32 I64`, and the conversions `d i u o x X c s p %`. `%p` is 16 upper-case hex digits as msvcrt prints it. Floating point (`f e g a`) and `n` are not supported: the call returns -1 and sets `errno` to `EINVAL` instead of printing something wrong. |
-| `cmdline.hpp` | Splits a command line by the Microsoft rules (program name up to the first space or closing quote, then backslashes before quotes, doubled quotes inside quotes). |
-| `win32.hpp` | `kernel32.dll`: process (`ExitProcess`, `TerminateProcess` on the current process, `GetCurrentProcess`, `GetCurrentProcessId`, `GetCurrentThread`, `GetCurrentThreadId`), console (`GetStdHandle`, `WriteFile`), errors, heap (`GetProcessHeap`, `HeapAlloc`, `HeapFree`, `HeapReAlloc`, `HeapSize`), thread-local storage (`TlsAlloc`, `TlsFree`, `TlsGetValue`, `TlsSetValue`, 64 slots in the TEB), critical sections (five calls; there is one thread, so they count and never block), modules (`GetModuleHandleA/W`, `GetProcAddress`, `GetModuleFileNameA`, `GetCommandLineA/W`), memory protection (`VirtualQuery`, `VirtualProtect`, image pages only), `Sleep`, `SetUnhandledExceptionFilter`, and the code-page calls (`MultiByteToWideChar`, `WideCharToMultiByte`, `IsDBCSLeadByteEx`, `GetACP`). |
-| `msvcrt.hpp` | `msvcrt.dll`: the C start-up hooks (`__getmainargs`, `__set_app_type`, `__setusermatherr`, `_initterm`, `_initterm_e`, `_fmode`, `_commode`, `__initenv`, `_lock`, `_unlock`, `_amsg_exit`), `exit`, `_exit`, `_cexit`, `abort`, `atexit`, `_onexit`, `signal`, stdio on standard output and error (`__iob_func`, `fwrite`, `fputc`, `fputs`, `puts`, `putchar`, `fflush`, `printf`, `fprintf`, `vfprintf`, `vprintf`, `sprintf`, `vsprintf`, `_snprintf`, `_vsnprintf`), the allocator (`malloc`, `calloc`, `realloc`, `free`), string and memory functions, `getenv` (always unset), `strerror`, `localeconv`, `_errno`. |
+| `host.hpp`, `main.cpp`, `link.hpp` | loading and starting; the hooks to Aphelion; the hooks as a structure, so that the tests can supply their own |
+| `modules.hpp` | DLL files |
+| `win32.hpp`, `win32x.hpp`, `fsys.hpp` | `kernel32.dll`: process, memory, files, locale, errors |
+| `threads.hpp`, `objects.hpp`, `sync.hpp`, `pool.hpp` | threads, events, mutexes, semaphores, locks, the thread pool |
+| `memory.hpp`, `mapping.hpp`, `heap.hpp` | `VirtualAlloc`, file mappings, the heap |
+| `io.hpp`, `child.hpp` | pipes, completion ports, child processes |
+| `msvcrt.hpp`, `ucrt.hpp`, `crtx.hpp`, `stdlib.hpp`, `streams.hpp`, `format.hpp`, `scan.hpp`, `decimal.hpp`, `precise.hpp` | the C runtimes `msvcrt.dll` and `ucrtbase.dll` |
+| `vcrt.hpp`, `seh.hpp`, `cxx.hpp`, `dwarf.hpp` | `vcruntime140.dll` and exceptions |
+| `console.hpp`, `screens.hpp`, `codepages.hpp`, `codec.hpp`, `cmdline.hpp` | the console, text and command lines |
 
-`Sleep` waits on the read end of a pipe nobody writes, with a timeout. Times come from the kernel clock (W5c, W5d.7) and the command line from the start-up message (W5d.1).
+The parts for windows, sound, sockets and 32-bit programs are named in their own sections. All of it is free of a C library, so the tests compile the same text as Aphelion does.
 
-### Running a program on the test machine
+**Library names.** `kernelbase.dll` and the `api-ms-win-*` sets are answered from `kernel32`, `api-ms-win-crt-*` from `ucrtbase`, and `vcruntime140_1.dll` from `vcruntime140`. One rule (`pe_modules.hpp`) serves the host and `peinfo`. A function that is in the `kernel32` table resolves from any of these sets, also where Windows would refuse it.
 
-`build/pehost_host_test --run program.exe ["command line"]` runs any PE the host accepts, natively on Linux x86-64, and prints its output and exit status. For example `build/pehost_host_test --run hello.exe` runs the 249 KB MinGW program. The host logs what it refused and why. A Windows program that needs something missing is refused with the import named, before any of its code runs.
+## DLL files
 
-### Running a program from the shell
+A DLL is looked for in the folder the program lies in, by file name only: as it is written, then in small letters. A name without an extension gets `.dll`.
 
-In shell mode the bundled programs are installed in `ram:/apps` at boot: `hello` (a native APX program), `pehost` (the PE host itself), and the Windows test programs `console.exe`, `k32.exe`, `teb.exe`, `tlscb.exe`, `stdio.exe` (`printf("Hello World\n")`), `crt.exe`, `ucrt.exe` and `dyn.exe`, with the DLLs `dllmath.dll`, `dllchain.dll`, `dllplug.dll` and `dllfail.dll` that `dyn.exe` loads. `chart ram:/apps` lists them and `run stdio.exe` runs one: a file that starts with `MZ` is handed to `pehost`, anything else is launched as an APX image. The program's console output is printed in the shell (it also goes to the serial log with a `[user N]` prefix), Ctrl+C kills it, and the shell prints `exit status N`. Only plain names in `ram:/apps` are accepted. The realm is in memory, so `ram:/apps` is rebuilt at every boot. To try your own program, copy it into the realm (for example with `twin disk:/prog.exe ram:/apps/prog.exe`) and `run prog.exe`.
+- **Static imports** are loaded with the program, to a depth of 4, and `LoadLibrary` loads others later. There can be 16 at once, each with 16 it depends on. Counts of references decide when one goes.
+- **`DllMain` and thread callbacks** run in the order Windows documents, for processes and for threads. One that returns `FALSE` makes `LoadLibrary` fail with error 1114, or the program with `0xC0000142`. `TerminateProcess` and `abort` end without them.
+- **Forwarders** are followed through other DLLs and the built-in ones, up to 8 steps.
 
-### Tests
+Limits: no `PATH`, no system folder, no manifests, and `AddDllDirectory` is missing. A DLL must be able to move. It is read whole, up to 16 MiB. `GetModuleFileName` of a DLL gives its name in small letters without a folder. A process has 512 mappings for programs, DLLs, stacks and files together, and each run of pages with one protection takes one.
 
-`make test-pehost` now builds two programs. `pehost_host_test` is the W2 one plus `stdio.exe`, `crt.exe` and `ucrt.exe`. `pehost_lib_test` (about 340 checks) covers the pieces:
+## Files
 
-- The heap against a model: 400,000 random allocate, free and resize operations with contents verified and no two live blocks overlapping, an invariant check every 997 operations, exhaustion and recovery, a failing or misaligned platform, double and foreign frees, and deliberate corruption of every kind of metadata to show that `check()` notices.
-- UTF-8 against an independent encoder for all 1,112,064 scalar values, against an independent validity check on a million random byte strings, and (once, outside the test) against Python's decoder on 200,000 random inputs: identical output.
-- `printf` against glibc: 600,000 random format and value combinations print the same text with the same return value.
-- Command lines against the documented Microsoft examples, plus the storage and argument limits.
-- Every kernel32 and msvcrt stub, including process exit, `abort`, exit-handler order and `_amsg_exit` in forked children, `memmove` and `memcmp` and the string functions against libc, and the import tables (no duplicates; every entry found by `GetProcAddress`).
+Names are relative to the current directory, or absolute as `\name` or `C:\name`. `A:\name` is the program's own folder, flat and read-only. Another drive, a network name or `\\?\` is `ERROR_PATH_NOT_FOUND`. Both separators work, and `..` stops at the root. Making, writing, listing, renaming, copying, replacing and deleting files and directories work with the errors Windows gives, also delete-on-close and overlapped requests.
 
-`crt.exe` (MinGW, `__USE_MINGW_ANSI_STDIO=0` so `printf` comes from `msvcrt`) checks about forty behaviours from inside the program and returns 7 when all pass; `stdio.exe` is the plain `printf("Hello World\n")` program, built stripped (39 KB) and, in a manual check, unstripped (249 KB, the size of the user's `hello.exe`). The kernel self-test runs both on every disk configuration.
+Limits:
 
-MinGW builds are made reproducible with `-Wl,--no-insert-timestamp` (the PE header otherwise carries the build time), so regenerating the samples gives identical files.
+- Names keep their case, so `Data.txt` and `data.txt` are two files. A path has at most 255 bytes and each part of it 51, and there are no short (8.3) names.
+- 32 files and 8 searches at once, 32 MiB for each file. `FindFirstFile` does not return `.` and `..`.
+- What one handle has written may be seen through another only after the first is closed. Sharing modes are ignored and `LockFile` is missing.
+- There is one time for each file, the one of the last change. `SetFileTime` keeps that one, to the millisecond.
+- No links, streams or attributes other than directory and normal.
 
-### Limits
+## Threads and waiting
+
+`CreateThread`, `_beginthreadex`, events, mutexes, semaphores, critical sections, SRW locks, condition variables, `InitOnce`, `WaitOnAddress`, thread-local and fiber-local storage work and block for real. The host's own structures have locks that do nothing until a second thread exists.
+
+- At most 32 threads at once, the first included. The next `CreateThread` fails with `ERROR_NOT_ENOUGH_MEMORY`. Threads that end make room for others.
+- 384 handles over 256 objects.
+- A wait that nobody can end stops the program with `STATUS_POSSIBLE_DEADLOCK` instead of hanging. That is decided only when every running thread waits without limit on a word that has not changed, three times 25 ms apart. A wait that something outside can end, such as reading input, does not count.
+- `SuspendThread` and `TerminateThread` fail with `ERROR_NOT_SUPPORTED`; `PulseEvent` and `SignalObjectAndWait` are missing. Priorities and processor masks are taken and change nothing. The stack size asked for is ignored: a thread's stack is as large as the first one.
+
+## Text, language and environment
 
 - The system code page is UTF-8. 437 (the IBM PC set), 1252 (western) and 28591 (Latin-1) are there when a program names them; a character such a page has not becomes the default character, without the look-alikes Windows substitutes. Other pages are refused.
-- `HeapReAlloc` with `HEAP_ZERO_MEMORY` zeroes the bytes from the old block's usable size, not from the size originally requested, because the allocator does not record the requested size; the bytes in between keep whatever they held.
+- The language is US English and the time zone UTC. `CompareString`, `LCMapString` and `GetStringType` know upper and lower case and classes only for ASCII, so a program that sorts other letters gets them in the order of their numbers.
+- 256 variables. `getenv` and `GetEnvironmentVariable` read the same ones. Helm passes `SHELL=helm`.
+- The system calls itself Windows 10, build 19045.
+- `HeapReAlloc` with `HEAP_ZERO_MEMORY` clears from the old block's real size. That can be a few bytes more than was asked for, and those bytes keep what they held.
 
-## Inspecting a program: `make peinfo`
+## Tests
 
-`build/peinfo [-v] [--supported docs/pe-supported.txt] program.exe` runs the loader on a real file and prints the headers, sections, relocation count, TLS, and every import grouped by DLL. It exits 0 when the image can run, 1 when the loader refuses it or it is fixed at a base Aphelion cannot map. With `--supported`, imports the executor does not provide are marked `MISSING`.
+- **`make test-pe`** checks the parser under the address and undefined-behaviour sanitizers: about fifty damaged headers with the exact answer for each, 4,000 random layouts against independent checks, every truncation of the samples, sweeps over headers and tables, 300,000 random header rewrites, and images made by two linkers, `lld` and MinGW's (`tools/pe-samples`). Of 348 single changes to `pe.hpp`, 323 were caught and the other 25 change nothing that can be seen.
+- **`make test-pehost`** and **`make test-pehost32`** run real Windows programs on the Linux computer that builds Aphelion, with the same host code and stand-ins for the kernel and Cornea. 480,000 single-byte changes of four programs and 120,000 random rewrites either fail with a known status or load consistently. The parts are checked on their own as well: the heap against a model, UTF-8 for every character, `printf` and command lines against glibc and the documented examples, files over a file system in memory, and threads with real parallelism.
+- **The boot self-test** starts 15 samples with the 64-bit host and 15 with the 32-bit one, compares their status, and checks that a DLL, a text file and a native program are refused.
+- **`tools/ci-shell.sh`, `ci-sound.sh`, `ci-net.sh` and `ci-halo.sh`** use Windows programs on Aphelion as a user would.
+- **`tools/real-binaries.sh <folder>`** downloads `ninja` and Microsoft's runtime libraries, prints their SHA-256 and runs them in the Linux harness, and `tools/ci-real.sh <folder>` on Aphelion. They are never committed and not part of CI.
 
-What a MinGW `hello world` needs: `x86_64-w64-mingw32-gcc new.c -o hello.exe` produces a 249 KB image with 47 imports. 13 come from `kernel32.dll` (critical sections, `Sleep`, `TlsGetValue`, `VirtualProtect`, `VirtualQuery`, `GetLastError`, `SetUnhandledExceptionFilter`, code-page conversion) and 34 from `msvcrt.dll` (`__getmainargs`, `__set_app_type`, `_initterm`, `_onexit`, `__iob_func`, `fwrite`, `vfprintf`, `malloc`, `free`, `signal`, and so on). W3 provides all of them.
+To run one program on the Linux computer: `build/pehost_host_test --run program.exe ["command line"]`. The program's code runs natively and is not kept in a cage, so use it only for programs you would run anyway.
 
-## W4: what programs ask for and Aphelion lacks
+The host and the program share one address space. The host is no protection from the program; what a program can reach is decided by the handles the process was given.
 
-Two pieces, both host tools, so no kernel change.
-
-- `docs/pe-supported.txt` is the list of every `dll!function` the executor provides (734 today). It is generated from the executor's own import tables (`build/pehost_host_test --list-supported`, or `make pe-supported` to rewrite the file), so it cannot drift from the code: `make test-pehost` fails with "docs/pe-supported.txt is stale" if someone adds or removes a stub without regenerating it.
-- `build/peinfo --coverage --supported docs/pe-supported.txt a.exe b.exe ...` scans any number of programs and prints, for each, whether it can run, then the missing imports ranked by how many of the programs need each one. That ranking is the work list: implement what the most programs ask for first. Running it over a folder of real programs (`peinfo --coverage --supported docs/pe-supported.txt ~/windows-tools/*.exe`) is the intended use; it exits 1 if any program is blocked.
-
-The tests check the report on the bundled samples (all runnable, except `gaps.exe`, a MinGW program using `_kbhit`, `_popen` and `_spawnl`; `_kbhit` is provided since the console work, so it is reported with exactly the other two gaps) and that the set peinfo reports for `gaps.exe` equals the set the real host logs when it refuses the program.
-
-What it does not do: it counts imports by name only. It cannot tell that a supported function is called with an argument combination the stub does not handle (for instance `VirtualProtect` with a writable-and-executable request), so "all provided" means the program loads and links, not that it runs correctly. It also does not follow `LoadLibrary`/`GetProcAddress` at run time: a program that loads a library by a name built at run time is only discovered when it runs.
-
-## W5a: API sets, `ucrtbase.dll` and built-in `LoadLibrary`
-
-A program built against the universal C runtime (MSVC, or MinGW with `-D_UCRT -lucrt`) does not import `msvcrt.dll`. It imports about a dozen small "API set" names such as `api-ms-win-crt-stdio-l1-1-0.dll`, which Windows redirects to `ucrtbase.dll`. `ucrt.exe` in the samples is such a program (63 imports from nine names); W4's coverage report showed 32 of them missing before this step.
-
-- `kernel/include/cosmos/pe_modules.hpp` holds the one rule for names, `pe::modules::canonical`: case-insensitive; `kernelbase.dll` is `kernel32.dll`; `api-ms-win-crt-*.dll` is `ucrtbase.dll`; any other `api-ms-win-*.dll` or `ext-ms-win-*.dll` is `kernel32.dll`; everything else is unchanged. The host's import resolver, `GetModuleHandle`/`LoadLibrary`/`GetProcAddress` and `peinfo` all use it, so a program cannot resolve by one rule and be reported by another.
-- `ucrt.hpp` adds the `ucrtbase.dll` table. 38 entries are the same stubs `msvcrt` uses (same addresses): allocator, strings, `fwrite`/`puts`/`putchar`/`fflush`, `exit`/`_exit`/`_cexit`, `signal`, `_initterm`, `getenv`, `strerror`, `localeconv`, `_errno`. The other 34 are UCRT-only: `__acrt_iob_func`, `__stdio_common_vfprintf`, `__stdio_common_vsprintf`, `__stdio_common_vfwprintf` (fails with `EINVAL`), `_configure_narrow_argv`, `_configure_wide_argv`, `__p___argc`, `__p___argv`, `__p___wargv`, `__p__environ`, `__p__wenviron`, `_get_initial_narrow_environment`, `_get_initial_wide_environment`, `_initialize_narrow_environment`, `_initialize_wide_environment`, `__p__fmode`, `__p__commode`, `_set_fmode`, `_get_fmode`, `_set_app_type`, `_set_new_mode`, `_set_invalid_parameter_handler`, `_configthreadlocale`, `_crt_atexit`, `_crt_at_quick_exit`, `_c_exit`, the three `onexit` table functions, `_fpreset`, `__daylight`, `__timezone`, `__tzname`, `_tzset`. The two tables are separate: `msvcrt.dll` does not provide `__stdio_common_vfprintf`, and `ucrtbase.dll` does not provide `__getmainargs`, as on Windows.
-- `LoadLibraryA/W` and `FreeLibrary` exist for the built-in modules (`kernel32`, `msvcrt`, `ucrtbase`, their api-set names, any path to them, with or without `.dll`). `GetModuleHandle` accepts the same names and `GetProcAddress` on the handle finds that module's own exports. There is no reference count: `FreeLibrary` of a built-in succeeds and does nothing.
-
-### Limits
-
-- This step does not load DLL *files*; W5b below does.
-- Every `api-ms-win-*` and `ext-ms-win-*` set other than the C runtime is served from the `kernel32` table. On Windows each set maps to a specific DLL (`kernelbase`, `ntdll`, `advapi32` and others); a function that is in the table but whose real set is different resolves here and would not there. For a program that works on Windows this cannot matter; for coverage reports it can make a program look runnable when it asks for something from `advapi32`, but only if that function is also in the table, and none are.
-- The UCRT output options are the ones the MinGW headers pass: bit 1 (`0x1`) ignored, bit 2 (`0x2`) standard `snprintf` behaviour (the full length is returned, the buffer is always terminated), neither set the legacy `_snprintf` behaviour (`-1` on truncation, no terminator when the output fills the buffer exactly). `ucrt.exe` shows MinGW's `snprintf` and `_snprintf` land on the intended branches. The values come from the UCRT headers as I recall them and were not checked against a real `ucrtbase.dll`, which was not available. What bit `0x1` changes in Microsoft's implementation, if anything beyond what is described, is not known here and is not implemented.
-- `__stdio_common_vsnprintf_s`, `__stdio_common_vsprintf_s`, the `scanf` family, wide printf and every wide function are not provided; programs that need them are reported by name. `printf` still has no floating point, so `%f` fails with `EINVAL` exactly as in W3.
-- Command-line wildcard expansion (`_crt_argv_expanded_arguments`) is accepted and behaves as mode 1. The environment is empty. The time zone is `UTC` and `_tzset` does nothing. `__daylight`, `__timezone` and `__tzname` are provided as functions, which is how the UCRT headers declare them; the sample imports them but never calls them, so the call itself is checked only by the unit tests.
-- The programs that run are MinGW programs. A program built by MSVC also needs `vcruntime140.dll` (`memset` intrinsics, `__CxxFrameHandler`, `_seh_filter_exe`) and no such program was available at that point. W5c later ran an unmodified MSVC-built `ninja.exe` under the host test harness (not on Aphelion itself); see below.
-
-## W5b: loading DLL files
-
-A program that imports a `.dll` of its own, or calls `LoadLibrary("name.dll")` for one, now gets it. The DLL is looked up in the directory the program was started from (`ram:/apps` from the shell), by file name only: `LoadLibraryA("C:\x\DllMath.dll")` finds `dllmath.dll` there, and a name without an extension gets `.dll`.
-
-How it works, in `userland/pehost/modules.hpp` (header-only like the rest, so the host test runs the same text):
-
-- **Handles.** A process still receives handles only through its start-up arguments, so the kernel now passes two: the program and, new, a directory handle with read and delegate rights. `launch_file(..., handle, &error, handle2)` moves both from the launcher's table into the child; `user_enter` puts the second in `rsi`, and `aphelion_main(u64 file, u64 directory)` is the new entry signature for every ring-3 program (`hello` ignores the second). The host reads a DLL with `file_open` relative to that handle, so it can open nothing outside that directory, and names that are only dots are refused before the call.
-- **Mapping.** Each DLL is reserved with 64 KiB more than its image and aligned to 64 KiB, because the loader's relocator requires an aligned base. It is mapped, relocated, imports bound (recursively, to a depth of 4), TLS prepared and page protections applied, exactly as the program is.
-- **Dependencies.** Each module keeps a reference count and a list of the modules it imports. Loading a DLL loads the DLLs it imports; releasing its last reference unloads it and then releases what it imported. At most 16 modules at once and 16 dependencies per module.
-- **`DllMain` and TLS callbacks.** DLLs imported statically are attached in dependency order before the program's TLS callbacks and entry point, with `DLL_PROCESS_ATTACH` and a non-null `lpvReserved`. A DLL loaded by `LoadLibrary` is attached when loaded, with a null reserved argument. A `DllMain` that returns `FALSE` makes `LoadLibrary` fail with `ERROR_DLL_INIT_FAILED` (1114) and the DLL is unloaded again; for a static import the process is refused with status `0xC0000142`. `ExitProcess`, `exit` and returning from `main` detach every loaded DLL in reverse order with `DLL_PROCESS_DETACH` and a non-null reserved argument; `FreeLibrary` of the last reference detaches with a null one. `TerminateProcess` on the current process and `abort` end the process without detaching, as on Windows.
-- **Exports.** `pe::find_export` (in `pe.hpp`) finds an export by name or ordinal, checking every table against the image. A forwarder (`dllmath.add`, `KERNEL32.Sleep`, or `DLL.#N`) is followed through other DLLs and the built-in modules up to 8 hops. `GetProcAddress` accepts names and ordinals; ordinals start at the directory's base, not at 1.
-- **TLS.** A DLL with a TLS directory gets its own block and index (1 to 63) in the thread's slot array, which the compiler's `__declspec(thread)` accesses read through the TEB.
-- **Process exit and other threads.** `DLL_THREAD_ATTACH` and `DLL_THREAD_DETACH` are delivered since W5d.2 (see there).
-
-### Tests
-
-`dllmath.dll` (exports a function, a variable and a forwarder), `dllchain.dll` (imports `dllmath.dll`, forwards into it and into `kernel32`, uses an explicit ordinal base), `dllplug.dll` (loaded at run time), `dllfail.dll` (`DllMain` returns `FALSE`) and `dyn.exe`, which imports `dllchain.dll` and exercises all of it, are MinGW builds in `tools/pe-samples/bin`. `dyn.exe` returns 7 when every check passes. They run in the host test, in the kernel self-test (also `dllmath.dll` started as a program is refused with `0xC000007B`) and from the shell with `run dyn.exe`.
-
-- `pehost_lib_test` (375 checks) covers the manager with the real DLL files: loading, unloading, reference counts, forwarder chains including a loop and a missing target, ordinals, TLS indices, truncated and corrupted files, memory unmapped on unload, and that everything it unmaps is something it was given (a mutation that made `FreeLibrary` unmap the module table itself was found by this check and by nothing else).
-- `pe::find_export` is run against 40,000 random corruptions of a real export directory without a crash or an out-of-range read.
-- `peinfo` treats a DLL beside the program as providing what it exports, checking the DLL's own imports too; the coverage test shows `dyn.exe` runnable with its DLLs and blocked, with `dllchain.dll!add3` named, without them.
-
-### Limits
-
-- A DLL is found only in the program's own directory, by file name. There is no `PATH`, no system directory and no side-by-side manifest. `AddDllDirectory` is not provided and is reported as a missing import; `LoadLibraryExA/W` exists since W5c and refuses the flags that need a search path or a data-file mapping.
-- A DLL must be relocatable (a `.reloc` table or position-independent), like programs. A DLL linked with `--disable-dynamicbase` and stripped of relocations is refused.
-- Every protection run of an image is a separate mapping, and a process may hold 512 of them for its programs, DLLs, stacks and files together.
-- DLL files are read whole, up to 16 MiB each; the copy is released as soon as the image is mapped.
-- `GetModuleFileNameA` for a DLL returns its lower-case file name without a directory.
-- The test DLLs are MinGW. W5c fetched real MSVC binaries, but they are programs and runtime libraries, not a plug-in DLL that imports the runtime and exports functions, so no MSVC-built DLL of that kind has been loaded yet.
-- Verified in the sandbox: the host test under ASan and UBSan, the QEMU boots (NVMe with one and four cores, AHCI, VirtIO) and the shell session test. Not run on real hardware, and not run on Windows, so behaviours such as the exact order of `DllMain` calls follow the documented rules and the MinGW programs' own checks, not a comparison with a real loader.
-
-## W5c: what a real MSVC program needs
-
-Until now every program was built by MinGW. W5c fetches genuine Microsoft-toolchain binaries to see what they ask for, and implements what they need. `tools/real-binaries.sh <directory outside the repository>` downloads the Windows wheels of `ninja` (1.13.2, built with MSVC, C runtime linked in statically) and `msvc-runtime` (14.51, the redistributable DLLs) from PyPI, prints their SHA-256, runs `peinfo` coverage on them and runs `ninja.exe` under the host harness. The binaries are third-party, are never committed, and are executed only by the harness on the machine running the script (the harness runs the program's code natively, so use it only where that is acceptable).
-
-What the real binaries showed:
-
-- **A statically linked MSVC program asks kernel32 for far more than a MinGW one.** `ninja.exe` imports 136 functions, all from `kernel32.dll`: the C runtime inside it needs fiber-local storage, slim locks, locale and string classification, file APIs, `FormatMessage`, the process parameters in the PEB, SList functions and the exception-unwinding entry points. 116 of them are real now; 20 are in a second tier of stubs that exist so the program loads and fail with `ERROR_NOT_SUPPORTED` when called (processes, pipes, I/O completion ports, semaphores, jobs). `peinfo` reports those separately ("20 of them always fail") so "all provided" is never read as "will work".
-- **The result.** The unmodified `ninja.exe` runs under the host harness: `--version`, `-h`, `-t targets`, `-t rules`, `-t commands` and `-n` (which reads `build.ninja` through the new file calls and stats the files through directory enumeration). At W5c a real build stopped at `CreateIoCompletionPort`; since W5d.6 it runs, on Aphelion too.
-- **`cmake.exe` from the same source imports 348 functions, 213 of them not provided:** 107 from kernel32 (mostly process, console and file-system calls that write), 38 from `ws2_32.dll`, 20 each from `crypt32.dll` and `advapi32.dll` (the registry and crypto), and smaller sets from `ole32`, `user32`, `oleaut32`, `shell32` and `dbghelp`. It is the next measuring stick, not a goal for W5c.
-- **The real `msvcp140.dll` (the C++ standard library) imports 185 functions and 108 of them were not provided at W5c (97 at the start of W5d.4, 77 after its first slice): 71 from the universal C runtime (locale, `strftime` helpers, string conversion), 35 from kernel32 (the thread pool, file information, `InitOnceExecuteOnce`, `WaitForSingleObjectEx`) and 2 from `vcruntime140`.** `peinfo` lists every one of them. It is the single largest piece left before C++ programs using the standard library can run, and it is an item on the roadmap.
-
-What was added:
-
-- `userland/pehost/win32x.hpp`, the second kernel32 layer, and `userland/pehost/vcrt.hpp`, the built-in `vcruntime140.dll` (`vcruntime140_1.dll` is folded into it by `pe::modules::canonical`): memory and wide-string helpers, `__std_exception_copy/destroy`, `type_info` comparison and hashing, the purecall and security-cookie failure paths, the frame handlers (present so a program with C++ code loads), `_CxxThrowException` and the unwinding entry points, which stop the process with the Windows status code and a message instead of returning.
-- **Time.** `QueryPerformanceCounter/Frequency`, `GetTickCount(64)` and `GetSystemTimeAsFileTime` read a new platform hook. In the kernel that is `SYS_CLOCK` (33): a 32-byte record with uptime in milliseconds, wall time in milliseconds since 1970, the TSC frequency in kHz and two flags. The counter is the TSC, with the frequency the kernel measured, only when the kernel says it is usable: calibrated against a real timer rather than assumed, and the CPU reports an invariant TSC (CPUID 0x80000007 bit 8). Otherwise the counter is the 10 ms tick count at 1000 Hz. A wall clock the kernel does not trust is not reported, and the time functions then use uptime.
-- **Files.** (Read only until W5d.3, which replaced this with a real file system, see below.) `CreateFileA/W` (read only, `OPEN_EXISTING`), `ReadFile`, `GetFileSizeEx`, `SetFilePointerEx`, `GetFileType`, `GetFileAttributes(Ex)`, `CloseHandle` and `FlushFileBuffers`, up to 32 open at once, handles 0x100 upward. `FindFirstFile(Ex)`, `FindNextFile` and `FindClose` list the program's directory with `*`, `?` and `*.*`, up to 8 searches. Everything is relative to the same directory handle that serves DLLs (it now has the Enumerate right too); anything that writes, or names a path, is refused with the error Windows would give.
-- **Process data.** `PEB->ProcessParameters` points at a real `RTL_USER_PROCESS_PARAMETERS` (standard handles, command line, image path, current directory `\`), which the MSVC start-up code reads; before this, `ninja.exe` crashed at exit through a null pointer. An environment table of 32 variables, case-insensitive, behind `Get/SetEnvironmentVariableA/W` and `GetEnvironmentStringsW`.
-- **Locking and fibers.** Fiber-local storage (128 slots, the destructor callback runs on `FlsFree`), SRW locks and condition variables, and the SList functions. Since W5d.2 these are real locks that block and wake across threads; a wait that no thread can end still stops the process with `STATUS_POSSIBLE_DEADLOCK` rather than hanging.
-- **Other.** `GetModuleHandleExW`, `GetModuleFileNameW`, `LoadLibraryExA/W`, `RtlPcToFileHeader`, locale, `CompareStringW/Ex`, `LCMapStringW/Ex` (case mapping only), `GetStringTypeW` (ASCII classes), `VerSetConditionMask` and `VerifyVersionInfoA` (answers as Windows 10 build 19045, workstation), `FormatMessageA` for the common system messages, and console queries that fail the way a redirected handle does.
-
-`sysio.exe` is a MinGW program that uses the new calls on the machine itself: it measures a 120 ms sleep with the performance counter, the tick count and the system time, reads its own file (the `MZ` and `PE` signatures, the size, a negative seek, closing twice), finds itself with `FindFirstFile("*.exe")`, checks the missing-file and write-denied errors, environment, FLS and an SRW lock. It returns 6 when every check passes, and runs in the host test, the kernel self-test and with `run sysio.exe`. A ring-3 blob, `clockcall`, tests the syscall itself: the record, the flag bits, time moving forward, a straddling or kernel-space output pointer being refused with nothing written, and that `rdtsc` is allowed in ring 3.
-
-### Tests
-
-- `pehost_lib_test` grew from 375 to 535 checks, 160 of them for this work: every function above, with a fake clock, in-memory files and a fake directory. Hooks that return short reads, fail part way, or are missing are tried, as are all limits (32 files, 8 searches, 128 FLS slots, 32 variables), both signs of the version comparison and every `VerifyVersionInfoA` condition, and the failure exits in forked children (deadlock, `RaiseException`, unwinding, purecall, stack overrun, thrown C++ exception, `terminate`). 17 single-line mutations of the new code were each caught: case-sensitive environment, an overflowing tick scale, a read loop that stops after one chunk, FLS callback skipped, a split surrogate pair, a changed condition hierarchy, a seek check that never fires, a file left open when the table is full, `wcsrchr` returning the first match, `type_info` always equal, an exception message shared when it should be copied, and the rest.
-- The userland host test checks the clock record layout, the flag bits and the usable-counter rule over all eight combinations.
-- `make test-pehost` runs `sysio.exe` under the harness and compares `docs/pe-supported.txt` (now 336 entries, 20 marked as always failing).
-
-### Limits
-
-- The counter is only as good as the kernel's idea of an invariant TSC: it checks the CPUID bit and that the calibration was measured, not that the counters of different cores agree. On a machine where they do not, a thread that moves between cores could see time step backwards. The QEMU runs used here are software-emulated, which cannot offer an invariant TSC, so only the 1000 Hz tick fallback has been run; the TSC path is verified by the host harness (which has its own clock) and by the unit tests, not on a CPU that reports it. Resolution on the fallback is the 10 ms kernel tick.
-- Files: read only, one directory, no paths, no creation or writes, and no times from `GetFileAttributesEx` are closed by W5d.3 (see below). Overlapped I/O arrived with W5d.6.
-- The environment table is separate from `getenv` in `msvcrt` (a variable set through one is not visible through the other). It now starts with the variables the launcher passes (see W5d.1), but only through `GetEnvironmentVariable` and the process block.
-- Locale support is `en-US` only, comparison and case mapping cover ASCII, and `GetStringTypeW` classifies ASCII. A program that sorts or transforms non-ASCII text will get the wrong answer instead of a failure.
-- A lock or condition wait that no thread could end is an error (`STATUS_POSSIBLE_DEADLOCK`); with threads the host decides this only when every running thread is in an endless wait whose word has not changed (see W5d.2).
-- Verified in the sandbox only: the host test under ASan and UBSan, the QEMU boots and the shell session test. The real MSVC binaries ran under the Linux host harness, not under Windows and not on Aphelion itself. Behaviour is checked against the documentation and the programs' own checks, not against a real Windows.
-
-## W5d: closing the accumulated limits
-
-Every section above ends with a list of limits, and by W5c they add up to more than any one of them. W5d is a milestone to close them, ordered by how many programs each one blocks: standard input, arguments and environment from the shell; threads and real synchronisation in the host; a file system with subdirectories and writes; the rest of the C runtime (guided by `peinfo --coverage` on the real `msvcp140.dll`); structured and C++ exceptions; loader memory (merged mappings, pseudo-relocations, delay-load); and clock precision checked on hardware. A limit is closed when its line leaves this document and a test fails without the fix. The end-to-end check is `ninja.exe` running a real build under `tools/real-binaries.sh`. The inventory and the order are in the roadmap kept with the project.
-
-### W5d.1: arguments, environment and standard input (done)
-
-Until now a program started from the shell had a fixed command line (`pe.exe`), no environment and no input. The shell now hands every program the same start-up message, whatever kind of program it is, and each executor translates it into its own world. The message is described in `docs/RING3.md` ("The start-up contract"); the Windows half is this:
-
-- `pehost` receives the message instead of two raw handles. The program file, the program directory and standard input are handles in the message; the arguments become the command line with the Microsoft quoting rules (`cmdline::join`, the inverse of the parser the C runtime uses, round-tripped in the tests including empty arguments, embedded quotes and trailing backslashes), `argv[0]` is the program name and the module path, and each `NAME=value` becomes an environment variable.
-- `ReadFile` on the standard input handle reads from the pipe the shell filled (a new `Runtime::read_stdin` hook); at the end of input it succeeds with zero bytes, a host with no input behaves as it did before, and an error from the hook is `ERROR_BROKEN_PIPE`.
-- `argv.exe` (MinGW) prints its arguments, command line, module name, two environment variables and everything read from standard input. The host harness can be given a command line, `--env NAME=value` and `--stdin text`, so the same program is checked on the host, in the kernel self-test and from the shell.
-- A program is found with or without `.exe` (`argv one two`); a native program takes the same message (`echo`, written for this, and `hello`, which now checks its own).
-
-Tests: the start-up message has 40 checks in `userland_host_test` (round trips, every refusal, the size limits, 5 single-line mutations of the encoder and decoder, of which two survived the first round and led to a simplified check and a new test); `pehost_lib_test` went from 535 to 548 checks (the join round trips, checked against 6 single-line mutations of `join`, and standard input); `helm_host_test` has 13 new checks for program names, arguments, pipelines, status and wildcards; the kernel self-test runs five programs through the contract and four refusals that must leave no handle or process behind; `tools/ci-shell.sh` runs `run echo`, a bare program name, `argv` with and without a pipe, and a table piped into a native program; `make test-pehost` runs `argv.exe` under the harness and compares its whole output.
-
-Limits that remain: arguments and environment beyond one message travel in a memory object, up to 128 KiB, 1,024 arguments and 256 variables; the shell passes one variable (`SHELL=helm`), not its bound names; input from the shell is at most 64 KiB and complete before the program starts, while a pipe from a parent program is read as it fills.
-
-### W5d.2: threads and real synchronisation (done)
-
-Before this, the host ran one thread: there was no `CreateThread`, events, mutexes and semaphores were stubs, and SRW locks, condition variables and critical sections could only count, so any wait that another thread would have ended stopped the process. The kernel already had threads but no way to sleep on a condition other than `thread_join`, so the work starts there.
-
-- **Kernel**: two syscalls, `futex_wait` and `futex_wake` (`docs/RING3.md`), a per-process wait queue, woken by a kill or a fault in a sibling thread. Ring-3 blobs test the wait, a ping between two threads and a process ending while a thread sleeps.
-- **Runtime hooks** (`pehost/link.hpp`): `futex_wait`, `futex_wake`, `spawn` and `set_teb` were added to `Runtime`. A host that gives none of them keeps the single-thread behaviour (an endless wait stops the process, a timed wait sleeps). `userland/pehost/main.cpp` implements them with the new syscalls; the host test harness implements them with Linux futexes and pthreads (`tools/pe_linux_threads.hpp`), so the same code is checked under ASan and UBSan with real parallelism.
-- **Threads** (`threads.hpp`): `CreateThread`, `ExitThread`, `_beginthread(ex)`, `_endthread(ex)`, `GetExitCodeThread`, `ResumeThread`, `CREATE_SUSPENDED`, `SwitchToThread`, `GetThreadId`, priority and affinity calls (accepted and ignored), `SetThreadDescription`, `DisableThreadLibraryCalls`. Every thread has its own TEB, last error, TLS array, FLS array, stack and copy of the static TLS blocks of the program and of every loaded DLL. A program can run any number of threads one after another (the sample runs forty). `DLL_THREAD_ATTACH` and `DLL_THREAD_DETACH` reach every DLL and every TLS callback of the program, on the thread concerned, and `FlsFree` and thread exit run the FLS callbacks.
-- **Objects** (`objects.hpp`): events (manual and automatic reset), mutexes (recursive, owner checked, abandoned when the owner ends), semaphores, thread handles, named objects with `ERROR_ALREADY_EXISTS`, `DuplicateHandle`, `CloseHandle`, and `WaitForSingleObject(Ex)` and `WaitForMultipleObjects(Ex)` for any mix, wait-any and wait-all. All handles live in one table of 384 handles over 256 objects, and every state change bumps one epoch word that waiters sleep on.
-- **Locks the program uses**: critical sections now have Windows semantics (spin-free, owner, recursion, a token for the sleepers), SRW locks, condition variables, `InitOnce*`, `WaitOnAddress` and `WakeByAddress*`, `Sleep`, and per-thread FLS. The host's own structures (heap, handle table, environment, loader, C runtime stdio and `errno`) are protected by four recursive locks that do nothing until the first `CreateThread`, so a single-threaded program pays no cost and behaves exactly as before.
-- **Deadlocks**: a wait that cannot end stops the process with `STATUS_POSSIBLE_DEADLOCK` when every running thread is in an endless wait on a word that has not changed since it started waiting. A thread leaving and a thread being woken both look stuck for a moment, so a suspected deadlock is checked three times 25 ms apart before the process is stopped (an earlier version without the check stopped a correct program about one run in thirty).
-- **Samples and tests**: `threads.exe` and `thrdll.dll` (MinGW) run a critical section under three threads, a ping-pong through events 200 times, three semaphore consumers, per-thread `__thread`, TLS slot, last error and `errno`, a producer-consumer queue over an SRW lock and a condition variable, a suspended start, `ExitThread`, `_beginthreadex` and `_beginthread`, forty threads one after another, as many threads at once as the limit allows and the next one refused, and a DLL that counts thread notifications. `pehost_lib_test` has a new section of checks with real threads (including two forked deadlock cases); `make test-pehost` runs `threads.exe`; the kernel self-test runs it through the PE host; `tools/ci-shell.sh` runs `run threads.exe` from the shell. Four single-line mutations (a lock release that does not wake, deadlock detection turned off, a semaphore that adds one too many, an abandoned mutex not reported) are all caught.
-
-Limits that remain: the futex wait queue is per process, so wakeups are spurious and every wake wakes every sleeper (correct, slower with many threads); `CreateThread` ignores the requested stack size (the worker's stack is the size the image asks for); at most 32 threads exist at once, counting the main one, and the next `CreateThread` fails with `ERROR_NOT_ENOUGH_MEMORY`; `SuspendThread` and `TerminateThread` fail with `ERROR_NOT_SUPPORTED` (there is no way to stop another thread at an arbitrary point), `PulseEvent` and `SignalObjectAndWait` are not provided; priorities and affinity are accepted and ignored; `WakeConditionVariable` wakes every waiter, which a correct program tolerates; a wait is rounded to the 10 ms kernel tick; the deadlock check ignores waits that only outside input could end (a thread reading standard input counts as running); calling `LoadLibrary` from `DllMain` deadlocks on the loader lock, as it does on Windows.
-
-### W5d.3: a file system for Windows programs (done)
-
-A program started from the shell now works in the shell's current directory and can make, write, rename and delete files and directories in it, with the paths and errors Windows gives. The kernel half is three syscalls and one start-up slot; the host half is `userland/pehost/fsys.hpp` and the file functions in `win32x.hpp`.
-
-- Kernel: `file_unlink`, `file_rename` and `file_resize` (36 to 38, see `docs/RING3.md`), the error codes -17 (not empty), -18 (busy) and -19 (no space), and a fifth start-up slot, `WORK`, which the shell fills with its current directory. A channel now carries 5 handles. The launcher delegates the handle with the rights the shell holds, never more, and `open_at` can only narrow them, so a program cannot name anything above its work directory.
-- Paths. A name is relative to the current directory, or absolute from the work directory as `\name` or `C:\name`. `A:\name` is the program directory, read only and flat, which is where DLLs and the program's own file are found (`sysio.exe` now opens `A:\sysio.exe`). Any other drive, a UNC name or `\\?\` is `ERROR_PATH_NOT_FOUND`. Both separators work, `.` and `..` are resolved in the host and `..` stops at the root, a name part with `*`, `?`, `:`, `"`, `<`, `>`, `|` or a control character is `ERROR_INVALID_NAME`, and names are case sensitive, as in the file system underneath. `GetFullPathName` returns `\ftest\hello.txt`, without a drive letter.
-- Creation and writing. `CreateFileA/W` honours `CREATE_NEW`, `CREATE_ALWAYS`, `OPEN_EXISTING`, `OPEN_ALWAYS` and `TRUNCATE_EXISTING` with the Windows errors (`ERROR_FILE_EXISTS`, `ERROR_ALREADY_EXISTS` as the last error of a successful `CREATE_ALWAYS` or `OPEN_ALWAYS` on an existing file, `ERROR_FILE_NOT_FOUND` against `ERROR_PATH_NOT_FOUND` decided by looking at the parent), `FILE_FLAG_DELETE_ON_CLOSE`, and `FILE_FLAG_BACKUP_SEMANTICS` to open a directory. `WriteFile`, `SetFilePointer(Ex)`, `SetEndOfFile`, `GetFileSize(Ex)`, `GetFileInformationByHandle`, `GetFileTime`, `GetFileAttributes(Ex)` with times, `DeleteFile`, `CreateDirectory`, `RemoveDirectory` (`ERROR_DIRECTORY` for a file, `ERROR_DIR_NOT_EMPTY`), `MoveFile(Ex)` with `MOVEFILE_REPLACE_EXISTING` (also across directories), `CopyFile`, `GetCurrentDirectory`, `SetCurrentDirectory` and `SetFileAttributes` (only the read-only bit is refused) in A and W forms.
-- Listing. `FindFirstFile(Ex)` takes a directory part (`sub\*.txt`, `\*`, `A:\*.exe`); it opens the directory for each step instead of holding it, so a search takes no file slot. There are no `.` and `..` entries.
-- Sizes. A read or write of any length is looped over the kernel's 1024-byte transfers in the host; 32 files and 8 searches are still the limits.
-- Tests. `files.exe` (MinGW, about 90 checks) runs under the host harness against a real Linux directory (`--work dir`), in the kernel self-test against `ram:` and from the shell in the current directory and in a subdirectory; the harness requires it to leave the directory empty. `pehost_lib_test` gained 67 checks (`fsys:`) over an in-memory file system behind the hooks: path resolution, short reads and writes, a disk that fills, handles that must all be closed after every refusal, the 32-file limit, hosts without some hooks and a host with none; eight single-line mutations of `fsys.hpp` and `win32x.hpp` were applied to it and each was caught. Seven single-line mutations of `fsys.hpp` and `win32x.hpp` were applied and `files.exe` caught each, after two missed ones led to checks for sequential writes and for creating the root.
-
-Limits that remain: a write is buffered by the file system and reaches the realm when the handle is closed, so what one handle has written may not be visible through another until the first is closed; sharing modes are ignored; a file is not deleted-on-close if the process dies first; there is no `LockFile`, hard link, symbolic link, alternate data stream or file attribute other than directory and normal; `A:` is flat, so a name in a subdirectory of the program directory is not reachable; there is a single current directory for the process and no per-drive directories; the path of a name is at most 255 bytes and a part of it 255 bytes; `FindFirstFile` does not return `.` and `..`; the Windows short (8.3) names are not made; times are the file system's modification time for all three, so `SetFileTime` stores the last write time, to the millisecond, and takes the other two without keeping them.
-
-### W5d.4: the C runtime that `msvcp140.dll` needs (done)
+## The C runtime, and `msvcp140.dll`
 
 A C++ program built with Microsoft's compiler, using Microsoft's own unmodified `msvcp140.dll`, runs on Aphelion (`stdcxx.cpp`: streams, strings, containers, locale facets, threads, files and exceptions). `peinfo --coverage` reports nothing missing for that DLL. What it took:
 
-- **Streams.** `streams.hpp` is one stream table for `msvcrt` and `ucrtbase` over the file system of W5d.3: `fopen` in every mode, buffering, `ungetc`, `fgetpos`, text and binary mode, wide streams, `scanf`, and standard input.
+- **Streams.** `streams.hpp` is one stream table for `msvcrt` and `ucrtbase` over the files described above: `fopen` in every mode, buffering, `ungetc`, `fgetpos`, text and binary mode, wide streams, `scanf`, and standard input.
 - **Numbers.** `decimal.hpp` and `format.hpp` print and read `double` exactly, with correct rounding, and are compared with glibc. `pow`, `lgamma` and their relatives are computed in extra precision (`precise.hpp`).
 - **Thread pool.** Work, timer and wait objects run on the host's own threads (`pool.hpp`).
 - **`rand_s`** uses the processor's random generator and fails when there is none; it is never given weak numbers.
 
-The rule that was followed: a function is provided when a standard, the public documentation or a real binary fixes what it returns. Where the answer would have been a guess, the function stays missing and `peinfo` names it.
-
-### W5d.5: exceptions and loader memory (done)
+## Exceptions and memory
 
 - **Exceptions.** `__try`/`__except`/`__finally`, C++ `throw` and `catch` in the Microsoft ABI, and C++ programs built by MinGW with their own runtime inside all work (`seh.hpp`, `cxx.hpp`, `dwarf.hpp`). A hardware fault reaches the program as an exception through the kernel's [trap host](RING3.md#trap-host). Vectored handlers, the unhandled filter, `signal` and `longjmp` work with them.
 - **Memory.** `VirtualAlloc` and its family reserve, commit, protect and free at page granularity (`memory.hpp`). `CreateFileMapping` and `MapViewOfFile` map files and anonymous memory (`mapping.hpp`). Data imported from a DLL (MinGW's pseudo-relocations) and delay-loaded DLLs work.
@@ -312,7 +156,7 @@ Limits:
 - A mapping is at most 64 MiB, and there are 32 mappings and 64 views. A named mapping is shared inside one process only. A view and `ReadFile` on the same file do not see each other's changes until the view is flushed, and a view that was never flushed is lost if the process is killed.
 - No image mappings (`SEC_IMAGE`), large pages or write watch. A fixed address is honoured only inside the host's own address window.
 
-### W5d.6: pipes, child processes and completion ports (done)
+## Pipes, child processes and completion ports
 
 An unmodified `ninja.exe` builds a project on Aphelion: it starts eight programs side by side, collects their output through named pipes and a completion port, starts a ninth when they are done, reports a failing command with its output and exit code, and has nothing to do the second time. `tools/ci-real.sh` checks this on a booted machine and `tools/real-binaries.sh` in the host harness.
 
@@ -331,11 +175,11 @@ Limits:
 - Named pipes exist inside one process and carry bytes, not messages. There are 128 pipe ends, 16 ports and 48 children.
 - A file given to a child as its output is appended to by both sides. A file given as its input is read from the start. A missing standard handle is the null device.
 
-### W5d.7: clock precision (done)
+## Clocks
 
 `QueryPerformanceCounter` and the system time are in nanoseconds from `clock_ns` (40): the processor's counter when the kernel measured it, it is invariant, and all cores agree on it, otherwise a hardware timer that all cores share (HPET or the ACPI timer). The 10 ms tick is used only when a machine has neither. Boots without an HPET are part of CI. `GetSystemTimePreciseAsFileTime` adds the time of day at the start to that counter, so the two always move together. Local time is UTC. This has been run under QEMU with and without KVM, not on real hardware.
 
-### The console (done)
+## The console
 
 A Windows program started at the prompt has a console. `ReadConsoleA/W` and `ReadFile` give edited lines (echo, Backspace, Ctrl+Z for the end), `ReadConsoleInputA/W`, `PeekConsoleInput`, `_getch`, `_getche` and `_kbhit` give single keys with virtual key codes and modifiers, `SetConsoleMode` switches between them, and `WriteConsole`, `SetConsoleCursorPosition`, `SetConsoleTextAttribute`, `FillConsoleOutputCharacter` and `GetConsoleScreenBufferInfo` draw. Ctrl+C runs the handlers of `SetConsoleCtrlHandler` in the program and in every child that shares its console, and ends a program without one with `0xC000013A`. In a pipeline the same calls fail as they do for a redirected handle.
 
@@ -349,7 +193,7 @@ Limits: cells cannot be read back, `FillConsoleOutputAttribute` and mouse events
 
 Tests: `tools/pehost_console_tests.hpp` and `tools/pehost_desktop_tests.hpp` on the host, and `typing.exe` (MinGW), which `ci-shell.sh` types into: single letters, arrows as numbers and as events, Ctrl+B, a line without echo, a corrected line with characters outside ASCII, text at a place, colours and Ctrl+C. The second file also throws random and broken escape codes at screens of every small size.
 
-### Desktop libraries, and playing NetHack (done)
+## Desktop libraries, and playing NetHack
 
 `NetHack.exe` 5.0.0, as the NetHack team built it with Microsoft's compiler, runs unmodified: a new game, saving, going on with the saved game, in its plain display and in its windowed one (`-wcurses`).
 
@@ -369,14 +213,14 @@ It asks for functions of libraries that belong to a Windows desktop. `userland/p
 | `wsprintfW`, identifiers, keyboard tables, movable memory, `PeekNamedPipe` | real |
 | the user's folders | `C:\Profile` with `AppData\Local`, `AppData\Roaming`, `Documents`, `Desktop` and `Saved Games`, and `C:\ProgramData`. `C:` is the constellation the program works in; a folder is made when it is first asked for. |
 | the clipboard | text is shared with every window on Aphelion; other kinds stay inside the program |
-| windows, message boxes, fonts, the registry | real, see [Windows and controls](#windows-and-controls-done). Without a screen for windows a message box is printed: one with only an OK button counts as answered, a question returns 0, the documented failure. |
+| windows, message boxes, fonts, the registry | real, see [Windows and controls](#windows-and-controls). Without a screen for windows a message box is printed: one with only an OK button counts as answered, a question returns 0, the documented failure. |
 | sounds | real, see below |
 | opening a web page (`ShellExecuteA`) | "no program for this" |
 | `dbghelp.dll` | a program linked to it starts, but every call fails; `LoadLibrary` does not find it |
 
 A program's own path is `C:\name.exe` when that file really is in the folder it works in, and `A:\name.exe` otherwise.
 
-### Sound (done)
+## Sound
 
 `userland/pehost/winmm.hpp` answers `winmm.dll` with a voice of Chorus (see [SOUND.md](SOUND.md)): the 18 `waveOut` functions, `PlaySound` and `sndPlaySound` for files and memory, once or in a loop, and `timeGetTime` with its companions. `Beep` plays a real tone and takes its time. Headers finish when their last sample has been taken, in order, and are reported by function or event. Without a speaker `waveOutGetNumDevs` is 0, nothing opens, and `Beep` rings the terminal's bell.
 
@@ -391,7 +235,7 @@ Limits:
 - No recording (`waveIn`), no MIDI, no DirectSound, XAudio2 or WASAPI. Many games use one of those.
 - Eight devices at once in one program, 256 headers waiting in each.
 
-### Sockets (done)
+## Sockets
 
 `userland/pehost/winsock.hpp` answers `ws2_32.dll`, `wsock32.dll` and `mswsock.dll` through Comet (see [NETWORK.md](NETWORK.md)), by name and by ordinal: blocking and non-blocking sockets, `select`, `WSAPoll`, network events (`WSAEventSelect`), overlapped calls with events and completion ports, `AcceptEx`, `ConnectEx` and `GetAcceptExSockaddrs`, socket options, and names (`getaddrinfo` in both widths, `gethostbyname`, services and protocols). `ReadFile`, `WriteFile` and `CancelIoEx` work on sockets as well.
 
@@ -409,7 +253,7 @@ Limits:
 - `%ls` and `%lc` read ASCII only.
 - `curl.exe` and BusyBox for Windows still miss about a hundred functions that have nothing to do with sockets (security descriptors, LDAP, volumes). Go programs for Windows are refused, because their images are larger than 16 MiB and need vectored exceptions and thread contexts.
 
-### 32-bit programs (done)
+## 32-bit programs
 
 A PE32 program for i386 runs in a host of its own, `pehost32`. It is the same source as `pehost`, compiled for 32 bits, so both know the same functions. The processor runs 32-bit code itself; nothing is emulated. Whoever starts a program (the kernel's launcher, Moons, Halo, a Windows program with `CreateProcess`) reads the file's header and picks the host. A program of one size can start one of the other and gets its exit code.
 
@@ -424,7 +268,7 @@ The host sits at `0x7A000000`; programs and their memory lie below it. `docs/pe3
 
 Not there: 16-bit code.
 
-### Windows and controls (done)
+## Windows and controls
 
 A Windows program can open windows. Each one is an ordinary window of Cornea, with Aphelion's bar around it, and lies beside native ones. Nothing of Windows is copied: the controls are drawn anew in Aphelion's look, with its letters, and the messages behind them follow the documentation.
 
@@ -451,9 +295,3 @@ Limits:
 - Windows cannot be layered, transparent or cut to a shape; those calls are taken and change nothing. A program can neither minimise nor maximise its window. It can bring one of its windows before another of its own, but never before those of other programs. There is no icon beside the clock.
 - Templates and hooks for the file, find, font and colour dialogs are ignored, and one file is chosen at a time. Services, permissions and other users' settings do not exist in the registry.
 - The keyboard is a US one, and nothing composes Chinese, Japanese or Korean.
-
-## Next
-
-- W2 and W3: done, see above. The host runs freestanding `kernel32` programs and MinGW C programs that use the subset in W3.
-- W4: done, see above (a generated supported list and a ranked coverage report). Not done: recording missing imports on the machine itself; the host still logs them to the console at refusal.
-- W5a: done, see above (API-set names, `ucrtbase.dll`, built-in `LoadLibrary`). W5b: done, see above (DLL files, `DllMain`, forwarders, per-DLL TLS, a directory handle for the host). W5c: done, see above (real MSVC binaries, `vcruntime140`, the second kernel32 layer, a clock call, read-only files and directory listing). W5d is a milestone to fix the limits that have accumulated across W1 to W5c (see the roadmap): W5d.1 to W5d.7 are done, see above. Programs with windows: done, see above.

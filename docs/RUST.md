@@ -32,6 +32,8 @@ program with status 101.
 | `io`, `channel` | byte streams, and messages of up to 256 bytes that can carry handles |
 | `thread`, `sync` | threads, `Mutex`, `Signal` |
 | `sound` | `Speaker`: ask for a voice to sing with or to listen with; see [SOUND.md](SOUND.md) |
+| `pane` | windows: ask Cornea for one, hand it pictures, hear keys and the pointer; `rust/canvas` draws the pictures. See [RING3.md](RING3.md#windows) |
+| `comet`, `cord` | conversations with other computers, and the two-way stream they arrive on; see [NETWORK.md](NETWORK.md) |
 | `shared` | memory that two programs see |
 | `time` | time since the start, wall time, sleeping |
 | `handle` | what a program holds: rights, narrowing them, waiting for several things at once |

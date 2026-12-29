@@ -66,8 +66,9 @@ windows of at most 16 MiB of mark bitmap (64 GiB of disk), see [Free-space bitma
 Three things were making the filesystem slow, all fixed: the whole free bitmap was rewritten on
 *every* allocation; there was no sector cache, so every B+tree level was a disk round trip; and the
 superblock was written for every new star ID. Now only dirty bitmap sectors are written, once per
-operation; a 256-slot write-through cache (128 KiB) serves repeat reads; allocation is next-fit with
-whole-byte skipping in both directions.
+operation; a 256-slot write-through cache (128 KiB) serves repeat reads of metadata; allocation is next-fit with
+whole-byte skipping in both directions. File data has a larger cache of its own with read-ahead, see
+[Reading files fast](ARCHITECTURE.md#reading-files-fast).
 
 Measured with the host-side harness (131072-sector disk), old implementation vs new in the same harness:
 
@@ -323,7 +324,8 @@ are refused; duplicates are refused with `Exists`.
 
 `resolve("/a/b/c")` walks a path from the root in any view, and `resolve_parent` splits a path into the parent
 directory and a validated leaf name. Repeated and trailing slashes are accepted (a trailing slash requires a
-directory), and relative paths, `.` and `..` are refused because directories keep no parent pointer.
+directory). Relative paths, `.` and `..` are refused: a path here always starts at the root, and whoever takes paths from
+people resolves them first.
 
 ## Extent tables
 
@@ -352,8 +354,8 @@ table sector   next table (0 = last) | gen | count | 40 x (start sector, sector 
   The bit is never cleared, even if every such file is later deleted. The boot self-test creates and removes one, so
   **the first boot of a kernel with this change marks the volume** and an older kernel can no longer mount it.
 - **Limits.** Space for the table sectors is only found after the data, so a file that needs every free sector
-  gets `NoSpace` (and leaks nothing) even though its data would fit. `stat` reports the extent count. Reads go front to
-  back through the chain; there is no seek, which no current interface needs.
+  gets `NoSpace` (and leaks nothing) even though its data would fit. `stat` reports the extent count. A read from the
+  middle of a file (`read_range`) walks the chain from its head up to that place.
 
 **Tests.** A disk fragmented into runs of one sector (709 free sectors, where a 40-sector file used to fail with
 `NoSpace`) takes a 40-sector file, and a file that needs every free sector is refused with `NoSpace` and leaks nothing. A test hook that caps extent length gives exact extent and table
@@ -468,8 +470,8 @@ detected. `stellarfs mkfs` and `format()` are explicit calls and are not guarded
 Every public function takes one recursive `orbital::Mutex` (owned by the Satellite, not the core), and
 `begin_batch` holds it until `end_batch`, so one thread's group commit cannot interleave with another's.
 `mount` and `format` refuse to run while a batch is open. Each block driver has its own mutex around its HAL
-entry points, always taken after Stellar's. There are no sleeping locks yet: a contended waiter yields and
-sinks to the lowest scheduler ring so a runnable holder always outranks it.
+entry points, always taken after Stellar's. A waiter sleeps until the lock is free, see
+[Locking](ARCHITECTURE.md#locking).
 
 ---
 
