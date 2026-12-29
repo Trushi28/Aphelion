@@ -1,6 +1,25 @@
 #pragma once
-#include <initializer_list>
 #include "desktop.hpp"
+
+#if __STDC_HOSTED__
+#include <initializer_list>
+#else
+/// The compiler asks for this type by name. A system without the 32-bit C++ library has no header for it.
+namespace std {
+template <class E> class initializer_list {
+    const E* m_at = nullptr;
+    __SIZE_TYPE__ m_count = 0;
+    constexpr initializer_list(const E* at, __SIZE_TYPE__ count) : m_at(at), m_count(count) {}
+
+public:
+    using value_type = E;
+    constexpr initializer_list() noexcept = default;
+    constexpr __SIZE_TYPE__ size() const noexcept { return m_count; }
+    constexpr const E* begin() const noexcept { return m_at; }
+    constexpr const E* end() const noexcept { return m_at + m_count; }
+};
+}
+#endif
 
 namespace pehost::gui {
 
