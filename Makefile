@@ -559,6 +559,10 @@ test-pehost:
 		{ cat tools/pe-samples/$$name.txt; echo "[host] exit status $${sample##*:} (0x$${sample##*:})"; } | diff -a - $(BUILD)/pe-$$name.txt > $(BUILD)/pe-$$name.diff || { echo "$$name.exe does not say what tools/pe-samples/$$name.txt says"; cat $(BUILD)/pe-$$name.diff; exit 1; }; \
 	done; \
 	echo "drawing.exe, windows.exe, notes.exe, extras.exe, boxes.exe: programs with windows draw, answer keys and mouse, and say line for line what they should"
+	@{ cat tools/pe-samples/windows.play; echo 'slow 25'; } > $(BUILD)/pe-slow.play; \
+	$(BUILD)/pehost_host_test --run tools/pe-samples/bin/windows.exe --work $(BUILD)/pe-windows-work --stage $(BUILD)/pe-slow.play 2>&1 | tr -d '\r' | grep -av '^stage: [0-9]* orders, 0 failed' > $(BUILD)/pe-slow.txt; \
+	{ grep -v '^stage: ' tools/pe-samples/windows.txt; echo "[host] exit status 4 (0x4)"; } | diff -a - $(BUILD)/pe-slow.txt && \
+	echo "windows.exe: says the same when news about its windows comes late and in another order" || { echo "windows.exe says something else when news comes late"; exit 1; }
 	@mkdir -p $(BUILD)/pe-memory-work && test -z "$$(ls -A $(BUILD)/pe-memory-work)" || { echo "$(BUILD)/pe-memory-work is not empty, so memory.exe cannot be judged by what it leaves there"; exit 1; }
 	@$(BUILD)/pehost_host_test --run tools/pe-samples/bin/memory.exe --dlls tools/pe-samples/bin --work $(BUILD)/pe-memory-work > $(BUILD)/pe-memory.txt 2>&1; grep -q 'memory done failures=0' $(BUILD)/pe-memory.txt && grep -q 'exit status 14' $(BUILD)/pe-memory.txt && test -z "$$(ls -A $(BUILD)/pe-memory-work)" && \
 	echo "memory.exe: a program that reserves memory, maps files, writes code and runs it, imports data from a DLL and delay-loads another passes under the host harness" || { echo "memory.exe failed under the host harness"; cat $(BUILD)/pe-memory.txt; exit 1; }

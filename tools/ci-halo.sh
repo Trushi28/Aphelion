@@ -329,7 +329,7 @@ for round in range(3):
     press(False)
     if round == 1:
         shoot("snake")
-points = int(expect(r"snake: over with (\d+)", "the end at the wall", since, 12)[1])
+points = int(expect(r"snake: over with (\d+)\s", "the end at the wall", since, 12)[1])
 if points < 30:
     finish("three pieces of food gave %d points" % points)
 shoot("over")

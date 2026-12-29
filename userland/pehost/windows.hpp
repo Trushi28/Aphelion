@@ -1159,7 +1159,7 @@ inline void resize_top(Window& w) {
     t.dirt.add({ 0, 0, t.size.w, t.size.h });
 }
 
-inline void activate(Queue& q, uptr h, u32 how);
+inline void activate(Queue& q, uptr h, u32 how, bool told = false);
 inline void lose_window(Queue& q, uptr h);
 
 inline iptr run_hooks(i32 kind, uptr after, i32 code, uptr w, iptr l);
@@ -1336,7 +1336,8 @@ inline void lift(uptr h) {
     }
 }
 
-inline void activate(Queue& q, uptr h, u32 how) {
+/// What the desk told us is not asked of it again: old news would come true by that.
+inline void activate(Queue& q, uptr h, u32 how, bool told) {
     const uptr old = q.active;
     if (old == h) return;
     if (h) {
@@ -1378,7 +1379,7 @@ inline void activate(Queue& q, uptr h, u32 how) {
         keep_ = !w || (f && &top_of(*f) == w);
     }
     if (!keep_ && q.active == h) set_focus(q, h);
-    if (q.active == h) lift(h);
+    if (q.active == h && !told) lift(h);
 }
 
 inline void lose_window(Queue& q, uptr h) {

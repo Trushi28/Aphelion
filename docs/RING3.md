@@ -395,6 +395,8 @@ The request is `PANE`, version (1), the length of the name, width, height, a sea
 
 **One window for another.** A program cannot push itself to the front. It can pass the front from one of its windows to another: the one in front says `U` with a random number, the other says `V` with the same, in either order. The offer ends as soon as any other window comes to the front. Hosts of Windows and macOS programs use it to bring a dialog back when somebody clicks on the window behind it.
 
+**Who comes first.** A new window comes to the front with its first picture. If a newer window of the same program is in front by then, a dialog for example, it stays below that one. News of two windows travels on two lines and may arrive in any order, so for a moment two windows can both seem to be in front.
+
 **A window of one size.** If `L` names the same least and most size, the window has no button to fill the screen and its edges do not move.
 
 **Asking without a window.** `LOOK` and version (1), sent on the `panes` slot with one handle, gets one answer, `i`: the size of the screen, the scale and the letters. Windows programs want to know this before they open anything.

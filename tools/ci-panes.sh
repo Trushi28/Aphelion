@@ -356,7 +356,7 @@ rounds = 1500 if slow else 6000
 seeds = (1,) if slow else (1, 2, 3)
 for seed in seeds:
     since = line("run moth.apx %d %d" % (rounds, seed))
-    m = expect(r"moth: asked for (\d+) windows, was sent away (\d+) times, its good window is (\w+)", "the moth to tire", since, 60)
+    m = expect(r"moth: asked for (\d+) windows, was sent away (\d+) times, its good window is (well|LOST)", "the moth to tire", since, 60)
     if m[3] != "well" or int(m[1]) < 50 or int(m[2]) < 20:
         finish("the good window did not come through: " + m[0])
     until(lambda s: body(s, 0x7F5F2F), "the good window, drawn after all the nonsense")

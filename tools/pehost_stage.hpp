@@ -58,6 +58,9 @@ struct Guest {
     u64 painted;
     bool seen;
     u64 comes;
+    u8 news[16];
+    u32 told, heard;
+    u64 next_news;
 };
 
 struct State {
@@ -75,6 +78,7 @@ struct State {
     u64 traffic, waited;
     u64 given, taken;
     bool gives;
+    u64 lag;
     i32 taker;
     u32 steps, failures;
     i32 target;
@@ -254,18 +258,24 @@ inline Guest* top_leaf() {
         if (p.used && p.leaf && (!best || p.order > best->order)) best = &p;
     return best;
 }
+/// `slow N`: the lines of every other window lag behind, N milliseconds for each piece of news.
+inline void tell_front(Guest& p, bool front) {
+    if (!g.lag || ((&p - g.guests) & 1) || p.told - p.heard >= sizeof(p.news)) return tell(p, Out('f').byte(front));
+    if (p.told == p.heard) p.next_news = g.door.now() + g.lag;
+    p.news[p.told++ % sizeof(p.news)] = front;
+}
 inline void bring_front(Guest* p) {
     g.gives = false;
     for (Guest& q : g.guests)
         if (q.used && !q.leaf && q.front && &q != p) {
             q.front = false;
-            tell(q, Out('f').byte(0));
+            tell_front(q, false);
         }
     if (!p) return;
     p->order = ++g.order;
     if (!p->front) {
         p->front = true;
-        tell(*p, Out('f').byte(1));
+        tell_front(*p, true);
     }
 }
 inline Guest* below_front() {
@@ -464,6 +474,12 @@ inline void on_word(u32 which, const u8* b, u32 n, Thing given) {
 /// The real one is another program: its answers come later than the picture, and one window after the other.
 inline void bring_new() {
     const u64 now = g.door.now();
+    for (Guest& p : g.guests)
+        if (p.used && p.told != p.heard && p.next_news <= now) {
+            tell(p, Out('f').byte(p.news[p.heard++ % sizeof(p.news)]));
+            p.next_news = now + g.lag;
+            g.traffic = now;
+        }
     for (;;) {
         Guest* next = nullptr;
         for (Guest& p : g.guests)
@@ -739,6 +755,8 @@ inline void step(Words w) {
             if (p.used && !p.leaf && same(p.title, name)) to = &p;
         if (to || !*name) bring_front(to);
         else wrong("no such window");
+    } else if (is("slow")) {
+        g.lag = static_cast<u64>(w.number());
     } else if (is("vanish")) {
         if (Guest* p = front_guest()) lose(*p, false);
     } else if (is("wait")) {

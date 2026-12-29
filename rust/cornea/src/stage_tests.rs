@@ -501,6 +501,22 @@ fn a_new_window_comes_to_the_front_although_others_were_used_meanwhile() {
 }
 
 #[test]
+fn a_window_whose_picture_comes_after_that_of_its_dialog_stays_below_it() {
+    let mut r = Room::new();
+    let page = r.open_at(400, 300, "Page", [0; 16], true);
+    let dialog = r.open(200, 150, "Dialog");
+    r.wait(100);
+    assert_eq!(r.stage.front, Some(dialog));
+    r.answer(page);
+    r.wait(400);
+    assert_eq!(r.stage.front, Some(dialog));
+    assert_eq!(r.stage.windows.iter().map(|w| (w.id, w.shown)).collect::<Vec<_>>(), [(page, true), (dialog, true)]);
+    r.stage.bring(page);
+    assert_eq!(r.stage.front, Some(page), "it can be brought to the front all the same");
+    r.check_whole("after a late first picture");
+}
+
+#[test]
 fn there_is_an_end_to_windows() {
     let mut r = Room::new();
     let ids: Vec<Id> = (0..MOST_WINDOWS).map(|_| r.open_at(100, 100, "Many", [0; 16], true)).collect();

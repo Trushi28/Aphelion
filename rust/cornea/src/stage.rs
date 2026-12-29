@@ -919,6 +919,7 @@ impl<'a> Stage<'a> {
         self.tell_seat(i);
     }
 
+    /// Each window has its own line, so the first picture of a window may come after that of its dialog.
     fn appear(&mut self, i: usize) {
         let frame = self.frame(i);
         let w = &mut self.windows[i];
@@ -936,7 +937,9 @@ impl<'a> Stage<'a> {
         self.tell_shell(i);
         let role = self.windows[i].role;
         let latest = self.windows.iter().filter(|w| w.usable() && w.plain()).map(|w| w.turn).max();
-        if matches!(role, Some(Role::Strip | Role::Note)) || role == Some(Role::Home) && self.front.is_some() {
+        let front = self.front.and_then(|f| self.windows.iter().find(|w| w.id == f));
+        let overtaken = role.is_none() && front.is_some_and(|f| f.role.is_none() && f.id > id && f.name == self.windows[i].name);
+        if overtaken || matches!(role, Some(Role::Strip | Role::Note)) || role == Some(Role::Home) && self.front.is_some() {
         } else if role.is_some() || self.windows[i].fresh {
             self.bring(id);
         } else if latest == Some(self.windows[i].turn) {

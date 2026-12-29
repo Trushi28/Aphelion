@@ -272,17 +272,26 @@ inline Took window_event(Queue& q, const Input& e) {
     switch (e.did) {
         /// Every window has its own channel, so news of two windows come in any order, and old ones may be wrong by now.
         /// News about a first picture may come when the program has opened its next window already.
+        /// While two of our windows say that they are in front, the news that ends it is on its way.
         case Did::Front: {
             uptr to = 0;
-            bool shut = false;
+            bool shut = false, comes = e.how != 0;
             {
                 Hold hold;
                 Window* w = window_of(e.window);
+                const auto claims = [](const Window* o) { return o && o->top && !o->top->leaf && o->top->pane.talk && o->top->pane.front; };
                 if (!w || (w->top && w->top->leaf)) return Took::Nothing;
                 const Window* now = window_of(q.active);
                 const bool ahead = now && now != w && now->top && !now->top->leaf && now->top->pane.talk && !now->top->pane.greeted && (now->style & WS_VISIBLE);
                 if (e.how && e.first && ahead) return Took::Nothing;
                 if (w->top && w->top->pane.talk && w->top->pane.front != (e.how != 0)) return Took::Nothing;
+                if (e.how && now != w && claims(now)) return Took::Nothing;
+                for (Window* o = g_desk.first; !e.how && q.active == e.window && o; o = o->next)
+                    if (o->queue == w->queue && claims(o)) {
+                        w = o;
+                        comes = true;
+                        break;
+                    }
                 shut = (w->style & WS_DISABLED) != 0;
                 to = w->self;
                 for (const Window* o = g_desk.first; shut && o; o = o->next)
@@ -291,9 +300,9 @@ inline Took window_event(Queue& q, const Input& e) {
                         break;
                     }
             }
-            if (e.how) {
-                if (to == q.active) lift(to);
-                activate(q, to, 1);
+            if (comes) {
+                if (shut && to == q.active) lift(to);
+                activate(q, to, 1, !shut);
             } else if (q.active == e.window) {
                 for (u8& k : q.keys) k &= 1;
                 if (q.capture) {

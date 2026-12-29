@@ -548,6 +548,17 @@ inline void close_window(Window* w) {
     later(w);
 }
 
+inline void come_front(Window* w) {
+    App* a = app();
+    to_front(w);
+    if (blocked(w)) {
+        Window* top = w->sheet ? w->sheet : a->modal.last().window;
+        if (!top || !top->shown) return;
+        window_key(top, true);
+        lift(top);
+    } else if (send<bool>(w, SEL_("canBecomeKeyWindow"))) window_key(w, true);
+}
+
 inline void hear_window(void* with) {
     Window* w = keep(static_cast<Window*>(static_cast<desk::Pane*>(with)->owner));
     App* a = app();
@@ -592,20 +603,24 @@ inline void hear_window(void* with) {
                 queue_event(e);
                 break;
             }
-            case desk::Did::Front:
+            /// While two of our windows say that they are in front, the news that ends it is on its way.
+            case desk::Did::Front: {
+                if (w->pane.front != (i.how != 0)) break;
+                const bool other = a->key && a->key != w && a->key->shown && a->key->pane.talk > 0;
                 if (i.how) {
                     app_active(true);
-                    if (a->key && a->key != w && a->key->shown && a->key->pane.talk > 0 && !a->key->pane.met) break;
-                    to_front(w);
-                    if (blocked(w)) {
-                        Window* top = w->sheet ? w->sheet : a->modal.last().window;
-                        if (top && top->shown) {
-                            window_key(top, true);
-                            lift(top);
-                        }
-                    } else if (send<bool>(w, SEL_("canBecomeKeyWindow"))) window_key(w, true);
-                } else window_key(w, false);
+                    if (!other || (a->key->pane.met && !a->key->pane.front)) come_front(w);
+                } else if (w->key) {
+                    Window* next = nullptr;
+                    for (u64 k = 0; a->windows && k < a->windows->count && !next; ++k) {
+                        Window* o = static_cast<Window*>(a->windows->at[k]);
+                        if (o != w && o->shown && o->pane.talk > 0 && o->pane.front) next = o;
+                    }
+                    if (next) come_front(next);
+                    else window_key(w, false);
+                }
                 break;
+            }
             case desk::Did::Close:
                 if (blocked(w)) break;
                 w->by_user = true;
