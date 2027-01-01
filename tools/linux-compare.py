@@ -11,6 +11,8 @@ SHOW = int(os.environ.get("SHOW", "6"))
 LOADER = os.environ.get("LOADER")
 
 PIPE, TERMINAL, TALK = range(3)
+# These print a folder in the order in which the file system gives it, and no file system promises one.
+ORDERLESS = ("find",)
 cases = []
 for line in open(cases_path):
     line = line.rstrip("\n")
@@ -193,6 +195,11 @@ def without_shell(text):
     return text[:cut]
 
 
+def lines_of(name, text):
+    lines = text.strip("\n").split("\n")
+    return sorted(lines) if name in ORDERLESS else lines
+
+
 def take_terminal():
     for one in (signal.SIGINT, signal.SIGQUIT):
         signal.signal(one, signal.SIG_DFL)
@@ -338,12 +345,12 @@ for kind, case, steps in cases:
     got = plain(m[1]) if kind == PIPE else without_shell(raw_text(m[1]))
     status = int(m[2])
     wants = returned if returned >= 0 else 256 - returned
-    if status == wants and got.strip("\n") == expected.strip("\n"):
+    a, b = lines_of(name, got), lines_of(name, expected)
+    if status == wants and a == b:
         print("ok    %s%s (%.1f s)" % ("on a terminal: " if kind == TERMINAL else "", case, spent))
         continue
     bad += 1
     print("DIFF  %s: status %d, Linux gives %d" % (case, status, wants))
-    a, b = got.strip("\n").split("\n"), expected.strip("\n").split("\n")
     shown = 0
     for i in range(max(len(a), len(b))):
         x = a[i] if i < len(a) else "<nothing>"
