@@ -672,6 +672,7 @@ static void boot_start_shell(const BootState& s) {
     (void)userland::apps::install();
     if (!comet::spawn()) serial::writeln("[comet] out of memory");
     if (!panes::spawn()) serial::writeln("[cornea] out of memory");
+    if (!keyboard::spawn()) serial::writeln("[keyboard] out of memory");
     touch::init(g_hhdm_offset);
     if (!sextant::spawn()) serial::writeln("[sextant] out of memory");
     if (!chorus::spawn()) serial::writeln("[chorus] out of memory");

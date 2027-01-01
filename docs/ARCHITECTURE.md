@@ -329,8 +329,9 @@ the serial port (CSI and SS3 arrows, Home/End, function keys, modifier parameter
 released by a 40 ms idle timeout. The layout is US only.
 
 Interrupt handlers do nothing but decode and push into a 256-entry queue; they never print. `input::read` blocks
-on a `WaitQueue` with a lock-free predicate and wakes every 25 ms to poll both devices, so a keyboard whose
-interrupt never arrives still works. The i8042 driver bounds every wait, treats a status of 0xFF as "no
+on a `WaitQueue` with a lock-free predicate and wakes every 25 ms to poll both devices. Programs in ring 3 sleep until
+a key is there and poll nothing, so the task `keys` looks at the keyboard every 8 ms until its interrupt has proved that it
+brings the keys, and every 250 ms from then on. A keyboard whose interrupt never arrives works in both cases. The i8042 driver bounds every wait, treats a status of 0xFF as "no
 controller". Its mouse port is used only when there is a mouse behind it; `ps2mouse.hpp` reads plain mice, mice with a wheel and mice with five buttons. The 16550 driver probes the scratch
 register and treats a UART that does not answer as absent (output is then dropped rather than spun on) and bounds
 every transmit wait. USB keyboards push into the same queue (see USB above).

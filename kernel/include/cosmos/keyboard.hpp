@@ -15,6 +15,8 @@ void set_irq_routed(bool routed);
 bool irq_routed();
 
 void poll();
+/// Looks at the keyboard by itself, for machines on which its interrupt never arrives.
+bool spawn();
 
 u64 irq_count();
 u64 polled_bytes();

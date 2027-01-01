@@ -6,6 +6,7 @@
 #include <cosmos/serial.hpp>
 #include <cosmos/nsclock.hpp>
 #include <cosmos/ps2mouse.hpp>
+#include <cosmos/orbital.hpp>
 
 namespace keyboard {
 
@@ -28,11 +29,15 @@ constexpr u8 MOUSE_ID = 0xF2;
 constexpr u8 MOUSE_RATE = 0xF3;
 constexpr u8 MOUSE_ON = 0xF4;
 constexpr u8 MOUSE_PLAIN = 0xF6;
+constexpr u32 LOOK_MS = 8;
+constexpr u32 TRUSTING_LOOK_MS = 250;
+constexpr u64 ENOUGH_BYTES = 8;
 
 Status g_status = Status::NotStarted;
 bool g_irq_routed = false;
 u64 g_irq_count = 0;
 u64 g_polled = 0;
+u64 g_brought = 0;
 u8 g_config = 0;
 cpu::Spinlock g_lock;
 ps2mouse::Decoder g_mouse;
@@ -86,7 +91,7 @@ u32 drain_locked(bool from_poll) {
             if (g_mouse_here) g_mouse.feed(b, nsclock::now(), [](const hid::Change& c) { input::feed_change(c, senseabi::PS2_MOUSE); });
             continue;
         }
-        if (from_poll) ++g_polled;
+        ++(from_poll ? g_polled : g_brought);
         input::feed_scancode(b);
     }
     return n;
@@ -98,6 +103,23 @@ void keyboard_isr(idt::Frame*) {
     drain_locked(false);
     g_lock.unlock();
     apic::eoi();
+}
+
+/// An interrupt with the wrong polarity still comes now and then, so it has to bring clearly more than looking does.
+bool interrupt_works() {
+    return __atomic_load_n(&g_brought, __ATOMIC_RELAXED) > 4 * __atomic_load_n(&g_polled, __ATOMIC_RELAXED) + ENOUGH_BYTES;
+}
+
+void watch(void*) {
+    bool told = false;
+    for (;;) {
+        orbital::sleep_ms(interrupt_works() ? TRUSTING_LOOK_MS : LOOK_MS);
+        poll();
+        if (told || interrupt_works() || g_polled < 4 * ENOUGH_BYTES) continue;
+        told = true;
+        serial::printf("[keyboard] its interrupt does not bring the keys (%lu came, %lu bytes by interrupt, %lu by looking), so it is looked at every %u ms\n",
+                       g_irq_count, g_brought, g_polled, LOOK_MS);
+    }
 }
 
 bool mouse_byte(u8* out) {
@@ -218,6 +240,8 @@ void poll() {
     g_lock.unlock();
     cpu::irq_restore(flags);
 }
+
+bool spawn() { return g_status != Status::Ready || orbital::spawn("keys", &watch, nullptr); }
 
 u64 irq_count() { return g_irq_count; }
 u64 polled_bytes() { return g_polled; }
